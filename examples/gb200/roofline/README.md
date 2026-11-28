@@ -19,11 +19,13 @@
 `aten._scaled_mm_v2.out` 的 MXFP8 和 NVFP4 CUDA 路径。NCU 需要 GPU 性能计数器权限。
 
 ```bash
-uv run --active --no-sync python examples/gb200/roofline/run_gemm_sweep.py ncu
-uv run --active --no-sync python examples/gb200/roofline/run_gemm_sweep.py nsys
+bash examples/gb200/roofline/run_gemm_sweep.sh ncu
+bash examples/gb200/roofline/run_gemm_sweep.sh nsys
 ```
 
-默认在 PCI 顺序的 GPU 2 上运行。`--gpu` 可指定独跑 GPU。工具默认路径分别为仓库根目录下的
+Bash 在 profiler 下调用 `uv run --active --no-sync python -m torch.distributed.run`，为独跑启动一个 Python worker。
+NCU 跟踪子进程，Nsight Systems 采集整个进程树。默认在 PCI 顺序的 GPU 2 上运行。`--gpu` 可指定独跑 GPU。
+工具默认路径分别为仓库根目录下的
 `NVIDIA-Nsight-Compute-2026.4/ncu` 和 `NsightSystems-2026.6.1/bin/nsys`，可用 `NCU_BIN` / `NSYS_BIN`
 或 `--ncu` / `--nsys` 覆盖。用 `--sizes 1,32,16384` 缩小两条 sweep，用 `--dtypes bf16 nvfp4` 选择输入格式，
 用 `--dry-run` 展开命令。每个形状默认预热 5 次。NCU 采 1 次，Nsight Systems 采 8 次，可用 `--gemm-rounds` 调整。
@@ -44,13 +46,14 @@ kernel 时长和 SM 吞吐比例。把 `trace.ncu-rep` 或 `trace.ncu-repz` 下�
 使用支持 CE multicast 的 NCCL 2.32.2 或更新版本。可选 `--nccl-lib` 指定 PyTorch 加载的 `libnccl.so.2`。
 
 ```bash
-uv run --active --no-sync python examples/gb200/hbm-conflict/run_ce_gemm_sweep.py
+bash examples/gb200/hbm-conflict/run_ce_gemm_sweep.sh
 ```
 
-每个 rank 用 HBM 中的独立发送区和对称接收区运行 NCCL copy-engine multicast all-gather。每轮先排入一个
+Nsight Systems 跟踪 torchrun 启动的所有 rank。每个 rank 用 HBM 中的独立发送区和对称接收区运行
+NCCL copy-engine multicast all-gather。每轮先排入一个
 AllGather，GPU 2 的计算 stream 等待本地通信 stream 到达起点，再延迟 100 µs 执行 GEMM。默认每卡接收 4 GiB，`--size-mib`
 调整完整输出大小，`--lead-us` 调整起点间隔。采集会核验 AllGather 输出和 NCCL 的 CE multicast 路径日志。
-对照同台 GPU 2、相同 dtype、形状及预热设置的 `run_gemm_sweep.py nsys` 独跑结果。
+对照同台 GPU 2、相同 dtype、形状及预热设置的 `run_gemm_sweep.sh nsys` 独跑结果。
 
 ## 本机解析时间线
 

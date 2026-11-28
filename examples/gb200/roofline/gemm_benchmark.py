@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -127,7 +128,7 @@ def main() -> None:
     parser.add_argument("case", type=Path)
     case_path = parser.parse_args().case
     config = json.loads(case_path.read_text(encoding="utf-8"))
-    device = torch.device("cuda", 0)
+    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
     torch.cuda.set_device(device)
     with torch.cuda.stream(torch.cuda.Stream(device=device)):
         gemm = Gemm(config, device)
