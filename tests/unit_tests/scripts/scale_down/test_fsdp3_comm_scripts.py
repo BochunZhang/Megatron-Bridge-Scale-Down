@@ -397,6 +397,49 @@ def test_tflops_uses_native_fsdp_graphs_for_all_precisions(tmp_path: Path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("sequence", "override"),
+    [(None, None), ("2k", 2048), ("4k", 4096), ("8K", 8192), ("6144", 6144)],
+)
+def test_tflops_sequence_length(tmp_path: Path, sequence: str | None, override: int | None) -> None:
+    sequence_args = ("--seq", sequence) if sequence is not None else ()
+    result = _run(
+        TFLOPS,
+        "--model",
+        "27b",
+        "--fsdp",
+        "1",
+        "--precision",
+        "bf16",
+        "--profile",
+        "none",
+        "--results-root",
+        str(tmp_path),
+        "--dry-run",
+        *sequence_args,
+        RUN_DATE=RUN_DATE,
+    )
+    assert result.returncode == 0, result.stderr
+    commands = _commands(result.stderr)
+    assert len(commands) == 3
+    for command, default in zip(commands, (4096, 16384, 16384), strict=True):
+        tokens = override if override is not None else default
+        args = shlex.split(command)
+        assert f"model.seq_length={tokens}" in args
+        assert f"dataset.seq_length={tokens}" in args
+        assert f"-seq_{tokens}-" in _node_dir(command).parent.name
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sequence_args", [(), ("0",), ("2.5k",), ("2m",), ("1234567890123456k",)])
+def test_tflops_rejects_invalid_sequence_length(sequence_args: tuple[str, ...]) -> None:
+    result = _run(TFLOPS, "--dry-run", "--seq", *sequence_args)
+    assert result.returncode == 2
+    assert "--seq requires a positive token count" in result.stderr
+    assert not _commands(result.stderr)
+
+
+@pytest.mark.unit
 def test_tflops_selects_qwen35_for_unlocked_quantized_fsdp1(tmp_path: Path):
     result = _run(
         TFLOPS,

@@ -13,6 +13,7 @@ MODELS=(27b 2.4t)
 FSDP_LEVELS=(1 2)
 PRECISIONS=(bf16 mxfp8 nvfp4)
 LAYOUTS=(dp4 cp4 tp4)
+SEQ_OVERRIDE=""
 PROFILE=nsys
 RUN_OPTIONS=()
 
@@ -31,6 +32,7 @@ experts and EP=4.
   --fsdp 1|2                    Defaults to both FSDP levels
   --precision bf16|mxfp8|nvfp4  Defaults to all three precisions
   --parallel dp4|cp4|tp4        Defaults to all three layouts (4K/16K/16K)
+  --seq N[k]                    Override sequence length for all selected layouts (1k = 1024 tokens)
   --profile nsys|none           Defaults to nsys, capturing step [7,8)
   --results-root DIR            Store this matrix under DIR/$RUN_DATE
   --unlock                      Restore automatic GPU clocks (TDP lock by default)
@@ -75,6 +77,16 @@ while (( $# > 0 )); do
                 --precision) PRECISIONS=("${selected[@]}");;
                 --parallel) LAYOUTS=("${selected[@]}");;
             esac
+            ;;
+        --seq)
+            # Bound the digit count so converting a K suffix fits in Bash integer arithmetic.
+            [[ "${2:-}" =~ ^[1-9][0-9]{0,14}[kK]?$ ]] ||
+                die "--seq requires a positive token count such as 2048 or 2k"
+            SEQ_OVERRIDE="${2%[kK]}"
+            if [[ "$2" == *[kK] ]]; then
+                SEQ_OVERRIDE=$((SEQ_OVERRIDE * 1024))
+            fi
+            shift 2
             ;;
         --profile|--results-root)
             [[ -n "${2:-}" && "$2" != -* ]] || die "$1 requires a value"
@@ -124,9 +136,9 @@ for model in "${MODELS[@]}"; do
     esac
     for layout in "${LAYOUTS[@]}"; do
         case "${layout}" in
-            dp4) parallel_args=(--tp 1 --cp 1 --seq 4096);;
-            cp4) parallel_args=(--tp 1 --cp 4 --seq 16384);;
-            tp4) parallel_args=(--tp 4 --cp 1 --seq 16384);;
+            dp4) parallel_args=(--tp 1 --cp 1 --seq "${SEQ_OVERRIDE:-4096}");;
+            cp4) parallel_args=(--tp 1 --cp 4 --seq "${SEQ_OVERRIDE:-16384}");;
+            tp4) parallel_args=(--tp 4 --cp 1 --seq "${SEQ_OVERRIDE:-16384}");;
         esac
         for fsdp in "${FSDP_LEVELS[@]}"; do
             for precision in "${PRECISIONS[@]}"; do
