@@ -20,7 +20,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
     --nccl-lib nccl/nccl-2.32.3/build/lib/libnccl.so.2
 ```
 
-`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁、采集和分析命令。`--metrics-set` 可替换默认 GB200 GPU 指标配置。
+`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁和采集命令。`--metrics-set` 可替换默认 GB200 GPU 指标配置。
 
 ### 多 host
 
@@ -38,7 +38,29 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
 每组在 `results/gb200/nvls-collective-gemm-background/` 下创建独立目录。目录名包含通信量、GEMM 模式、次数与形状、采样率（kHz）、GPU 数和 `yymmdd-hhmmss` 时间戳。`.nsys-rep` 文件名还带 host 编号，例如 `ag-rs-1024MiB-gemm-gemms20-mnk4096x8192x7168-20kHz-gpu16-261129-190505-node0.nsys-rep`。打开报告后，各 rank 的 NVTX 时间线上都能看到覆盖采集轮次的 `nvls-gemm-case/<报告名>` 标注。
 
 - `collective_bandwidth.json` 汇总全局 RS 和 AG 带宽。每轮取所有 rank 从本地起跑 event 到该 collective 完成的最长时长，用每卡完整 RS 输入或 AG 输出的字节数除以该时长，单位为十进制 GB/s。
-- 每台 host 各采一份 Nsight trace。多机结果按 `node0/`、`node1/` 等落盘，全局带宽文件在 `node0/`。每台 host 的 `summary.json` 和 `rounds.csv` 保存本机采样的带宽与重叠。用于这些统计的 Nsight 时间戳来自同一台 host。
+- 每台 host 各采一份原始 `.nsys-rep`，并保存各 rank 的 CUDA event 计时、NCCL 日志和启动参数。多机结果按 `node0/`、`node1/` 等落盘，全局带宽文件在 `node0/`。
 - 默认指标集在报告的 GPU Metrics 下显示 `NVLink RX User Data` 和 `NVLink TX User Data`。每个方向的 request 和 response 都有 `Bytes`、`GB/s` 和 `Throughput %`。
-- `gpu_metrics.csv` 保存采样窗口内的 HBM 读写、NVLink 收发吞吐及带宽占比。分析按方向合计 request 和 response 字节数，NVLink 占比相对于 GB200 每方向 900 GB/s。计数包含窗口内的全部活动。
-- `.nsys-rep`、`trace.sqlite`、NCCL 日志和各 rank 的 CUDA event 计时一起保留，便于核对实际选核、时间重叠及采样覆盖。
+
+## 下载后在本机分析
+
+在 GPU 服务器上完成采集后，将整组结果下载至本机仓库的 `results/gb200/nvls-collective-gemm-background/`，保留原始报告和计时。SQLite 导出和分析在本机 Docker 中执行，无需 GPU。下面的镜像包含 Nsight Systems CLI 2026.6.1 和 Python。其他采集版本应使用兼容的 CLI。 [Nsight Dockerfile](../../../skills/ncu-report-analysis/assets/Dockerfile)
+
+在本机仓库根目录运行，替换目录名和 host 编号。单机时将 `node_dir` 设为 `"$case_dir"`，并保留 `node=0`。
+
+```bash
+case_dir=results/gb200/nvls-collective-gemm-background/ag-rs-1024MiB-gemm-gemms20-mnk4096x8192x7168-20kHz-gpu16-261129-190505
+node=0
+node_dir="$case_dir/node$node"
+report="$node_dir/${case_dir##*/}-node$node.nsys-rep"
+image="${NSYS_DOCKER_IMAGE:-nsight-tools:cuda13.0-ncu2026.4-nsys2026.6}"
+
+docker run --rm -v "$(pwd):/work" -w /work "$image" \
+    nsys export --type=sqlite --output="$node_dir/trace.sqlite" "$report"
+
+docker run --rm -v "$(pwd):/work" -w /work "$image" \
+    python3 examples/gb200/nvls-collective-gemm-background/analyse_nsys.py \
+    --sqlite "$node_dir/trace.sqlite" --output-dir "$node_dir" \
+    --ranks 4 --rank-offset "$((node * 4))" --mode gemm --size-mib 1024 --frequency-hz 20000
+```
+
+按报告对应的实验填写 `--mode`、`--size-mib` 和 `--frequency-hz`，其中 20 kHz 对应 20000 Hz。GEMM 次数默认从 trace 推断，可用 `--gemm-count` 显式校验。每份报告单独生成 `summary.json`、`rounds.csv` 和 `gpu_metrics.csv`，时间戳使用该 host 的时基。GPU 指标 CSV 记录 RS 及其重叠窗口内的 HBM 读写和 NVLink 收发吞吐及带宽占比。NVLink 按方向合计 request 和 response 字节数，占比相对于 GB200 每方向 900 GB/s。计数涵盖窗口内的全部活动。

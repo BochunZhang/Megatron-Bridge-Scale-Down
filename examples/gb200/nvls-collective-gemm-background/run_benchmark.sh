@@ -124,13 +124,9 @@ if ! $dry_run; then
     cuda_visible="$(IFS=,; echo "${uuids[*]}")"
 fi
 
-run() {
-    if $dry_run; then
-        printf '%q ' "$@"
-        printf '\n'
-    else
-        "$@"
-    fi
+show_command() {
+    printf '%q ' "$@"
+    printf '\n'
 }
 
 gloo_ifname="${GLOO_SOCKET_IFNAME:-}"
@@ -176,6 +172,7 @@ case_directory() {
     printf '%s\n' "$path"
 }
 
+capture_failed=false
 for mode in "${modes[@]}"; do
     case_tag="$(case_name "$mode")"
     case_dir="$(case_directory "$case_tag")"
@@ -206,7 +203,7 @@ for mode in "${modes[@]}"; do
         worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
     fi
     profile=(
-        "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none
+        "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
         --gpu-metrics-devices="$local_gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
         --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/$report_name"
         "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
@@ -215,8 +212,8 @@ for mode in "${modes[@]}"; do
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
     )
     if $dry_run; then
-        run "${reset_clocks[@]}"
-        run "${profile[@]}"
+        show_command "${reset_clocks[@]}"
+        show_command "${profile[@]}"
         continue
     fi
     mkdir -p -- "$(dirname -- "$case_dir")"
@@ -227,32 +224,9 @@ for mode in "${modes[@]}"; do
     "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $local_gpus"
     echo "=== $case_dir"
     "${profile[@]}" 2>&1 | tee "$case_dir/run.log"
-done
-
-# Finish all rendezvous before local trace analysis so an analysis error cannot strand the next mode.
-analysis_failed=false
-for mode in "${modes[@]}"; do
-    case_tag="$(case_name "$mode")"
-    case_dir="$(case_directory "$case_tag")"
-    report="$case_dir/$case_tag-node$node_rank.nsys-rep"
-    if ! $dry_run && [[ ! -s "$report" ]]; then
-        echo "ERROR: Nsight wrote no report at $report" >&2
-        analysis_failed=true
-        continue
-    fi
-    if ! run "$nsys" export --type=sqlite --output="$case_dir/trace.sqlite" "$report"; then
-        analysis_failed=true
-        continue
-    fi
-    analyse=(
-        uv run --active --no-sync python "$script_dir/analyse_nsys.py" --sqlite "$case_dir/trace.sqlite"
-        --size-mib "$size_mib" --ranks "$gpus_per_host" --rank-offset "$((node_rank * gpus_per_host))"
-        --mode "$mode" --gemm-count "$gemm_count" --frequency-hz "$frequency_hz" --output-dir "$case_dir"
-    )
-    if $dry_run; then
-        run "${analyse[@]}"
-    elif ! "${analyse[@]}" 2>&1 | tee "$case_dir/analysis.log"; then
-        analysis_failed=true
+    if [[ ! -s "$case_dir/$report_name.nsys-rep" ]]; then
+        echo "ERROR: Nsight wrote no report at $case_dir/$report_name.nsys-rep" >&2
+        capture_failed=true
     fi
 done
-! $analysis_failed
+! $capture_failed
