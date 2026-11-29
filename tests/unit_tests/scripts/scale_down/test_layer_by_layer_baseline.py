@@ -15,6 +15,48 @@ CASE_08 = "08_param_cpu_act_nvme_opt_cpu_overlap"
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+def test_sweep_passes_cuda_graph_level(level: int) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SWEEP),
+            "--layers",
+            "8",
+            "--steps",
+            "8",
+            "--cuda-graph-level",
+            str(level),
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    command = shlex.split(result.stderr)
+    assert (f"layer_by_layer.cuda_graph_level={level}" in command) is bool(level)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("level", "count"), [(1, 7), (2, 112), (3, 448)])
+@pytest.mark.parametrize("valid", [True, False])
+def test_sweep_requires_actual_graph_replays(tmp_path: Path, level: int, count: int, valid: bool) -> None:
+    verify_baseline_result(
+        tmp_path,
+        "gpu",
+        "gpu",
+        {
+            "cuda_graph_level": level,
+            "cuda_graph_warmup_steps": 3,
+            "cuda_graph_replay_steps": 7 if valid else 0,
+            "cuda_graph_replays": count if valid else 0,
+        },
+        "passed" if valid else "invalid_result",
+        launch_cuda_graph_level=level,
+    )
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("case", "parameter_tier", "activation_tier", "optimizer_tier"),
     [
@@ -616,6 +658,7 @@ def verify_baseline_result(
     launch_world_size: int | None = None,
     launch_activation_nvme_backend: str | None = None,
     launch_expert_config: dict | None = None,
+    launch_cuda_graph_level: int = 0,
 ) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -647,6 +690,9 @@ def verify_baseline_result(
         state["activation_nvme_backend"] = launch_activation_nvme_backend
     if launch_expert_config is not None:
         state["expert_config"] = launch_expert_config
+    if launch_cuda_graph_level:
+        state["cuda_graph_level"] = launch_cuda_graph_level
+        state["microbatches"] = 4
     (state_dir / "case.json").write_text(json.dumps(state), encoding="utf-8")
     metrics = {
         **shared,

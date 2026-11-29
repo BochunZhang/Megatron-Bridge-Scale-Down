@@ -986,6 +986,8 @@ class InProcessRestartConfig:
 class LayerByLayerRecipeConfig:
     """Storage placement for native layer-by-layer Megatron-FSDP training."""
 
+    cuda_graph_level: Literal[0, 1, 2, 3] = 0
+    """CUDA Graph granularity: eager, iteration, decoder layer, or decoder microbatch."""
     parameter_tier: Literal["gpu", "cpu", "nvme", "gpu_param", "cpu_param", "nvme_param"] = "gpu"
     activation_tier: Literal["gpu", "cpu", "nvme", "gpu_act", "cpu_act", "nvme_act"] = "gpu"
     activation_nvme_backend: Literal["native", "deepspeed", "rdma"] = "native"

@@ -45,6 +45,9 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     """Enable the native schedule and configure Megatron-FSDP storage tiers."""
     offload = config.layer_by_layer
     assert offload is not None
+    graph_level = offload.cuda_graph_level
+    if type(graph_level) is not int or graph_level not in (0, 1, 2, 3):
+        raise ValueError("Layer-by-layer CUDA graph level must be 0, 1, 2 or 3.")
     offload.parameter_tier = _normalize_tier(offload.parameter_tier, "parameter_tier", legacy_suffix="_param")
     offload.activation_tier = _normalize_tier(offload.activation_tier, "activation_tier", legacy_suffix="_act")
     offload.optimizer_tier = (
@@ -87,6 +90,8 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError("Layer-by-layer training requires a GPT model provider.")
     if not hasattr(model, "layer_by_layer_schedule"):
         raise ValueError("Layer-by-layer training requires the updated Megatron-LM layer-by-layer branch.")
+    if graph_level and not hasattr(model, "layer_by_layer_cuda_graph_level"):
+        raise ValueError("Layer-by-layer CUDA graphs require the updated Megatron-LM backend.")
     cpu_activations = offload.activation_tier == "cpu"
     if cpu_activations and not hasattr(model, "layer_by_layer_activation_offload"):
         raise ValueError(
@@ -121,7 +126,7 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         or config.dist.use_decentralized_pg
         or model.cuda_graph_impl != "none"
         or model.cuda_graph_scope
-        or config.ddp.megatron_fsdp_cuda_graph_mode
+        or (config.ddp.megatron_fsdp_cuda_graph_mode and graph_level != 1)
         or config.optimizer.optimizer_cpu_offload
         or config.optimizer.optimizer_cuda_graph
         or model.cpu_offloading
@@ -133,6 +138,37 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError("Layer-by-layer training requires eager Megatron-FSDP and standard GPT layers.")
     if getattr(model, "moe_enable_routing_replay", False) or getattr(model, "moe_paged_stash", False):
         raise ValueError("Layer-by-layer training does not support MoE routing replay or paged stash.")
+    if graph_level:
+        if (
+            model.num_moe_experts
+            or model.attention_dropout
+            or model.hidden_dropout
+            or model.gradient_accumulation_fusion
+            or model.delay_wgrad_compute
+            or offload.recompute != "full"
+            or offload.recompute_group_size != 1
+            or model.recompute_granularity is not None
+        ):
+            raise ValueError(
+                "Layer-by-layer CUDA graphs require dense layers without dropout or fused/delayed wgrad "
+                "and full recompute with one layer per checkpoint."
+            )
+        if graph_level == 1:
+            if offload.optimizer_tier != "gpu" or offload.weight_cast != "offline":
+                raise ValueError(
+                    "Level 1 requires a GPU optimizer and offline casting for full-iteration FSDP capture. "
+                    "Use level 2 or 3 for CPU/NVMe optimizers or online casting."
+                )
+            if nvme_activations and offload.activation_nvme_backend == "deepspeed":
+                raise ValueError("Level 1 NVMe host callbacks require native or RDMA activation I/O.")
+            if config.ddp.check_for_nan_in_grad or config.ddp.check_for_large_grads:
+                raise ValueError("Level 1 requires host gradient checks to be disabled.")
+            if (
+                config.rerun_state_machine.check_for_nan_in_loss
+                or config.rerun_state_machine.check_for_spiky_loss
+                or config.rerun_state_machine.rerun_mode != "disabled"
+            ):
+                raise ValueError("Level 1 requires host loss checks and reruns to be disabled.")
     if offload.recompute == "selective":
         if model.recompute_granularity != "selective" or not model.recompute_modules:
             raise ValueError("Selective layer-by-layer recompute requires model.recompute_granularity and modules.")
@@ -201,6 +237,14 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     ddp.average_in_collective = False
     ddp.fsdp_double_buffer = True
     ddp.megatron_fsdp_max_pool_double_buffer = True
+    if graph_level == 1:
+        ddp.megatron_fsdp_cuda_graph_mode = True
+        ddp.fsdp_all_gather_in_start_param_sync = False
+        # The graph stages the batch before the GPT step discards unused fields.
+        if getattr(config.dataset, "skip_getting_attention_mask_from_dataset", True) and hasattr(
+            config.dataset, "create_attention_mask"
+        ):
+            config.dataset.create_attention_mask = False
     ddp.overlap_grad_reduce = True
     ddp.overlap_param_gather = True
     optimizer.overlap_param_gather = True
@@ -220,7 +264,11 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         ("fsdp_nvme_optimizer_only", nvme_optimizer_only, nvme_optimizer_only),
         ("fsdp_nvme_backend", offload.fsdp_nvme_backend, offload.fsdp_nvme_backend != "native"),
         ("fsdp_layer_by_layer_weight_cast", weight_cast, offload.weight_cast != "offline"),
-        ("fsdp_layer_by_layer_copy_chunk_bytes", offload.copy_chunk_bytes, offload.copy_chunk_bytes != 4 * 1024**2),
+        (
+            "fsdp_layer_by_layer_copy_chunk_bytes",
+            0 if graph_level == 1 else offload.copy_chunk_bytes,
+            graph_level == 1 or offload.copy_chunk_bytes != 4 * 1024**2,
+        ),
     ):
         if hasattr(ddp, name):
             setattr(ddp, name, value)
@@ -232,6 +280,8 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
 
     _apply_workload_geometry(model, tiny=offload.tiny)
     model.layer_by_layer_schedule = True
+    if hasattr(model, "layer_by_layer_cuda_graph_level"):
+        model.layer_by_layer_cuda_graph_level = graph_level
     if hasattr(model, "layer_by_layer_activation_offload"):
         model.layer_by_layer_activation_offload = cpu_activations
     if hasattr(model, "layer_by_layer_activation_nvme_path"):
@@ -280,7 +330,12 @@ def _apply_workload_geometry(model: GPTModelProvider, *, tiny: bool) -> None:
 
 
 def log_layer_by_layer_result(
-    config: ConfigContainer, optimizer: MegatronOptimizer, *, steps: int, loss: torch.Tensor | None
+    config: ConfigContainer,
+    optimizer: MegatronOptimizer,
+    *,
+    steps: int,
+    loss: torch.Tensor | None,
+    graphs=None,
 ) -> None:
     """Log completed optimizer steps, final loss, and maximum training peaks across ranks."""
     offload = config.layer_by_layer
@@ -308,6 +363,10 @@ def log_layer_by_layer_result(
             {
                 "schedule": "layer_by_layer",
                 "parameter_backend": "megatron_fsdp",
+                "cuda_graph_level": offload.cuda_graph_level,
+                "cuda_graph_warmup_steps": graphs.warmup_steps if graphs is not None else 0,
+                "cuda_graph_replay_steps": graphs.replay_steps if graphs is not None else 0,
+                "cuda_graph_replays": graphs.replays if graphs is not None else 0,
                 "fsdp_strategy": config.ddp.data_parallel_sharding_strategy,
                 "fsdp_cpu_offload": config.ddp.fsdp_cpu_offload,
                 "fsdp_cpu_grad_accumulation": config.ddp.fsdp_cpu_grad_accumulation,

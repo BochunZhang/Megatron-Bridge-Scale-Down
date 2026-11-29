@@ -211,7 +211,10 @@ def torch_dist_init(
             rng_config.data_parallel_random_init,
             rng_config.te_rng_tracker,
             rng_config.inference_rng_tracker,
-            use_cudagraphable_rng=(model_config.cuda_graph_impl != "none"),
+            use_cudagraphable_rng=(
+                model_config.cuda_graph_impl != "none"
+                or bool(getattr(model_config, "layer_by_layer_cuda_graph_level", 0))
+            ),
             pg_collection=pg_collection,
         )
 

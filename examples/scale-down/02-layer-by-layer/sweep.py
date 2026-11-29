@@ -50,6 +50,7 @@ _BRIDGE_SOURCE_FILES = (
     "src/megatron/bridge/recipes/qwen/gb200/qwen35.py",
     "src/megatron/bridge/recipes/qwen/qwen35.py",
     "src/megatron/bridge/training/config.py",
+    "src/megatron/bridge/training/initialize.py",
     "src/megatron/bridge/training/layer_by_layer.py",
     "src/megatron/bridge/training/pretrain.py",
     "src/megatron/bridge/training/profiling.py",
@@ -74,6 +75,7 @@ _LM_SOURCE_FILES = (
     "megatron/core/optimizer/optimizer.py",
     "megatron/core/optimizer/optimizer_config.py",
     "megatron/core/pipeline_parallel/fine_grained_activation_offload.py",
+    "megatron/core/pipeline_parallel/layer_by_layer_cuda_graphs.py",
     "megatron/core/pipeline_parallel/schedules.py",
     "megatron/core/tensor_parallel/random.py",
     "megatron/core/transformer/transformer_config.py",
@@ -124,6 +126,9 @@ _RESULT_COLUMNS = (
     "optimizer_tier",
     "optimizer_backend",
     "overlap_cpu_optimizer",
+    "cuda_graph_level",
+    "cuda_graph_replay_steps",
+    "cuda_graph_replays",
     "status",
     "returncode",
     "steps",
@@ -222,7 +227,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--microbatches", type=_positive, default=4, help="micro-batches per rank per step"
     )
-    parser.add_argument("--steps", type=_positive, default=3)
+    parser.add_argument("--steps", type=_positive)
     parser.add_argument(
         "--parameter-tier", type=lambda tier: tier.removesuffix("_param"), choices=_PLACEMENTS, default="gpu"
     )
@@ -231,6 +236,7 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--activation-nvme-backend", choices=("native", "deepspeed", "rdma"), default="native")
     parser.add_argument("--optimizer-tier", choices=_PLACEMENTS, default="gpu")
+    parser.add_argument("--cuda-graph-level", type=int, choices=range(4), default=0)
     parser.add_argument("--cpu-optimizer", choices=("torch", "grace_adam"), default="torch")
     parser.add_argument(
         "--overlap-cpu-optimizer", action="store_true", help="start GraceAdam when its CPU main gradients are ready"
@@ -259,6 +265,10 @@ def _arguments() -> argparse.Namespace:
         "--dry-run", action="store_true", help="show commands without writing or launching"
     )
     args = parser.parse_args()
+    if args.steps is None:
+        args.steps = 5 if args.cuda_graph_level else 3
+    if any(value.startswith("layer_by_layer.cuda_graph_level=") for value in args.override):
+        parser.error("use --cuda-graph-level to select layer-by-layer graph capture")
     if args.parameter_tier == "nvme" and args.optimizer_tier == "gpu":
         parser.error("--parameter-tier nvme requires --optimizer-tier cpu or nvme")
     if "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier) and args.nvme_dir is None:
@@ -347,8 +357,9 @@ def _profile_report(args: argparse.Namespace, layers: int, results: Path) -> Pat
     topology = f"-gpus_{args.world_size}-nodes_{args.nnodes}" if args.gpu_per_node is not None else ""
     overlap = "-opt_overlap" if args.overlap_cpu_optimizer else ""
     activation_aio = "-act_aio_deepspeed" if args.activation_nvme_backend == "deepspeed" else ""
+    graph_tag = f"level{args.cuda_graph_level}" if args.cuda_graph_level else "off"
     return results / (
-        f"{model}-lbl-layers_{layers}-attn_full-bf16-cg_off-tp_1-cp_1-pp_1-dp_{args.world_size}{topology}"
+        f"{model}-lbl-layers_{layers}-attn_full-bf16-cg_{graph_tag}-tp_1-cp_1-pp_1-dp_{args.world_size}{topology}"
         f"-mbs_{args.micro_batch_size}-gbs_{gbs}-seq_{seq}-iters_{args.steps}"
         f"-param_{args.parameter_tier}-act_{args.activation_tier}-opt_{args.optimizer_tier}"
         f"{overlap}{activation_aio}.nsys-rep"
@@ -433,6 +444,8 @@ def _command(
     ]
     if getattr(args, "deterministic", False):
         command.append("--deterministic")
+    if args.cuda_graph_level:
+        command.append(f"layer_by_layer.cuda_graph_level={args.cuda_graph_level}")
     command.extend(f"model.{name}={value}" for name, value in args.expert_config.items())
     if args.tiny:
         command.append("layer_by_layer.tiny=true")
@@ -495,6 +508,8 @@ def _read_result(
     expect_result: bool,
     world_size: int,
     expert_config: dict[str, int | str],
+    cuda_graph_level: int = 0,
+    microbatches: int = 1,
 ) -> dict:
     result = {
         "layers": layers,
@@ -505,6 +520,7 @@ def _read_result(
         "optimizer_tier": optimizer_tier,
         "optimizer_backend": optimizer_backend,
         "overlap_cpu_optimizer": overlap_cpu_optimizer,
+        "cuda_graph_level": cuda_graph_level,
         "status": "failed",
         "returncode": returncode,
         "log": log_path.name,
@@ -533,6 +549,18 @@ def _read_result(
     if len(records) != 1 or not isinstance(records[0], dict):
         return result
     metrics = records[0]
+    replay_steps = metrics.get("cuda_graph_replay_steps", 0)
+    replays = metrics.get("cuda_graph_replays", 0)
+    warmup_steps = metrics.get("cuda_graph_warmup_steps", 0)
+    expected_replays = {0: 0, 1: 1, 2: 2 * layers, 3: 2 * layers * microbatches}[cuda_graph_level]
+    valid_replays = (
+        type(replay_steps) is int
+        and type(replays) is int
+        and type(warmup_steps) is int
+        and replays == replay_steps * expected_replays
+        and (0 < warmup_steps < steps and replay_steps == steps - warmup_steps
+             if cuda_graph_level else (warmup_steps, replay_steps, replays) == (0, 0, 0))
+    )
     loss = metrics.get("loss")
     allocated = metrics.get("peak_allocated_bytes")
     reserved = metrics.get("peak_reserved_bytes")
@@ -558,6 +586,8 @@ def _read_result(
         and (optimizer_tier == "gpu" or metrics.get("fsdp_cpu_grad_accumulation") is expected_cpu_accumulation)
         and metrics.get("layers") == layers
         and metrics.get("steps") == steps
+        and metrics.get("cuda_graph_level", 0) == cuda_graph_level
+        and valid_replays
         and metrics.get("parameter_tier") == parameter_tier
         and metrics.get("activation_tier") == activation_tier
         and metrics.get("activation_nvme_backend", "native") == activation_nvme_backend
@@ -578,6 +608,8 @@ def _read_result(
         result.update(
             status="passed",
             steps=steps,
+            cuda_graph_replay_steps=replay_steps,
+            cuda_graph_replays=replays,
             loss=loss,
             peak_allocated_bytes=allocated,
             peak_reserved_bytes=reserved,
@@ -666,7 +698,8 @@ def _write_launch(
         "gpu_metrics_hz": None,
         "gloo_socket_ifname": worker_overrides["GLOO_SOCKET_IFNAME"],
         "nccl_socket_ifname": worker_overrides["NCCL_SOCKET_IFNAME"],
-        "cuda_graph": "off",
+        "cuda_graph": f"level{args.cuda_graph_level}" if args.cuda_graph_level else "off",
+        "cuda_graph_level": args.cuda_graph_level,
         **source_metadata,
     }
     (results / "launch.json").write_text(json.dumps(launch, indent=2) + "\n", encoding="utf-8")
@@ -731,6 +764,8 @@ def _collect_case(args: argparse.Namespace, layers: int, results: Path, log_path
         expect_result=args.node_rank in (None, 0),
         world_size=args.world_size,
         expert_config=args.expert_config,
+        cuda_graph_level=args.cuda_graph_level,
+        microbatches=args.microbatches,
     )
     if args.profile == "nsys" and case["status"] in ("passed", "worker_completed"):
         report = _profile_report(args, layers, results)
@@ -793,6 +828,7 @@ def _prepare_case(
         "optimizer_tier": args.optimizer_tier,
         "optimizer_backend": args.optimizer_backend,
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
+        "cuda_graph_level": args.cuda_graph_level,
         "profile": args.profile,
         "worker_overrides": worker_overrides,
         "nsys_version": nsys_version,
@@ -811,6 +847,8 @@ def _finish_case(state_dir: Path, returncode: int) -> int:
     state.setdefault("nnodes", 1)
     state.setdefault("world_size", _DEFAULT_GPUS_PER_NODE)
     state.setdefault("expert_config", {})
+    state.setdefault("cuda_graph_level", 0)
+    state.setdefault("microbatches", 1)
     args = argparse.Namespace(single_case_layout=True, **state)
     results = Path(args.results)
     case = _collect_case(args, args.layers, results, results / "train.log", returncode)

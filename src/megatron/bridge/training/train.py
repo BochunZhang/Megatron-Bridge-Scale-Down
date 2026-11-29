@@ -130,16 +130,24 @@ def _release_activation_aio_on_train_exit(train_fn: Callable[..., None]) -> Call
         forward_step_func: ForwardStepCallable, model: list[MegatronModule], *args: Any, **kwargs: Any
     ) -> None:
         release = getattr(fine_grained_activation_offload, "release_layer_by_layer_activation_aio", None)
-        if release is None or not model:
+        if not model:
             return train_fn(forward_step_func, model, *args, **kwargs)
         model_chunk = model[0]
         model_config = get_model_config(model_chunk)
-        if getattr(model_config, "layer_by_layer_activation_nvme_path", None) is None:
+        use_nvme = getattr(model_config, "layer_by_layer_activation_nvme_path", None) is not None
+        if not use_nvme and not getattr(model_config, "layer_by_layer_cuda_graph_level", 0):
             return train_fn(forward_step_func, model, *args, **kwargs)
         try:
             return train_fn(forward_step_func, model, *args, **kwargs)
         finally:
-            release(model_chunk)
+            graphs = getattr(model_chunk, "_layer_by_layer_cuda_graphs", None)
+            if graphs is not None:
+                try:
+                    graphs.close()
+                finally:
+                    del model_chunk._layer_by_layer_cuda_graphs
+            if use_nvme and release is not None:
+                release(model_chunk)
 
     return wrapped
 
@@ -846,7 +854,13 @@ def train(
     if layer_by_layer:
         from megatron.bridge.training.layer_by_layer import log_layer_by_layer_result
 
-        log_layer_by_layer_result(config, optimizer, steps=layer_by_layer_steps, loss=last_layer_by_layer_loss)
+        log_layer_by_layer_result(
+            config,
+            optimizer,
+            steps=layer_by_layer_steps,
+            loss=last_layer_by_layer_loss,
+            graphs=getattr(model[0], "_layer_by_layer_cuda_graphs", None),
+        )
 
     if should_fire(callback_manager, "on_train_end"):
         callback_manager.fire(

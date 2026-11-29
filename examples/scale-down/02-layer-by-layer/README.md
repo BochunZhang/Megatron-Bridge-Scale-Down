@@ -222,4 +222,34 @@ Use `--parameter-tier nvme --optimizer-tier cpu --nvme-dir /tmp` to swap BF16 co
 
 Add `--dry-run` to inspect the commands. To narrow the capacity limit, rerun at depths between the largest passing case and the first allocation failure.
 
+### CUDA Graph levels
+
+Set `--cuda-graph-level` in the capacity sweep, or set `layer_by_layer.cuda_graph_level` in a direct recipe launch.
+
+| Level | Capture | Replays per training step after warmup |
+| --- | --- | --- |
+| 0 | Eager | 0 |
+| 1 | Complete forward and backward, including the embedding and output head | 1 |
+| 2 | One forward graph and one recompute/backward graph per decoder layer | Twice the decoder depth |
+| 3 | One forward graph and one recompute/backward graph per decoder layer and microbatch | Twice the decoder depth times the microbatch count per rank |
+
+Use a fixed-shape, unpacked dense BF16 workload with full recompute, one layer per checkpoint, zero dropout and unfused weight gradients. The sweep defaults to five training steps with graphs enabled, including three warmup steps. Set `--steps` above `model.cuda_graph_warmup_steps` for replay validation. The sweep checks the replay count in addition to the existing training result checks.
+
+Level 1 uses GPU gradients and a GPU optimizer, supports GPU or CPU weights, and uses direct DMA. It accepts CPU or NVMe activation offload with native or RDMA storage. The graph orders CPU I/O callbacks between D2H and H2D operations on pinned buffers, so the corresponding GPU work waits for those callbacks. Disable host loss and gradient checks for the full-iteration capture. Levels 2 and 3 keep CPU/NVMe optimizer and parameter storage in the FSDP runtime. An activation writer waits for D2H completion, while the compute stream waits on H2D events for the activations it consumes.
+
+On a CUDA training node with the updated Megatron-LM backend and native NVMe extension installed, run a matched eager and graph sweep.
+
+```bash
+for level in 0 1 2 3; do
+  bash examples/scale-down/02-layer-by-layer/run_sweep.sh \
+    --tiny --layers 8 --steps 8 --profile none \
+    --parameter-tier cpu --activation-tier nvme --optimizer-tier gpu --nvme-dir "${NVME_PATH}" \
+    --cuda-graph-level "${level}" \
+    --override rerun_state_machine.check_for_nan_in_loss=false \
+    --override ddp.check_for_nan_in_grad=false
+done
+```
+
+Compare the per-step loss, steady-state iteration time, and peak memory for the four runs. An Nsight Systems run after warmup can correlate graph replay ranges with GPU copies and the NVMe worker ranges.
+
 Each sweep creates a new result directory under `./results`, or at the unused path passed as `--results-dir`. It retains the Bridge revision in `revision.txt` and SHA-256 hashes of Bridge files and available Megatron modules in `source_sha256.json`. The installed Megatron package's VCS revision is recorded in `megatron_lm_revision.txt` when its package metadata includes one. The sweep also saves commands, per-depth training logs and TensorBoard directories, and `summary.csv`. A pass requires successful worker exit, the expected number of successful optimizer steps, finite final loss, valid measured peak GPU memory, and an exact match for the scheduler and FSDP offload settings in `LAYER_BY_LAYER_RESULT`. CUDA allocation errors, explicit host allocation errors, and NVMe space or quota errors get separate statuses. The reported depth is the largest observed passing case.
