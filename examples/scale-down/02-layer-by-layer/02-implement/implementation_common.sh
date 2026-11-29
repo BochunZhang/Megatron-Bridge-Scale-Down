@@ -81,7 +81,7 @@ while (( $# )); do
         --print-result-dir) print_result_dir=true; shift;;
         -h|--help)
             printf 'Run %s with 8 layers, 4096 tokens, and 10 optimizer steps by default.\n' "${case_name}"
-            printf '%s\n' 'Nsight Systems 2026.4.1 captures step 7 (zero-based) by default.'
+            printf '%s\n' 'Nsight Systems 2026.6.1 captures step 7 (zero-based) by default.'
             printf '%s\n' 'Use --profile none for loss-only validation. Run run_tests.sh --help for the shared options.'
             exit 0;;
         *) fail "Unknown option $1";;
@@ -123,7 +123,7 @@ case "${profile}" in
         [[ "${profile_end}" =~ ^[1-9][0-9]*$ ]] && (( profile_start < profile_end && profile_end <= steps )) ||
             fail "Profile range must fit in the training step count."
         config+="-capture_${profile_start}_${profile_end}"
-        args+=(--nsys-version 2026.4.1 --profile-start "${profile_start}" --profile-end "${profile_end}");;
+        args+=(--nsys-version 2026.6.1 --profile-start "${profile_start}" --profile-end "${profile_end}");;
     *) fail "--profile must be nsys or none";;
 esac
 
@@ -184,7 +184,7 @@ fi
 # Under Bash 3, an empty array expanded with nounset requires the + form.
 "${prefix[@]+"${prefix[@]}"}" "${command[@]}"
 if [[ "${profile}" == nsys && ( "${verify_copy}" == true || -n "${verify_cast}" ) ]]; then
-    nsys_bin="$(bash "${launcher}" --nsys-binary 2026.4.1)"
+    nsys_bin="$(bash "${launcher}" --nsys-binary 2026.6.1)"
     reports=("${result_dir}"/*.nsys-rep)
     [[ "${#reports[@]}" == 1 && -s "${reports[0]}" ]] || fail "Expected exactly one Nsight Systems report."
     "${nsys_bin}" export --type=sqlite --output="${result_dir}/trace.sqlite" "${reports[0]}"

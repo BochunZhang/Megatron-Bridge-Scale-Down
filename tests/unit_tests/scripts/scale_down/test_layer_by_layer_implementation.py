@@ -22,18 +22,18 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
 @pytest.mark.unit
 def test_nsys_uses_explicit_installation(tmp_path):
     fake = tmp_path / "nsys"
-    fake.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'NVIDIA Nsight Systems version 2026.4.1.9'\n")
+    fake.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'NVIDIA Nsight Systems version 2026.6.1.9'\n")
     fake.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
     env.pop("NSYS_BIN", None)
-    probe = ["bash", str(LAUNCHER), "--nsys-version-check", "2026.4.1"]
+    probe = ["bash", str(LAUNCHER), "--nsys-version-check", "2026.6.1"]
     default = subprocess.check_output([*probe[:2], "--nsys-binary", probe[-1]], env=env, text=True)
-    assert Path(default.strip()) == ROOT / "NsightSystems-2026.4.1/bin/nsys"
+    assert Path(default.strip()) == ROOT / "NsightSystems-2026.6.1/bin/nsys"
     env["NSYS_BIN"] = "nsys"
     assert subprocess.run(probe, env=env, capture_output=True).returncode == 2
     env["NSYS_BIN"] = str(fake)
-    assert subprocess.check_output(probe, env=env, text=True).strip().endswith("2026.4.1.9")
-    assert subprocess.run([*probe[:-1], "2026.4.11"], env=env, capture_output=True).returncode == 2
+    assert subprocess.check_output(probe, env=env, text=True).strip().endswith("2026.6.1.9")
+    assert subprocess.run([*probe[:-1], "2026.6.11"], env=env, capture_output=True).returncode == 2
 
 
 @pytest.mark.unit
@@ -41,7 +41,7 @@ def test_nsys_uses_explicit_installation(tmp_path):
 def test_cast_cases_compare_host_master_placement(tmp_path, case, cast):
     root = tmp_path / "results with spaces"
     script = IMPLEMENTATION / (case + ".sh")
-    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.4.1/bin/nsys"}
+    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.6.1/bin/nsys"}
     result = subprocess.run(
         ["bash", str(script), "--output-dir", str(root), "--dry-run"],
         env=env,
@@ -69,7 +69,7 @@ def test_cast_cases_compare_host_master_placement(tmp_path, case, cast):
 
 @pytest.mark.unit
 def test_short_numbered_case_profiles_last_step(tmp_path):
-    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.4.1/bin/nsys"}
+    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.6.1/bin/nsys"}
     script = IMPLEMENTATION / "01-gpu-reference.sh"
     result = subprocess.run(
         ["bash", str(script), "--output-dir", str(tmp_path), "--steps", "2", "--dry-run"],

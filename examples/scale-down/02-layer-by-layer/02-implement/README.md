@@ -15,7 +15,7 @@ bash "$case_dir/run_tests.sh" --case 03 --case 07 --profile none
 bash "$case_dir/run_tests.sh" --case 03 --case 05
 ```
 
-The Bash launcher looks for `<Bridge root>/NsightSystems-2026.4.1/bin/nsys` for the numbered cases and `NsightSystems-2026.6.1/bin/nsys` for the existing baseline. Set `NSYS_BIN` to a specific executable path for a different installation of the required release. The launcher checks the version before training. Use `--profile none` for loss and policy validation without a trace.
+The Bash launcher looks for `<Bridge root>/NsightSystems-2026.6.1/bin/nsys` for both the numbered cases and the baseline. Set `NSYS_BIN` to a specific executable path for a different installation of the required release. The launcher checks the version before training. Use `--profile none` for loss and policy validation without a trace.
 
 | Cases | Coverage |
 |---|---|
@@ -98,4 +98,4 @@ UCX_PROTO_INFO=y UCX_LOG_LEVEL=info "$train_python" -m megatron.core.pipeline_pa
 
 The storage smoke checks data, capacity reuse and rate caps. Use the UCX protocol output and NIC counters to verify the RDMA lane on the development host.
 
-[HOCCL](https://arxiv.org/abs/2609.34334) · [CUDA stream memory operations](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEMOP.html) · [Nsight Systems 2026.4.1 release](https://forums.developer.nvidia.com/t/nsight-systems-2026-4-1-desktop-server-x86-64-arm-sbsa-release-announcement/378052)
+[HOCCL](https://arxiv.org/abs/2609.34334) · [CUDA stream memory operations](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEMOP.html)
