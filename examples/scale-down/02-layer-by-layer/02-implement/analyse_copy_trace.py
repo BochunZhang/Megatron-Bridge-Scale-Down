@@ -48,7 +48,30 @@ def _prefix(label):
     return next(prefix for prefix in _COPY_PREFIXES if label.startswith(prefix))
 
 
-def _analyze(db, path, chunk_bytes):
+def _check_weight_cast(db, mode):
+    markers = {
+        "offline": "fsdp.cpu_optimizer.publish bucket=*",
+        "online": "fsdp.weight.online_cast bucket=*",
+    }
+    sql = """
+        SELECT DISTINCT n.globalTid >> 24
+        FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
+        WHERE COALESCE(n.text, s.value) GLOB ? AND n.end > n.start
+    """
+    copy_processes = {
+        pid >> 24
+        for pid, _, _, label, *_ in _read(db, "CUPTI_ACTIVITY_KIND_MEMCPY", "event.bytes")
+        if label.startswith(("fsdp.weight.h2d ", "fsdp.weight.prefetch_h2d "))
+    }
+    expected = set(db.execute(sql, (markers[mode],)))
+    opposite = "offline" if mode == "online" else "online"
+    if not copy_processes or not {(pid,) for pid in copy_processes} <= expected:
+        raise ValueError(f"missing weight H2D or {mode} cast NVTX ranges on a training process")
+    if db.execute(sql, (markers[opposite],)).fetchone():
+        raise ValueError(f"found an unexpected {opposite} cast NVTX range")
+
+
+def _analyze(db, path, chunk_bytes, required=()):
     totals = defaultdict(lambda: [0, 0, 0, 0])
     lanes = defaultdict(set)
     for pid, device, stream, label, start, end, size in _read(db, "CUPTI_ACTIVITY_KIND_MEMCPY", "event.bytes"):
@@ -78,8 +101,12 @@ def _analyze(db, path, chunk_bytes):
         }
     }
     for pid, device, stream, label, _, _, size in _read(db, "CUPTI_ACTIVITY_KIND_MEMCPY", "event.bytes"):
-        if (pid, device, stream) in scheduled_lanes and size > chunk_bytes:
+        lane = (pid, device, stream)
+        operation = _prefix(label).rstrip(" .")
+        if (lane in scheduled_lanes or operation in required) and size > chunk_bytes:
             raise ValueError(f"GPU {device}: {label} issued {size} bytes, limit {chunk_bytes}")
+        if operation == "fsdp.cpu_grad.d2h" and operation in required and "activation.offload.dx" not in lanes[lane]:
+            raise ValueError(f"GPU {device}: main-gradient D2H did not use the priority dx copy stream")
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(("process", "gpu", "operation", "chunks", "bytes", "max_chunk_bytes", "sum_dma_ns"))
@@ -96,11 +123,14 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--chunk-bytes", type=int, default=4 * 1024**2)
     parser.add_argument("--require", choices=[prefix.rstrip(" .") for prefix in _COPY_PREFIXES], action="append")
+    parser.add_argument("--weight-cast", choices=("offline", "online"))
     args = parser.parse_args()
     output = args.output or args.sqlite.with_suffix(".copy.csv")
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            found = _analyze(db, output, args.chunk_bytes)
+            found = _analyze(db, output, args.chunk_bytes, args.require or ())
+            if args.weight_cast:
+                _check_weight_cast(db, args.weight_cast)
         missing = set(args.require or ()) - found
         if missing:
             raise ValueError(f"missing required copy paths {sorted(missing)}")

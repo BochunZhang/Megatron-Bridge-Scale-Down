@@ -37,6 +37,10 @@ def _normalize_tier(value: object, field_name: str, *, legacy_suffix: str = "") 
     raise ValueError(f"Layer-by-layer {field_name} must be gpu, cpu, or nvme, got {value!r}.")
 
 
+def _canonical_weight_cast(value: str) -> str:
+    return "offline" if value == "post_step" else value
+
+
 def configure_layer_by_layer(config: ConfigContainer) -> None:
     """Enable the native schedule and configure Megatron-FSDP storage tiers."""
     offload = config.layer_by_layer
@@ -72,7 +76,8 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         offload.recompute_group_size == 1 or (offload.recompute == "full" and offload.recompute_group_size > 1)
     ):
         raise ValueError("Grouped layer-by-layer recompute requires full recompute and a positive group size.")
-    if offload.weight_cast not in ("post_step", "online") or offload.copy_chunk_bytes < 0:
+    offload.weight_cast = _canonical_weight_cast(offload.weight_cast)
+    if offload.weight_cast not in ("offline", "online") or offload.copy_chunk_bytes < 0:
         raise ValueError("Layer-by-layer requires a valid cast policy and non-negative copy chunk size.")
     if offload.cpu_optimizer not in ("grace_adam", "torch") or offload.cpu_threads < 1:
         raise ValueError("Layer-by-layer requires a valid CPU optimizer and a positive CPU thread count.")
@@ -207,10 +212,14 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     ddp.fsdp_cpu_grad_accumulation = cpu_optimizer and not layerwise_grace_adam
     ddp.fsdp_cpu_optimizer = cpu_optimizer
     ddp.fsdp_nvme_path = offload.nvme_dir if nvme_parameters or nvme_optimizer else None
+    # Older Megatron-LM baselines used post_step for the same offline path.
+    weight_cast = offload.weight_cast
+    if weight_cast == "offline" and getattr(type(ddp), "fsdp_layer_by_layer_weight_cast", None) == "post_step":
+        weight_cast = "post_step"
     for name, value, requires_update in (
         ("fsdp_nvme_optimizer_only", nvme_optimizer_only, nvme_optimizer_only),
         ("fsdp_nvme_backend", offload.fsdp_nvme_backend, offload.fsdp_nvme_backend != "native"),
-        ("fsdp_layer_by_layer_weight_cast", offload.weight_cast, offload.weight_cast != "post_step"),
+        ("fsdp_layer_by_layer_weight_cast", weight_cast, offload.weight_cast != "offline"),
         ("fsdp_layer_by_layer_copy_chunk_bytes", offload.copy_chunk_bytes, offload.copy_chunk_bytes != 4 * 1024**2),
     ):
         if hasattr(ddp, name):
@@ -309,7 +318,9 @@ def log_layer_by_layer_result(
                 "recompute": getattr(config.model, "layer_by_layer_recompute", "full"),
                 "recompute_modules": config.model.recompute_modules,
                 "recompute_group_size": getattr(config.model, "layer_by_layer_recompute_group_size", 1),
-                "weight_cast": getattr(config.ddp, "fsdp_layer_by_layer_weight_cast", "post_step"),
+                "weight_cast": _canonical_weight_cast(
+                    getattr(config.ddp, "fsdp_layer_by_layer_weight_cast", "offline")
+                ),
                 "copy_chunk_bytes": getattr(config.ddp, "fsdp_layer_by_layer_copy_chunk_bytes", 0),
                 "fsdp_layer_by_layer_cpu_optimizer": getattr(config.ddp, "fsdp_layer_by_layer_cpu_optimizer", False),
                 "fsdp_layer_by_layer_overlap_cpu_optimizer": getattr(

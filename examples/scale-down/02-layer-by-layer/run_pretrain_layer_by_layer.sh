@@ -4,6 +4,41 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
+
+# The sweep records this same prefix in command.txt and hands it back to this
+# launcher for execution. Keep baseline and numbered tests on one profiler path.
+case "${1:-}" in
+    --nsys-command|--nsys-version-check|--nsys-binary)
+        required="$2"
+        nsys_bin="${NSYS_BIN:-${repo_root}/NsightSystems-${required}/bin/nsys}"
+        if [[ "${nsys_bin}" != */* ]]; then
+            printf '%s\n' "Set NSYS_BIN to an executable path for Nsight Systems ${required}." >&2
+            exit 2
+        fi
+        [[ "${nsys_bin}" == /* ]] || nsys_bin="${repo_root}/${nsys_bin}"
+        case "$1" in
+            --nsys-command)
+                printf '%s\0' "${nsys_bin}" profile --trace=cuda,nvtx --sample=none \
+                    --cpuctxsw=system-wide --capture-range=cudaProfilerApi --capture-range-end=stop \
+                    "--output=$3" --gpu-metrics-devices=none;;
+            --nsys-binary)
+                printf '%s\n' "${nsys_bin}";;
+            --nsys-version-check)
+                if [[ ! -f "${nsys_bin}" || ! -x "${nsys_bin}" ]]; then
+                    printf '%s\n' "Nsight Systems ${required} executable missing at ${nsys_bin}. Set NSYS_BIN to its path." >&2
+                    exit 2
+                fi
+                version="$("${nsys_bin}" --version)"
+                version_regex="${required//./\\.}"
+                if [[ ! "${version}" =~ ^NVIDIA\ Nsight\ Systems\ version\ ${version_regex}([.[:space:]-]|$) ]]; then
+                    printf '%s\n' "Expected Nsight Systems ${required} at ${nsys_bin}, got ${version}." >&2
+                    exit 2
+                fi
+                printf '%s\n' "${version}";;
+        esac
+        exit 0;;
+esac
+
 python_command=(uv run --project "${repo_root}" --no-sync python)
 if [[ -n "${PYTHON:-}" ]]; then
     python_command=("${PYTHON}")

@@ -996,8 +996,8 @@ class LayerByLayerRecipeConfig:
     """Recompute policy for decoder layers."""
     recompute_group_size: int = 1
     """Save one layer input per group in full recompute."""
-    weight_cast: Literal["post_step", "online"] = "post_step"
-    """Cast master weights immediately after the update or immediately before gather."""
+    weight_cast: Literal["offline", "online", "post_step"] = "offline"
+    """Publish BF16 after the FP32 optimizer update or cast FP32 on GPU before all-gather."""
     copy_chunk_bytes: int = 4 * 1024**2
     """Maximum bytes in one priority-scheduled copy; 0 reverts to direct copies."""
     fsdp_nvme_backend: Literal["native", "rdma"] = "native"

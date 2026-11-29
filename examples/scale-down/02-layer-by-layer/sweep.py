@@ -29,6 +29,7 @@ _DEFAULT_GPUS_PER_NODE = 4
 _NSYS_VERSION = "2026.6.1"
 _PLACEMENTS = ("gpu", "cpu", "nvme")
 _EXAMPLE_DIR = "examples/scale-down/02-layer-by-layer"
+_BASH_LAUNCHER = _REPO / _EXAMPLE_DIR / "run_pretrain_layer_by_layer.sh"
 _DENSE_RECIPE = "qwen35_text_27b_pretrain_4gpu_gb200_bf16_layer_by_layer_config"
 _EXPERT_RECIPE = "qwen35_text_35b_a3b_pretrain_4gpu_gb200_bf16_layer_by_layer_config"
 _DEFAULT_NUM_EXPERTS = 16
@@ -332,28 +333,11 @@ def _arguments() -> argparse.Namespace:
     return args
 
 
-def _nsys_binary(version: str = _NSYS_VERSION) -> str:
-    if override := os.environ.get("NSYS_BIN"):
-        return override
-    candidates = (
-        _REPO / f"NsightSystems-{version}/bin/nsys",
-        Path(f"/opt/nvidia/nsight-systems/{version}/bin/nsys"),
-        Path(f"/opt/nvidia/nsight-systems/{version}/target-linux-sbsa-armv8/nsys"),
-    )
-    return next((str(path) for path in candidates if path.is_file()), shutil.which("nsys") or str(candidates[0]))
-
-
-def _check_nsys_version(required: str = _NSYS_VERSION) -> str:
-    binary = _nsys_binary(required)
+def _nsys_launcher(*args: str) -> bytes:
     try:
-        version = subprocess.check_output(
-            [binary, "--version"], cwd=_REPO, stderr=subprocess.STDOUT, text=True
-        ).strip()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(f"Cannot run {binary}. Set NSYS_BIN to Nsight Systems {required}.") from exc
-    if not re.match(rf"^NVIDIA Nsight Systems version {re.escape(required)}([.\s-]|$)", version):
-        raise RuntimeError(f"Expected Nsight Systems {required} at {binary}. Got {version!r}.")
-    return version
+        return subprocess.check_output(["bash", str(_BASH_LAUNCHER), *args], cwd=_REPO, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(exc.stderr.decode(errors="replace").strip() or "Nsight Systems launch failed.") from exc
 
 
 def _profile_report(args: argparse.Namespace, layers: int, results: Path) -> Path:
@@ -483,20 +467,12 @@ def _command(
         if args.gpu_per_node is not None:
             # The recipe defaults to ranks 0-3. Every tray needs a capture at larger world sizes.
             command.append("profiling.profile_ranks=[]")
-        if args.optimizer_backend == "grace_adam":
+        if args.optimizer_backend == "grace_adam" or getattr(args, "implementation_case", False):
             command.append("profiling.nvtx_ranges=true")
-        command = [
-            _nsys_binary(getattr(args, "nsys_version", _NSYS_VERSION)),
-            "profile",
-            "--trace=cuda,nvtx",
-            "--sample=none",
-            "--cpuctxsw=system-wide",
-            "--capture-range=cudaProfilerApi",
-            "--capture-range-end=stop",
-            f"--output={report.with_suffix('')}",
-            "--gpu-metrics-devices=none",
-            *command,
-        ]
+        prof = _nsys_launcher(
+            "--nsys-command", getattr(args, "nsys_version", _NSYS_VERSION), str(report.with_suffix(""))
+        )
+        command = [*map(os.fsdecode, prof.split(b"\0")[:-1]), *command]
     return [
         "env",
         "-u",
@@ -686,6 +662,7 @@ def _write_launch(
         "optimizer_tier": args.optimizer_tier,
         "optimizer_backend": args.optimizer_backend,
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
+        "recipe_overrides": args.override,
         "cpu_threads": args.cpu_threads if args.optimizer_backend is not None else None,
         "nvme_path": str(nvme_dir) if nvme_dir is not None else None,
         "profile": args.profile,
@@ -863,10 +840,14 @@ def main() -> int:
     nvme_dir = args.nvme_dir.absolute() if use_nvme else None
     if args.dry_run:
         results = args.results_dir or Path("results/02-layer-by-layer-<unique>")
-        for layers in args.layers:
-            scratch = nvme_dir / f"layer-by-layer-{layers}-<unique>" if nvme_dir is not None else None
-            report = _profile_report(args, layers, results.absolute())
-            _LOG.info("%s", shlex.join(_command(args, layers, scratch, report)))
+        try:
+            for layers in args.layers:
+                scratch = nvme_dir / f"layer-by-layer-{layers}-<unique>" if nvme_dir is not None else None
+                report = _profile_report(args, layers, results.absolute())
+                _LOG.info("%s", shlex.join(_command(args, layers, scratch, report)))
+        except RuntimeError as exc:
+            _LOG.error("%s", exc)
+            return 2
         return 0
     if nvme_dir is not None and not nvme_dir.is_dir():
         _LOG.error("NVMe directory does not exist: %s", nvme_dir)
@@ -881,7 +862,11 @@ def main() -> int:
             missing = [path for path in _LM_IMPLEMENT_SOURCE_FILES if not (lm_dir / path).is_file()]
             if missing:
                 raise RuntimeError(f"MEGATRON-LM layer-by-layer-1129 sources missing under {lm_dir}: {missing}")
-        nsys_version = _check_nsys_version(args.nsys_version) if args.profile == "nsys" else None
+        nsys_version = (
+            os.fsdecode(_nsys_launcher("--nsys-version-check", args.nsys_version)).strip()
+            if args.profile == "nsys"
+            else None
+        )
         worker_overrides = (
             resolve_network(os.environ, multi_node=args.nnodes > 1) if args.single_case_layout or nsys_version else {}
         )
@@ -936,7 +921,9 @@ def main() -> int:
     if args.implementation_case:
         lm_source_files += _LM_IMPLEMENT_SOURCE_FILES
         bridge_source_files += tuple(
-            str(path.relative_to(_REPO)) for path in sorted((_REPO / _EXAMPLE_DIR / "02-implement").glob("*.py"))
+            str(path.relative_to(_REPO))
+            for path in sorted((_REPO / _EXAMPLE_DIR / "02-implement").iterdir())
+            if path.is_file() and path.suffix in (".py", ".sh")
         )
     source_hashes = {
         f"{prefix}/{path}": hashlib.sha256((root / path).read_bytes()).hexdigest()
