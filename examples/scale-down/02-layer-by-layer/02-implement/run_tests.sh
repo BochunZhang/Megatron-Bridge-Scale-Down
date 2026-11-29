@@ -151,7 +151,7 @@ for ((index=0; index < ${#names[@]}; index++)); do
     if ! target="$(bash "${scripts[index]}" --print-result-dir ${forwarded[@]+"${forwarded[@]}"})"; then
         fail "Cannot resolve a result directory for ${names[index]}"
     fi
-    [[ "$target" == /*/"${names[index]}" && "$target" != *$'\n'* ]] ||
+    [[ "$target" == /*/"${names[index]}"/model_*/node0 && "$target" != *$'\n'* ]] ||
         fail "Invalid result directory for ${names[index]}: $target"
     targets[index]="$target"
 done
@@ -171,7 +171,7 @@ fi
 
 completed() {
     local target="$1"
-    [[ -d "$target" && ! -L "$target" && -f "$target/case_passed" ]] &&
+    [[ -d "$target" && ! -L "$target" && ! -L "${target%/*}" && -f "$target/case_passed" ]] &&
         grep -qx 'status=0' "$target/run_info.txt" 2>/dev/null
 }
 
@@ -187,22 +187,23 @@ retain_log() {
 }
 
 archive_failure() {
-    local target="$1" pending="$2" status="$3" archive
+    local pending="$2" status="$3" model_dir="${1%/*}" archive
     while :; do
-        archive="$target-fail-$(TZ=Asia/Hong_Kong date +%y%m%d-%H%M%S)"
+        archive="$model_dir-fail-$(TZ=Asia/Hong_Kong date +%y%m%d-%H%M%S)"
         if [[ ! -e "$archive" && ! -L "$archive" ]]; then break; fi
         sleep 1
     done
-    if [[ -d "$target" && ! -L "$target" ]]; then
-        mv -- "$target" "$archive"
+    if [[ -d "$model_dir" && ! -L "$model_dir" ]]; then
+        mv -- "$model_dir" "$archive"
     else
         mkdir -- "$archive"
-        if [[ -e "$target" || -L "$target" ]]; then
-            mv -- "$target" "$archive/result-path"
+        if [[ -e "$model_dir" || -L "$model_dir" ]]; then
+            mv -- "$model_dir" "$archive/result-path"
         fi
     fi
-    retain_log "$pending" "$archive"
-    printf 'status=%s\n' "$status" >"$archive/runner_status.txt"
+    mkdir -p -- "$archive/node0"
+    retain_log "$pending" "$archive/node0"
+    printf 'status=%s\n' "$status" >"$archive/node0/runner_status.txt"
     printf 'Archived incomplete or failed result: %s\n' "$archive" >&2
 }
 
@@ -265,20 +266,21 @@ for ((index=0; index < ${#names[@]}; index++)); do
         failed=1
         continue
     fi
-    mkdir -p -- "${target%/*}"
-    exec 9>>"$target.lock"
+    model_dir="${target%/*}"
+    mkdir -p -- "${model_dir%/*}"
+    exec 9>>"$model_dir.lock"
     if ! claim_target; then
         printf 'Already running: %s\n' "$target" >&2
         failed=1
         exec 9>&-
         continue
     fi
-    pending="$target.launcher.pending"
+    pending="$model_dir.launcher.pending"
     if completed "$target"; then
         retain_log "$pending" "$target"
         printf 'Skip completed: %s\n' "$target"
     else
-        if [[ -e "$target" || -L "$target" || -f "$pending" ]]; then
+        if [[ -e "$model_dir" || -L "$model_dir" || -f "$pending" ]]; then
             archive_failure "$target" "$pending" 1
         fi
         active_target="$target"

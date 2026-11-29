@@ -15,6 +15,7 @@ case "${*: -1}" in
 esac
 
 layers=8 steps=10 seq_length=4096 microbatches=4 micro_batch_size=1 profile=nsys
+model_type=dense num_experts=16
 profile_start="" profile_end=""
 loss_atol=0.002 loss_rtol=0.001
 output_dir="${OUTPUT_DIR:-${repo_root}/results/02-layer-by-layer/02-implement}"
@@ -35,11 +36,14 @@ while (( $# )); do
         --model-type|--num-experts|--activation-nvme-backend|--learning-rate|--override)
             [[ "${user_options}" == false ]] || fail "$1 is fixed by the numbered case."
             [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
-            if [[ "$1" == --override ]]; then
-                case "$2" in
-                    layer_by_layer.copy_chunk_bytes=*) chunk_bytes="${2#*=}";;
-                esac
-            fi
+            case "$1" in
+                --model-type) model_type="$2";;
+                --num-experts) num_experts="$2";;
+                --override)
+                    case "$2" in
+                        layer_by_layer.copy_chunk_bytes=*) chunk_bytes="${2#*=}";;
+                    esac;;
+            esac
             args+=("$1" "$2")
             shift 2;;
         --output-dir|--results-dir|--megatron-lm|--nvme|--nvme-dir|--nvme-path|--rdma-rendezvous|\
@@ -98,13 +102,28 @@ done
 if [[ "${loss_atol}" =~ ^0+(\.0+)?$ && "${loss_rtol}" =~ ^0+(\.0+)?$ ]]; then
     deterministic=true
 fi
+width=full
 if [[ "${full_size}" == false ]]; then
+    width=tiny
     args+=(--tiny)
 fi
 if [[ "${deterministic}" == true ]]; then
     args+=(--deterministic)
 fi
 
+expert_tag="" ep=1
+case "${model_type}" in
+    dense) model=27b;;
+    expert) model=35b_a3b; expert_tag="-experts_${num_experts}"; ep=4;;
+    *) fail "--model-type must be dense or expert";;
+esac
+gbs=$((micro_batch_size * microbatches * 4))
+model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_off"
+model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_4-iters_${steps}"
+model_name+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
+if [[ "${deterministic}" == true ]]; then
+    model_name+="-deterministic"
+fi
 case "${profile}" in
     none) ;;
     nsys)
@@ -114,13 +133,14 @@ case "${profile}" in
         profile_end="${profile_end:-$((profile_start + 1))}"
         [[ "${profile_end}" =~ ^[1-9][0-9]*$ ]] && (( profile_start < profile_end && profile_end <= steps )) ||
             fail "Profile range must fit in the training step count."
+        model_name+="-capture_${profile_start}_${profile_end}"
         args+=(--nsys-version 2026.6.1 --profile-start "${profile_start}" --profile-end "${profile_end}");;
     *) fail "--profile must be nsys or none";;
 esac
 
 [[ "${output_dir}" == /* ]] || output_dir="${PWD}/${output_dir}"
 result_parent="${output_dir%/}"
-result_dir="${result_parent}/${case_name}"
+result_dir="${result_parent}/${case_name}/${model_name}/node0"
 if [[ "${print_result_dir}" == true ]]; then
     printf '%s\n' "${result_dir}"
     exit 0
@@ -169,7 +189,8 @@ if [[ "${dry_run}" == true ]]; then
 fi
 
 if [[ "${reference}" != - ]]; then
-    [[ -f "${result_parent}/${reference}/case_passed" ]] || fail "Run reference ${reference} first via run_tests.sh."
+    [[ -f "${result_parent}/${reference}/${model_name}/node0/case_passed" ]] ||
+        fail "Run reference ${reference} first via run_tests.sh."
 fi
 
 # Under Bash 3, an empty array expanded with nounset requires the + form.

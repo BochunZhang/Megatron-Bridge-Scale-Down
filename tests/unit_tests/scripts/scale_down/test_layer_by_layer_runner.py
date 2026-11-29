@@ -24,6 +24,7 @@ _FAKE_CASE = r"""
 set -euo pipefail
 name="$1"; reference="$2"; requirement="$3"; shift 3
 target=""
+profile=nsys
 mode=run
 while (( $# )); do
     case "$1" in
@@ -32,12 +33,13 @@ while (( $# )); do
         --print-result-dir) mode=result; shift;;
         --dry-run) mode=dry; shift;;
         --output-dir) target="$2"; shift 2;;
-        --profile|--nvme-dir|--rdma-rendezvous) shift 2;;
+        --profile) profile="$2"; shift 2;;
+        --nvme-dir|--rdma-rendezvous) shift 2;;
         --with-rdma) shift;;
         *) exit 2;;
     esac
 done
-target="$target/$name"
+target="$target/$name/model_fixture-profile_$profile/node0"
 case "$mode" in
     result) printf '%s\n' "$target"; exit 0;;
     dry) printf 'Dry case %s\n' "$name"; exit 0;;
@@ -46,7 +48,7 @@ printf 'Output from %s\n' "$name"
 if [[ "${CASE_FAIL_BEFORE:-}" == "$name" ]]; then
     exit 17
 fi
-mkdir -- "$target"
+mkdir -p -- "$target"
 if [[ "${CASE_FAIL_AFTER:-}" == "$name" ]]; then
     printf 'status=18\n' >"$target/run_info.txt"
     exit 18
@@ -99,23 +101,23 @@ def test_selects_ordered_references_without_writes_in_dry_run(runner):
 
 
 @pytest.mark.unit
-def test_reuses_passing_cases_per_output_directory(runner):
+def test_reuses_passing_cases_per_model_configuration(runner):
     command, env, results = runner
     flags = ("--case", "02-cpu-greedy")
     subprocess.run(command(*flags), env=env, check=True, capture_output=True, text=True)
     again = subprocess.run(command(*flags), env=env, check=True, capture_output=True, text=True)
     assert again.stdout.count("Skip completed:") == 2
-    assert (results / "02-cpu-greedy/launcher.log").read_text() == "Output from 02-cpu-greedy\n"
-    other_results = results.with_name("profiled results")
+    case = results / "02-cpu-greedy"
+    assert (case / "model_fixture-profile_none/node0/launcher.log").read_text() == "Output from 02-cpu-greedy\n"
     profile = subprocess.run(
-        command(*flags, "--profile", "nsys", "--output-dir", str(other_results)),
+        command(*flags, "--profile", "nsys"),
         env=env,
         check=True,
         capture_output=True,
         text=True,
     )
     assert "Running 02-cpu-greedy" in profile.stdout
-    assert (other_results / "02-cpu-greedy/case_passed").is_file()
+    assert (case / "model_fixture-profile_nsys/node0/case_passed").is_file()
 
 
 @pytest.mark.unit
@@ -129,39 +131,41 @@ def test_failures_archive_with_hong_kong_timestamp_and_next_run_retries(runner):
     )
     assert first.returncode == 1
     assert "Blocked 02-cpu-greedy" in first.stderr
-    assert not (results / "01-gpu-reference").exists()
+    assert not (results / "01-gpu-reference/model_fixture-profile_none").exists()
     for case, status in (("01-gpu-reference", 17), ("06-independent", 18)):
-        (archive,) = results.glob(f"{case}-fail-*")
-        stamp = archive.name.removeprefix(f"{case}-fail-")
+        (archive,) = (results / case).glob("model_fixture-profile_none-fail-*")
+        stamp = archive.name.removeprefix("model_fixture-profile_none-fail-")
         assert re.fullmatch(r"\d{6}-\d{6}", stamp)
         now = datetime.now(ZoneInfo("Asia/Hong_Kong")).replace(tzinfo=None)
         assert abs(now - datetime.strptime(stamp, "%y%m%d-%H%M%S")) < timedelta(minutes=1)
-        assert (archive / "runner_status.txt").read_text() == f"status={status}\n"
-        assert (archive / "launcher.log").read_text() == f"Output from {case}\n"
+        assert (archive / "node0/runner_status.txt").read_text() == f"status={status}\n"
+        assert (archive / "node0/launcher.log").read_text() == f"Output from {case}\n"
     subprocess.run(command("--case", "02", "--case", "06"), env=env, check=True, capture_output=True, text=True)
     for case in ("01-gpu-reference", "02-cpu-greedy", "06-independent"):
-        assert (results / case / "case_passed").is_file()
+        assert (results / case / "model_fixture-profile_none/node0/case_passed").is_file()
 
 
 @pytest.mark.unit
 def test_preserves_incomplete_result_and_log_with_different_archive_names(runner):
     command, env, results = runner
-    target = results / "06-independent"
+    case = results / "06-independent"
+    model = case / "model_fixture-profile_none"
+    target = model / "node0"
     target.mkdir(parents=True)
     (target / "run_info.txt").write_text("status=0\n")
-    pending = target.with_name(f"{target.name}.launcher.pending")
+    pending = model.with_name(f"{model.name}.launcher.pending")
     pending.write_text("Older interrupted output\n")
     retry = subprocess.run(
         command("--case", "06"),
-        env={**env, "CASE_FAIL_BEFORE": target.name},
+        env={**env, "CASE_FAIL_BEFORE": case.name},
         capture_output=True,
         text=True,
     )
     assert retry.returncode == 1
-    archives = sorted(results.glob(f"{target.name}-fail-*"))
+    archives = sorted(case.glob(f"{model.name}-fail-*"))
     assert len(archives) == 2
-    assert (archives[0] / "launcher.log").read_text() == "Older interrupted output\n"
-    assert (archives[1] / "runner_status.txt").read_text() == "status=17\n"
+    assert (archives[0] / "node0/launcher.log").read_text() == "Older interrupted output\n"
+    assert (archives[1] / "node0/runner_status.txt").read_text() == "status=17\n"
 
 
 @pytest.mark.unit
@@ -191,10 +195,12 @@ def test_external_rdma_reserves_one_case_and_filters_optional_default_cases(runn
 @pytest.mark.unit
 def test_active_case_is_locked_and_sigterm_archives_the_interrupted_run(runner):
     command, env, results = runner
-    target = results / "06-independent"
-    flags = ("--case", target.name)
+    case = results / "06-independent"
+    model = case / "model_fixture-profile_none"
+    target = model / "node0"
+    flags = ("--case", case.name)
     active = subprocess.Popen(
-        command(*flags), env={**env, "CASE_HOLD": target.name}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        command(*flags), env={**env, "CASE_HOLD": case.name}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
     try:
         deadline = time.monotonic() + 10
@@ -209,8 +215,8 @@ def test_active_case_is_locked_and_sigterm_archives_the_interrupted_run(runner):
         active.terminate()
         active.communicate(timeout=15)
     assert active.returncode == 143
-    (archive,) = results.glob(f"{target.name}-fail-*")
-    assert (archive / "started").is_file()
-    assert (archive / "runner_status.txt").read_text() == "status=143\n"
+    (archive,) = case.glob(f"{model.name}-fail-*")
+    assert (archive / "node0/started").is_file()
+    assert (archive / "node0/runner_status.txt").read_text() == "status=143\n"
     subprocess.run(command(*flags), env=env, check=True, capture_output=True, text=True)
     assert (target / "case_passed").is_file()

@@ -55,20 +55,21 @@ def _expected_policies(launch):
 
 
 def _case_losses(case, launch):
+    name = case.parent.parent.name
     text = (case / "train.log").read_text(encoding="utf-8")
     records = [json.loads(line.split(_PREFIX, 1)[1]) for line in text.splitlines() if _PREFIX in line]
     if len(records) != 1:
-        raise ValueError(f"{case.name}: expected one runtime result, found {len(records)}")
+        raise ValueError(f"{name}: expected one runtime result, found {len(records)}")
     actual = records[0]
     expected = _expected_policies(launch)
     wrong = {key: (actual.get(key), value) for key, value in expected.items() if actual.get(key) != value}
     if wrong:
-        raise ValueError(f"{case.name}: observed and expected policies differ: {wrong}")
+        raise ValueError(f"{name}: observed and expected policies differ: {wrong}")
     points = [(int(step), float(loss)) for step, loss in _LOSS.findall(text)]
     if [step for step, _ in points] != list(range(1, launch["train_iters"] + 1)) or any(
         not math.isfinite(loss) for _, loss in points
     ):
-        raise ValueError(f"{case.name}: expected one finite loss per optimizer step, found {points}")
+        raise ValueError(f"{name}: expected one finite loss per optimizer step, found {points}")
     return [loss for _, loss in points]
 
 
@@ -93,7 +94,7 @@ def main():
         paired_losses = None
         delta = None
         if args.reference != "-":
-            reference = args.case.with_name(args.reference)
+            reference = args.case.parents[2] / args.reference / args.case.parent.name / args.case.name
             if not (reference / "case_passed").is_file():
                 raise ValueError(f"reference is incomplete: {reference}")
             reference_launch = _launch(reference)
@@ -104,9 +105,9 @@ def main():
             delta = max(differences)
             for step, (difference, ref) in enumerate(zip(differences, paired_losses, strict=True), start=1):
                 if difference > args.loss_atol + args.loss_rtol * abs(ref):
-                    raise ValueError(f"loss differs from {reference.name} at step {step}; max delta {delta:.6g}")
+                    raise ValueError(f"loss differs from {args.reference} at step {step}; max delta {delta:.6g}")
         evidence = {
-            "case": args.case.name,
+            "case": args.case.parent.parent.name,
             "reference": None if args.reference == "-" else args.reference,
             "max_abs_loss_delta": delta,
             "loss_atol": args.loss_atol,
