@@ -22,6 +22,16 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 `--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁和采集命令。`--metrics-set` 可替换默认 GB200 GPU 指标配置。
 
+### CUDA Graph
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --cuda-graph
+```
+
+加 `--cuda-graph` 后，每个 rank 在预热后捕获一轮的 AG、RS 和配置的 GEMM，再回放 10 轮。无 GEMM 组的图只含 AG 和 RS。每次回放结束后，各 rank 仍同步再进入下一轮。当前 NCCL 2.32.3 路径需要 CUDA driver API 12.9 或更新版本，以支持图内多个 communicator 的重叠。 [NCCL CUDA Graph 用法](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html)
+
+图回放结果的目录名与报告名带 `-cuda-graph`。Nsight 按节点采集，仍可查看各个 AG、RS 和 GEMM kernel，离线分析按每轮 graph launch 归因。 [Nsight CUDA Graph Trace](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
+
 ### 多 host
 
 `--gpu` 和 `--gpus` 都指定总卡数。例如 `--gpu 16` 是 4 个 host。每台 host 各运行一次相同的命令，使用相同的 master 地址、端口和实验参数，并将 `--node-rank` 分别设为 0、1、2、3。

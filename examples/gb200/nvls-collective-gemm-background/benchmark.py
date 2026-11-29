@@ -102,53 +102,125 @@ class _SymmetricCollective:
                 raise RuntimeError(f"rank {self._rank}: {self._name} result does not match {value}")
 
 
+class _RoundTiming:
+    def __init__(self, operations: list[_Operation], *, capture: bool) -> None:
+        # Captured timing events must record timestamps on each replay.
+        options = {"enable_timing": True, "external": True} if capture else {"enable_timing": True}
+        self.origin = torch.cuda.Event(**options)
+        self.done = torch.cuda.Event(**options)
+        self.intervals = {
+            name: (torch.cuda.Event(**options), torch.cuda.Event(**options)) for name, _, _ in operations
+        }
+
+    def read(self) -> dict[str, float]:
+        """Return stream and origin-to-completion durations for a finished round."""
+        return {
+            **{f"{name}_ms": begin.elapsed_time(end) for name, (begin, end) in self.intervals.items()},
+            **{f"{name}_completion_ms": self.origin.elapsed_time(end) for name, (_, end) in self.intervals.items()},
+            "makespan_ms": self.origin.elapsed_time(self.done),
+        }
+
+
+_CapturedRound = tuple[torch.cuda.CUDAGraph, _RoundTiming]
+
+
+def _enqueue_round(
+    operations: list[_Operation],
+    control: torch.cuda.Stream,
+    timing: _RoundTiming,
+    *,
+    capture: bool,
+    round_index: int | None,
+) -> None:
+    timing.origin.record(control)
+    # In a capture the fork and join need internal dependency events.
+    ready = control.record_event() if capture else timing.origin
+    rank = dist.get_rank()
+    for name, stream, launches in operations:
+        begin, end = timing.intervals[name]
+        with torch.cuda.stream(stream):
+            stream.wait_event(ready)
+            begin.record(stream)
+            for index, launch in enumerate(launches):
+                operation = f"gemm/{index}" if name == "gemm" else name
+                label = f"nvls-gemm/{rank}/{round_index}/{operation}"
+                with nvtx.range(label) if round_index is not None else nullcontext():
+                    launch()
+            end.record(stream)
+
+    # Record all launches before joining any stream to the capture origin.
+    for name, stream, _ in operations:
+        if capture:
+            control.wait_stream(stream)
+        else:
+            control.wait_event(timing.intervals[name][1])
+    timing.done.record(control)
+
+
+def _capture_round(operations: list[_Operation], control: torch.cuda.Stream, *, cleanup: ExitStack) -> _CapturedRound:
+    graph = torch.cuda.CUDAGraph()
+    timing = _RoundTiming(operations, capture=True)
+
+    def reset_graph(_operations: list[_Operation], _timing: _RoundTiming) -> None:
+        try:
+            control.synchronize()
+        finally:
+            graph.reset()
+
+    # Keep tensors and timing events alive until the graph has been destroyed.
+    cleanup.callback(reset_graph, operations, timing)
+    with torch.cuda.graph(graph, stream=control):
+        _enqueue_round(operations, control, timing, capture=True, round_index=None)
+    return graph, timing
+
+
 def _run_round(
     operations: list[_Operation],
     control: torch.cuda.Stream,
     gate: LaunchGate,
     *,
     round_index: int | None,
+    captured: _CapturedRound | None = None,
 ) -> dict[str, float]:
-    origin = torch.cuda.Event(enable_timing=True)
-    done = torch.cuda.Event(enable_timing=True)
-    intervals = {
-        name: (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for name, _, _ in operations
-    }
-    rank = dist.get_rank()
+    timing = _RoundTiming(operations, capture=False) if captured is None else captured[1]
 
     gate.arm(control)
     try:
-        origin.record(control)
         # Queue both communications first. All three streams are released by
         # the same event and the two NCCL streams have the higher priority.
-        for name, stream, launches in operations:
-            begin, end = intervals[name]
-            with torch.cuda.stream(stream):
-                stream.wait_event(origin)
-                begin.record(stream)
-                for index, launch in enumerate(launches):
-                    operation = f"gemm/{index}" if name == "gemm" else name
-                    label = f"nvls-gemm/{rank}/{round_index}/{operation}"
-                    with nvtx.range(label) if round_index is not None else nullcontext():
-                        launch()
-                end.record(stream)
-            control.wait_event(end)
-        done.record(control)
+        if captured is None:
+            _enqueue_round(operations, control, timing, capture=False, round_index=round_index)
+        else:
+            graph, _ = captured
+            gemm_count = next((len(launches) for name, _, launches in operations if name == "gemm"), 0)
+            label = f"nvls-gemm-graph/{dist.get_rank()}/{round_index}/{gemm_count}"
+            with torch.cuda.stream(control), nvtx.range(label) if round_index is not None else nullcontext():
+                graph.replay()
         # Each rank queues the complete round before any GPU begins executing it.
         dist.barrier()
     finally:
         gate.release()
 
-    done.synchronize()
+    if captured is None:
+        timing.done.synchronize()
+    else:
+        control.synchronize()
     if gate.watchdog_fired():
         raise RuntimeError("CUDA launch gate timed out before the whole round was queued")
     # A local join is insufficient if another rank's GEMMs are still running.
     dist.barrier()
-    return {
-        **{f"{name}_ms": begin.elapsed_time(end) for name, (begin, end) in intervals.items()},
-        **{f"{name}_completion_ms": origin.elapsed_time(end) for name, (_, end) in intervals.items()},
-        "makespan_ms": origin.elapsed_time(done),
-    }
+    return timing.read()
+
+
+def _require_graph_driver() -> None:
+    driver = ctypes.CDLL("libcuda.so.1")
+    version = ctypes.c_int()
+    status = driver.cuDriverGetVersion(ctypes.byref(version))
+    if status != 0 or version.value < 12090:
+        raise RuntimeError(
+            f"--cuda-graph needs CUDA driver API 12.9 or newer for concurrent NCCL graph launches "
+            f"(cuDriverGetVersion status {status}, version code {version.value})"
+        )
 
 
 def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_bytes: int) -> dict[str, object]:
@@ -166,7 +238,7 @@ def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_by
         "world_size": len(timings_by_rank),
         "payload_bytes_per_collective": size_bytes,
         "bandwidth_unit": "GB/s",
-        "time_basis": "Maximum rank-local CUDA event duration from gate release to collective completion",
+        "time_basis": "Maximum rank-local CUDA event duration from round origin to collective completion",
         "rounds": rounds,
     }
     for op in ("ag", "rs"):
@@ -182,15 +254,18 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     world = dist.get_world_size()
     gemm_count = args.gemm_count if args.gemm else 0
     mode = "gemm" if args.gemm else "no-gemm"
+    execution = "graph" if args.cuda_graph else "eager"
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
-        f"{mode}-gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
+        f"{mode}-{execution}-gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
         f"gemm{shape}-count{gemm_count}-{args.frequency_hz / 1000:g}kHz"
     )
     if size_bytes % (world * 2) != 0:
         raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
     if os.environ.get("NCCL_SYM_KERNEL") != SYM_KERNELS or os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1":
         raise RuntimeError(f"Set NCCL_SYM_KERNEL={SYM_KERNELS!r} and NCCL_LAUNCH_ORDER_IMPLICIT=1 via the launcher")
+    if args.cuda_graph:
+        _require_graph_driver()
 
     nccl = _loaded_nccl()
     library = Path(nccl._name).resolve()
@@ -239,6 +314,12 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     for _ in range(WARMUP_ROUNDS):
         _run_round(operations, control, gate, round_index=None)
 
+    captured = None
+    if args.cuda_graph:
+        captured = _capture_round(operations, control, cleanup=cleanup)
+        for _ in range(WARMUP_ROUNDS):
+            _run_round(operations, control, gate, round_index=None, captured=captured)
+
     ag.output.zero_()
     rs.output.zero_()
     if args.gemm:
@@ -256,7 +337,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
         with nvtx.range(f"nvls-gemm-case/{case_name}"):
-            timings = [_run_round(operations, control, gate, round_index=index) for index in range(ROUNDS)]
+            timings = [
+                _run_round(operations, control, gate, round_index=index, captured=captured) for index in range(ROUNDS)
+            ]
     finally:
         if profile_leader:
             time.sleep(2 / args.frequency_hz)
@@ -270,6 +353,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     props = torch.cuda.get_device_properties(device)
     case_data = {
         "case_name": case_name,
+        "cuda_graph": args.cuda_graph,
         "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
         "gemms_per_round": gemm_count,
         "sample_frequency_hz": args.frequency_hz,
@@ -323,6 +407,7 @@ def main() -> None:
         "--gemm-count", type=int, default=DEFAULT_GEMM_COUNT, help="GEMMs per measured round (default: %(default)s)"
     )
     parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
+    parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument(
         "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
     )

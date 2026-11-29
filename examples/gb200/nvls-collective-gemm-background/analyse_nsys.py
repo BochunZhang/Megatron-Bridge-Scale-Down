@@ -22,6 +22,7 @@ from typing import NamedTuple
 LOGGER = logging.getLogger(__name__)
 ROUNDS = 10
 LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
+GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)")
 COLLECTIVES = {
     "ag": "ncclSymkDevKernel_AllGather_STMC",
     "rs": "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16",
@@ -36,6 +37,7 @@ NVLINK_PEAK_GB_PER_S = 900.0  # GB200 per GPU, per direction.
 
 Interval = tuple[int, int]
 OutputRow = dict[str, int | float | str | None]
+Launches = dict[tuple[int, int, str], list["Kernel"]]
 
 
 class Kernel(NamedTuple):
@@ -50,20 +52,29 @@ class Kernel(NamedTuple):
     ctas: int
 
 
-def _kernels(db: sqlite3.Connection) -> dict[tuple[int, int, str], list[Kernel]]:
+def _kernel_records(db: sqlite3.Connection, *, graph_replay: bool) -> list[tuple]:
     tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if graph_replay:
+        api_rows = """
+            SELECT a.start, a.globalTid, a.correlationId FROM {table} a
+            JOIN StringIds s ON s.id = a.nameId
+            WHERE s.value GLOB 'cudaGraphLaunch*' OR s.value GLOB 'cuGraphLaunch*'
+        """
+    else:
+        api_rows = "SELECT start, globalTid, correlationId FROM {table}"
     api = " UNION ".join(
-        f"SELECT start, globalTid, correlationId FROM {table}"
+        api_rows.format(table=table)
         for table in ("CUPTI_ACTIVITY_KIND_RUNTIME", "CUPTI_ACTIVITY_KIND_DRIVER")
         if table in tables
     )
     if not api:
         raise ValueError("Trace has no CUDA API activities to correlate with NVTX ranges")
+    graph_columns = ", k.graphId, k.graphNodeId" if graph_replay else ""
     query = f"""
         WITH api AS ({api}), launches AS (
             SELECT n.start, n.end, n.globalTid, COALESCE(n.text, s.value) AS label
             FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
-            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'nvls-gemm/%'
+            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE ?
         ), mapping AS (
             SELECT pid, cudaId, MIN(gpuId) AS gpu, COUNT(DISTINCT gpuId) AS matches
             FROM TARGET_INFO_CUDA_DEVICE WHERE gpuId IS NOT NULL GROUP BY pid, cudaId
@@ -72,7 +83,7 @@ def _kernels(db: sqlite3.Connection) -> dict[tuple[int, int, str], list[Kernel]]
         )
         SELECT DISTINCT l.label, k.start, k.end, (k.globalPid >> 24) & 16777215,
                CASE WHEN m.matches = 1 THEN m.gpu WHEN m.matches IS NULL THEN p.gpuId END,
-               k.streamId, s.value, k.gridX * k.gridY * k.gridZ, k.correlationId
+               k.streamId, s.value, k.gridX * k.gridY * k.gridZ, k.correlationId{graph_columns}
         FROM launches l
         JOIN api a ON l.globalTid = a.globalTid AND a.start >= l.start AND a.start < l.end
         JOIN CUPTI_ACTIVITY_KIND_KERNEL k
@@ -82,8 +93,13 @@ def _kernels(db: sqlite3.Connection) -> dict[tuple[int, int, str], list[Kernel]]
         LEFT JOIN physical p ON p.pid = ((k.globalPid >> 24) & 16777215) AND p.gpuId = k.deviceId
         ORDER BY k.start, k.end
     """
+    prefix = "nvls-gemm-graph/%" if graph_replay else "nvls-gemm/%"
+    return db.execute(query, (prefix,)).fetchall()
+
+
+def _eager_kernels(db: sqlite3.Connection) -> Launches:
     kernels = defaultdict(list)
-    for label, *values, _ in db.execute(query):
+    for label, *values, _ in _kernel_records(db, graph_replay=False):
         match = LABEL.fullmatch(label)
         kernel = Kernel(*values)
         if match is None or kernel.end <= kernel.start or kernel.gpu is None:
@@ -91,6 +107,74 @@ def _kernels(db: sqlite3.Connection) -> dict[tuple[int, int, str], list[Kernel]]
         rank, trial, operation = match.groups()
         kernels[int(rank), int(trial), operation].append(kernel)
     return dict(kernels)
+
+
+def _graph_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches, int]:
+    replays = {}
+    counts = set()
+    for label in labels:
+        match = GRAPH_LABEL.fullmatch(label)
+        if match is None:
+            raise ValueError(f"Invalid CUDA Graph replay range {label}")
+        rank, trial, count = map(int, match.groups())
+        if (rank, trial) in replays:
+            raise ValueError(f"Multiple CUDA Graph replay ranges for rank {rank}, round {trial}")
+        replays[rank, trial] = label
+        counts.add(count)
+    if len(counts) != 1:
+        raise ValueError(f"CUDA Graph GEMM count varies across replay ranges: {sorted(counts)}")
+    gemm_count = counts.pop()
+    by_label = defaultdict(list)
+    for label, *values, correlation, graph, node in _kernel_records(db, graph_replay=True):
+        kernel = Kernel(*values)
+        if kernel.gpu is None or kernel.end <= kernel.start or not graph or not node:
+            raise ValueError(f"Invalid CUDA Graph kernel for {label}: {kernel}, graph={graph}, node={node}")
+        by_label[label].append((kernel, correlation, graph, node))
+
+    kernels = defaultdict(list)
+    captures = {}
+    collective_ops = {name: op for op, name in COLLECTIVES.items()}
+    for (rank, trial), label in replays.items():
+        launches = by_label[label]
+        # In node tracing, every child kernel has the parent GraphLaunch
+        # correlation ID. Node IDs stay fixed as the captured graph replays.
+        parents = {(kernel.pid, correlation, graph) for kernel, correlation, graph, _ in launches}
+        if len(parents) != 1:
+            raise ValueError(f"Expected one CUDA Graph launch with traced kernel nodes for {label}, got {parents}")
+        nodes = {node: kernel.name for kernel, _, _, node in launches}
+        if len(nodes) != len(launches):
+            raise ValueError(f"Duplicate CUDA Graph kernel nodes for {label}")
+        pid, _, graph = next(iter(parents))
+        signature = (pid, graph, nodes)
+        if captures.setdefault(rank, signature) != signature:
+            raise ValueError(f"CUDA Graph or traced node inventory changed for {label}")
+        for kernel, _, _, _ in launches:
+            op = collective_ops.get(kernel.name)
+            if op is None:
+                if "nccl" in kernel.name.lower():
+                    raise ValueError(f"Unexpected NCCL CUDA Graph kernel for {label}: {kernel.name}")
+                op = "gemm"
+            kernels[rank, trial, op].append(kernel)
+        compute_nodes = len(kernels.get((rank, trial, "gemm"), ()))
+        if compute_nodes < gemm_count or (not gemm_count and compute_nodes):
+            raise ValueError(f"Declared {gemm_count} GEMMs in {label}, found {compute_nodes} compute kernel nodes")
+    return dict(kernels), gemm_count
+
+
+def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None]:
+    labels = defaultdict(list)
+    for (label,) in db.execute("""
+        SELECT COALESCE(n.text, s.value) FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
+        WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'nvls-gemm-graph/%'
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%')
+    """):
+        labels[label.partition("/")[0]].append(label)
+    graph = labels["nvls-gemm-graph"]
+    if graph:
+        if labels["nvls-gemm"]:
+            raise ValueError("Trace contains both eager and CUDA Graph launch ranges")
+        return _graph_kernels(db, graph)
+    return _eager_kernels(db), None
 
 
 def _union(intervals: list[Interval]) -> list[Interval]:
@@ -113,10 +197,10 @@ def _duration(spans: list[Interval]) -> int:
 
 
 def _rounds(
-    kernels: dict[tuple[int, int, str], list[Kernel]], *, ranks: int, rank_offset: int, payload: int, gemm_count: int
+    kernels: Launches, *, ranks: int, rank_offset: int, payload: int, gemm_count: int, graph_replay: bool
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
     collectives = list(COLLECTIVES)
-    gemms = [f"gemm/{index}" for index in range(gemm_count)]
+    gemms = ["gemm"] if graph_replay and gemm_count else [f"gemm/{index}" for index in range(gemm_count)]
     captured_ranks = range(rank_offset, rank_offset + ranks)
     expected = {(rank, trial, op) for rank in captured_ranks for trial in range(ROUNDS) for op in collectives + gemms}
     if kernels.keys() != expected:
@@ -148,9 +232,10 @@ def _rounds(
             ag = kernels[rank, trial, "ag"][0]
             rs = kernels[rank, trial, "rs"][0]
             mm = [k for op in gemms for k in kernels[rank, trial, op]]
-            mm_streams = {k.stream for k in mm}
-            if ag.stream == rs.stream or (gemms and (len(mm_streams) != 1 or mm_streams & {ag.stream, rs.stream})):
-                raise ValueError(f"Rank {rank}, round {trial}, AG, RS and GEMM must use distinct streams")
+            if not graph_replay:
+                mm_streams = {k.stream for k in mm}
+                if ag.stream == rs.stream or (gemms and (len(mm_streams) != 1 or mm_streams & {ag.stream, rs.stream})):
+                    raise ValueError(f"Rank {rank}, round {trial}, AG, RS and GEMM must use distinct streams")
             starts[trial].append(min(k.start for k in (ag, rs, *mm)))
             finishes[trial].append(max(k.end for k in (ag, rs, *mm)))
             rs_span = (rs.start, rs.end)
@@ -320,6 +405,7 @@ def _summary(
     payload: int,
     mode: str,
     gemm_count: int,
+    graph_replay: bool,
     frequency: int,
     overlap_errors: list[str],
 ) -> dict:
@@ -340,6 +426,7 @@ def _summary(
         bandwidth[op] = {"rounds": values, "median": median(values), "min": min(values), "max": max(values)}
     return {
         "mode": mode,
+        "launch_mode": "cuda_graph" if graph_replay else "eager",
         "ranks": ranks,
         "rank_offset": rank_offset,
         "round_count": ROUNDS,
@@ -392,14 +479,26 @@ def main() -> int:
     payload = args.size_mib << 20
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            kernels = _kernels(db)
+            kernels, graph_count = _kernels(db)
+            graph_replay = graph_count is not None
             gemm_count = 0
-            if args.mode == "gemm":
+            if graph_count is not None:
+                gemm_count = graph_count
+                if bool(gemm_count) != (args.mode == "gemm"):
+                    raise ValueError(f"CUDA Graph declares {gemm_count} GEMMs in {args.mode} mode")
+                if gemm_count and args.gemm_count is not None and gemm_count != args.gemm_count:
+                    raise ValueError(f"CUDA Graph declares {gemm_count} GEMMs, expected {args.gemm_count}")
+            elif args.mode == "gemm":
                 gemm_count = args.gemm_count or len({op for _, _, op in kernels if op.startswith("gemm/")})
                 if not gemm_count:
                     raise ValueError("GEMM mode requires at least one captured GEMM launch")
             rounds, windows, overlap_errors = _rounds(
-                kernels, ranks=args.ranks, rank_offset=args.rank_offset, payload=payload, gemm_count=gemm_count
+                kernels,
+                ranks=args.ranks,
+                rank_offset=args.rank_offset,
+                payload=payload,
+                gemm_count=gemm_count,
+                graph_replay=graph_replay,
             )
             _write_csv(args.output_dir / "rounds.csv", rounds)
             metrics = _metric_rows(db, windows, args.frequency_hz)
@@ -412,6 +511,7 @@ def main() -> int:
             payload=payload,
             mode=args.mode,
             gemm_count=gemm_count,
+            graph_replay=graph_replay,
             frequency=args.frequency_hz,
             overlap_errors=overlap_errors,
         )

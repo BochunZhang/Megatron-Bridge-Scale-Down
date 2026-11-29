@@ -17,6 +17,7 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
   --gemm-count N      GEMM calls per measured round (default: 20)
+  --cuda-graph        Capture one round per rank and replay it for each measured round
   --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
   --size-mib N        Full AG output and full RS input per rank (default: 1024)
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
@@ -46,12 +47,14 @@ gemm_count=20
 size_mib=1024
 sample_khz=20
 mode=
+cuda_graph=false
 dry_run=false
 
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; shift ;;
+        --cuda-graph) cuda_graph=true; shift ;;
         --gemm|--no-gemm)
             [[ -z "$mode" || "$mode" == "${1#--}" ]] || die "--gemm and --no-gemm are mutually exclusive"
             mode="${1#--}"
@@ -159,9 +162,12 @@ modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
 case_name() {
-    local count=0
+    local count=0 graph_tag=
     [[ "$1" != gemm ]] || count="$gemm_count"
-    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    if $cuda_graph; then
+        graph_tag=-cuda-graph
+    fi
+    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -202,15 +208,26 @@ for mode in "${modes[@]}"; do
         rendezvous=(--nnodes="$nnodes" --node_rank="$node_rank" --master_addr="$master_addr" --master_port="$port")
         worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
     fi
+    if $cuda_graph; then
+        worker+=(NCCL_GRAPH_MIXING_SUPPORT=2 NCCL_GRAPH_STREAM_ORDERING=1)
+    fi
     profile=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
         --gpu-metrics-devices="$local_gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
         --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/$report_name"
+    )
+    if $cuda_graph; then
+        profile+=(--cuda-graph-trace=node)
+    fi
+    profile+=(
         "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
         --gemm-count "$gemm_count" --case-name "$report_name"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
     )
+    if $cuda_graph; then
+        profile+=(--cuda-graph)
+    fi
     if $dry_run; then
         show_command "${reset_clocks[@]}"
         show_command "${profile[@]}"
