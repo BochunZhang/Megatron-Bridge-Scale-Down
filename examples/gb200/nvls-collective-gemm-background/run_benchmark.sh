@@ -16,6 +16,9 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
+  --rounds N          Measured rounds per mode, positive integer (default: 10)
+  --profile-ranks LIST|all
+                      Comma-separated global ranks to trace (default: all)
   --gemm-count N      GEMM calls per measured round (default: 20)
   --cuda-graph        Capture one round per rank and replay it for each measured round
   --copy-engine       Use multicast copy-engine AllGather (default: AllGather_STMC)
@@ -45,6 +48,8 @@ nccl_lib="${NCCL_LIB:-}"
 metrics_set="file:$script_dir/gb200-hbm-nvlink.config"
 shape=4096,8192,7168
 gemm_count=20
+rounds=10
+profile_ranks=all
 size_mib=1024
 sample_khz=20
 mode=
@@ -63,13 +68,15 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--node-rank|--master-addr|--master-port|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
+        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
                 --node-rank) node_rank="$2" ;;
                 --master-addr) master_addr="$2" ;;
                 --master-port) master_port="$2" ;;
+                --rounds) rounds="$2" ;;
+                --profile-ranks) profile_ranks="$2" ;;
                 --gemm-shape) shape="$2" ;;
                 --gemm-count) gemm_count="$2" ;;
                 --size-mib) size_mib="$2" ;;
@@ -102,6 +109,7 @@ if (( nnodes > 1 )); then
 fi
 [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
 [[ "$gemm_count" =~ ^[1-9][0-9]*$ ]] || die "--gemm-count must be a positive integer"
+[[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--rounds must be a positive integer"
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ ]] || die "--size-mib must be a positive integer"
 (( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
     || die "--size-mib must split evenly into $total_gpus BF16 shards"
@@ -111,14 +119,35 @@ frequency_hz=$((sample_khz * 1000))
 [[ "$nsys" != */* || "$nsys" == /* ]] || nsys="$PWD/$nsys"
 [[ "$metrics_set" != file:* || "${metrics_set#file:}" == /* ]] || metrics_set="file:$PWD/${metrics_set#file:}"
 
+local_profile_ranks=()
+captures_host=true
+if [[ "$profile_ranks" != all ]]; then
+    [[ "$profile_ranks" =~ ^(0|[1-9][0-9]{0,5})(,(0|[1-9][0-9]{0,5}))*$ ]] \
+        || die "--profile-ranks must be all or a comma-separated list of global ranks"
+    IFS=, read -r -a requested_ranks <<<"$profile_ranks"
+    seen=,
+    captures_host=false
+    for rank in "${requested_ranks[@]}"; do
+        (( rank < total_gpus )) || die "profile rank $rank is outside 0..$((total_gpus - 1))"
+        [[ "$seen" != *",$rank,"* ]] || die "duplicate profile rank $rank"
+        seen+="$rank,"
+        if (( rank / gpus_per_host == node_rank )); then
+            local_profile_ranks+=("$rank")
+            captures_host=true
+        fi
+    done
+fi
+
 cuda_visible="$local_gpus"
 if ! $dry_run; then
-    command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
     command -v nvidia-smi >/dev/null || die "nvidia-smi is required"
     command -v uv >/dev/null || die "uv is required"
     [[ -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
-    [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
-    nsys_version="$("$nsys" --version)"
+    if $captures_host; then
+        command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
+        [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
+        nsys_version="$("$nsys" --version)"
+    fi
     # Match CUDA workers to the physical GPUs selected for clock reset and profiling.
     uuids=()
     IFS=, read -r -a gpu_list <<<"$local_gpus"
@@ -165,7 +194,7 @@ modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
 case_name() {
-    local count=0 graph_tag= ag_tag=
+    local count=0 graph_tag= ag_tag= capture_tag=
     [[ "$1" != gemm ]] || count="$gemm_count"
     if $cuda_graph; then
         graph_tag=-cuda-graph
@@ -173,7 +202,9 @@ case_name() {
     if $copy_engine; then
         ag_tag=-copy-engine
     fi
-    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}${ag_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
+    [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
+    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}${ag_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -227,42 +258,67 @@ for mode in "${modes[@]}"; do
     if $copy_engine; then
         worker+=(NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=4611686018427387904 NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1)
     fi
-    profile=(
-        "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
-        --gpu-metrics-devices="$local_gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
-        --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/$report_name"
+    profile_args=(
+        --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
+        --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
+        --capture-range=cudaProfilerApi --capture-range-end=stop
     )
     if $cuda_graph; then
-        profile+=(--cuda-graph-trace=node)
+        profile_args+=(--cuda-graph-trace=node)
     fi
-    profile+=(
+    torchrun=(
         "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
+    )
+    benchmark=(
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
-        --gemm-count "$gemm_count" --case-name "$report_name"
+        --gemm-count "$gemm_count" --rounds "$rounds"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
     )
     if $cuda_graph; then
-        profile+=(--cuda-graph)
+        benchmark+=(--cuda-graph)
     fi
     if $copy_engine; then
-        profile+=(--copy-engine)
+        benchmark+=(--copy-engine)
+    fi
+    report_stem="$case_dir/$report_name"
+    expected_reports=()
+    if [[ "$profile_ranks" == all ]]; then
+        command=(
+            "$nsys" profile "${profile_args[@]}" --gpu-metrics-devices="$local_gpus" --output="$report_stem"
+            "${torchrun[@]}" "${benchmark[@]}" --case-name "$report_name"
+        )
+        expected_reports+=("$report_stem.nsys-rep")
+    elif $captures_host; then
+        command=(
+            "${torchrun[@]}" --no-python bash "$script_dir/profile_rank.sh" "$profile_ranks" "$nsys" "$report_stem"
+            "${profile_args[@]}" -- "${benchmark[@]}"
+        )
+        for rank in "${local_profile_ranks[@]}"; do
+            expected_reports+=("$report_stem-rank$rank.nsys-rep")
+        done
+    else
+        command=("${torchrun[@]}" "${benchmark[@]}" --case-name "$report_name" --profile-scope off)
     fi
     if $dry_run; then
         show_command "${reset_clocks[@]}"
-        show_command "${profile[@]}"
+        show_command "${command[@]}"
         continue
     fi
     mkdir -p -- "$(dirname -- "$case_dir")"
     mkdir -- "$case_dir" || die "cannot create $case_dir"
-    printf '%s\n' "$nsys_version" >"$case_dir/nsys-version.txt"
-    printf '%q ' "${profile[@]}" >"$case_dir/command.txt"
+    if $captures_host; then
+        printf '%s\n' "$nsys_version" >"$case_dir/nsys-version.txt"
+    fi
+    printf '%q ' "${command[@]}" >"$case_dir/command.txt"
     printf '\n' >>"$case_dir/command.txt"
     "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $local_gpus"
     echo "=== $case_dir"
-    "${profile[@]}" 2>&1 | tee "$case_dir/run.log"
-    if [[ ! -s "$case_dir/$report_name.nsys-rep" ]]; then
-        echo "ERROR: Nsight wrote no report at $case_dir/$report_name.nsys-rep" >&2
-        capture_failed=true
-    fi
+    "${command[@]}" 2>&1 | tee "$case_dir/run.log"
+    for report in "${expected_reports[@]+"${expected_reports[@]}"}"; do
+        if [[ ! -s "$report" ]]; then
+            echo "ERROR: Nsight wrote no report at $report" >&2
+            capture_failed=true
+        fi
+    done
 done
 ! $capture_failed

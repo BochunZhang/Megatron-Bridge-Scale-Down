@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 
 LOGGER = logging.getLogger(__name__)
-ROUNDS = 10
+DEFAULT_ROUNDS = 10
 LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
 CE_LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/ag-ce/(\d+)")
 GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
@@ -294,6 +294,7 @@ def _rounds(
     *,
     ranks: int,
     rank_offset: int,
+    round_count: int,
     payload: int,
     gemm_count: int,
     graph_replay: bool,
@@ -302,7 +303,8 @@ def _rounds(
     collectives = list(COLLECTIVES)
     gemms = ["gemm"] if graph_replay and gemm_count else [f"gemm/{index}" for index in range(gemm_count)]
     captured_ranks = range(rank_offset, rank_offset + ranks)
-    expected = {(rank, trial, op) for rank in captured_ranks for trial in range(ROUNDS) for op in collectives + gemms}
+    trials = range(round_count)
+    expected = {(rank, trial, op) for rank in captured_ranks for trial in trials for op in collectives + gemms}
     if kernels.keys() != expected:
         raise ValueError(
             f"Missing launch ranges {sorted(expected - kernels.keys())[:6]}; "
@@ -312,7 +314,7 @@ def _rounds(
     if ag_shard_bytes is not None:
         if payload % ag_shard_bytes or payload // ag_shard_bytes < captured_ranks.stop:
             raise ValueError(f"CE AG shard size {ag_shard_bytes} does not fit {payload} bytes and captured ranks")
-        for trial in range(ROUNDS):
+        for trial in trials:
             multicast_spans[trial] = _union(
                 [(copy.start, copy.end) for rank in captured_ranks for copy in kernels[rank, trial, "ag"]]
             )
@@ -324,7 +326,7 @@ def _rounds(
     finishes = defaultdict(list)
     for rank in captured_ranks:
         identities = {
-            (k.pid, k.gpu) for trial in range(ROUNDS) for op in collectives + gemms for k in kernels[rank, trial, op]
+            (k.pid, k.gpu) for trial in trials for op in collectives + gemms for k in kernels[rank, trial, op]
         }
         if len(identities) != 1:
             raise ValueError(f"Rank {rank} did not stay in one process on one GPU: {identities}")
@@ -332,7 +334,7 @@ def _rounds(
         if any(pid == caller or gpu == device for caller, device in workers):
             raise ValueError(f"Multiple ranks share process {pid} or physical GPU {gpu}")
         workers.add((pid, gpu))
-        for trial in range(ROUNDS):
+        for trial in trials:
             for op, name in COLLECTIVES.items():
                 launches = kernels[rank, trial, op]
                 if op == "ag" and ag_shard_bytes is not None:
@@ -402,7 +404,7 @@ def _rounds(
                     "rs_overlap_ag_gemm_pct": _duration(triple) / rs_ns * 100,
                 }
             )
-    for trial in range(1, ROUNDS):
+    for trial in range(1, round_count):
         if min(starts[trial]) < max(finishes[trial - 1]):
             raise ValueError(f"Round {trial} started before all GPU work from round {trial - 1} finished")
     return rows, windows, overlap_errors
@@ -534,6 +536,7 @@ def _summary(
     *,
     ranks: int,
     rank_offset: int,
+    round_count: int,
     payload: int,
     mode: str,
     gemm_count: int,
@@ -544,7 +547,7 @@ def _summary(
 ) -> dict:
     def per_round(op: str) -> list[float]:
         result = []
-        for trial in range(ROUNDS):
+        for trial in range(round_count):
             rows = [row for row in rounds if row["round"] == trial]
             span = max(int(row[f"{op}_end_ns"]) for row in rows) - min(int(row[f"{op}_start_ns"]) for row in rows)
             result.append(payload / span)
@@ -579,7 +582,7 @@ def _summary(
         "launch_mode": "cuda_graph" if graph_replay else "eager",
         "ranks": ranks,
         "rank_offset": rank_offset,
-        "round_count": ROUNDS,
+        "round_count": round_count,
         "gemms_per_round": gemm_count,
         "gpu_metrics_frequency_hz": frequency,
         "logical_payload_bytes_per_rank": payload,
@@ -615,14 +618,15 @@ def main() -> int:
     parser.add_argument("--size-mib", type=int, required=True)
     parser.add_argument("--ranks", type=int, required=True, help="Number of ranks captured in this trace")
     parser.add_argument("--rank-offset", type=int, default=0, help="First global rank captured in this trace")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Expected measured rounds (default: 10)")
     parser.add_argument("--mode", choices=("gemm", "no-gemm"), required=True)
     parser.add_argument("--gemm-count", type=int, help="Expected GEMMs per round in GEMM mode (infer if omitted)")
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if min(args.size_mib, args.frequency_hz) <= 0 or args.ranks < 2:
-        parser.error("Expected positive size and frequency, and at least two ranks")
+    if min(args.size_mib, args.frequency_hz, args.ranks, args.rounds) <= 0:
+        parser.error("Expected positive size, frequency, captured rank count, and round count")
     if args.rank_offset < 0:
         parser.error("Expected nonnegative rank offset")
     if args.gemm_count is not None and args.gemm_count <= 0:
@@ -647,6 +651,7 @@ def main() -> int:
                 kernels,
                 ranks=args.ranks,
                 rank_offset=args.rank_offset,
+                round_count=args.rounds,
                 payload=payload,
                 gemm_count=gemm_count,
                 graph_replay=graph_replay,
@@ -660,6 +665,7 @@ def main() -> int:
             metrics,
             ranks=args.ranks,
             rank_offset=args.rank_offset,
+            round_count=args.rounds,
             payload=payload,
             mode=args.mode,
             gemm_count=gemm_count,

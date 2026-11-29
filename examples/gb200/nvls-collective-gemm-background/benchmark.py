@@ -34,7 +34,7 @@ from nvls_collective_benchmark import COPY_ENGINE_NVLS_SYNC, nccl_debug_path, pa
 logger = logging.getLogger(__name__)
 SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
 CE_SYM_KERNEL = "reducescatter:ReduceScatter_LDMC"
-ROUNDS = 10
+DEFAULT_ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
 WARMUP_ROUNDS = 3
 GPUS_PER_HOST = 4
@@ -308,7 +308,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
         f"{mode}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
-        f"gemm{shape}-count{gemm_count}-{args.frequency_hz / 1000:g}kHz"
+        f"gemm{shape}-count{gemm_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
     if size_bytes % (world * 2) != 0:
         raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
@@ -378,11 +378,11 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     torch.cuda.synchronize(device)
     dist.barrier()
 
-    profile_leader = device.index == 0
-    if profile_leader:
+    capture_owner = args.profile_scope == "rank" or (args.profile_scope == "host" and device.index == 0)
+    if capture_owner:
         torch.cuda.profiler.start()
     try:
-        if profile_leader:
+        if capture_owner:
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
         with nvtx.range(f"nvls-gemm-case/{case_name}"):
@@ -390,10 +390,10 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
                 _run_round(
                     operations, control, gate, round_index=index, captured=captured, ce_shard_bytes=ce_shard_bytes
                 )
-                for index in range(ROUNDS)
+                for index in range(args.rounds)
             ]
     finally:
-        if profile_leader:
+        if capture_owner:
             time.sleep(2 / args.frequency_hz)
             torch.cuda.profiler.stop()
     dist.barrier()
@@ -412,12 +412,14 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         "cuda_graph": args.cuda_graph,
         "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
         "gemms_per_round": gemm_count,
+        "round_count": args.rounds,
         "sample_frequency_hz": args.frequency_hz,
     }
     data = {
         **case_data,
         "rank": rank,
         "local_rank": device.index,
+        "profile_scope": args.profile_scope,
         "world_size": world,
         "gpu_name": props.name,
         "gpu_uuid": str(props.uuid),
@@ -441,7 +443,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         (args.output_dir / "collective_bandwidth.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
-    logger.info("rank %d validated AG and RS after %d measured rounds", rank, ROUNDS)
+    logger.info("rank %d validated AG and RS after %d measured rounds", rank, args.rounds)
 
 
 def _gemm_shape(value: str) -> tuple[int, int, int]:
@@ -466,6 +468,15 @@ def main() -> None:
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
     parser.add_argument(
+        "--rounds", type=int, default=DEFAULT_ROUNDS, help="Timed rounds to execute and record (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--profile-scope",
+        choices=("host", "rank", "off"),
+        default="host",
+        help="Use host leader profiling, profile this rank, or skip profiler API calls (default: %(default)s)",
+    )
+    parser.add_argument(
         "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
     )
     parser.add_argument("--nccl-lib", type=Path, help="Verify that PyTorch has loaded this NCCL library")
@@ -478,6 +489,8 @@ def main() -> None:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
     if args.gemm_count <= 0:
         parser.error("--gemm-count must be positive")
+    if args.rounds <= 0:
+        parser.error("--rounds must be positive")
 
     logging.basicConfig(level=logging.INFO)
     world_size = int(os.environ["WORLD_SIZE"])
