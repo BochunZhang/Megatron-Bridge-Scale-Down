@@ -143,7 +143,7 @@ Options:
                                  (moe_router_force_load_balancing), so tokens spread
                                  uniformly over experts; benchmark only, the loss is
                                  not meaningful. Names get "-fb"
-  --dtype|--precision bf16|mxfp8|nvfp4
+  --dtype|--precision bf16|mxfp8|nvfp4|nvfp4-linear-fp8-dpa
                                  Compute mode (default: bf16)
   --mxfp8                        Same as --dtype mxfp8
   --grad-comm-dtype bf16|fp32    Gradient reduce-scatter dtype for FSDP2/3
@@ -296,7 +296,10 @@ esac
 DENSE=false
 [[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b ]] && DENSE=true
 RECIPE="${RECIPE:-${DEFAULT_RECIPE}}"
-case "${DTYPE}" in bf16|mxfp8|nvfp4) ;; *) echo "--dtype must be bf16, mxfp8 or nvfp4" >&2; exit 2;; esac
+case "${DTYPE}" in
+    bf16|mxfp8|nvfp4|nvfp4-linear-fp8-dpa) ;;
+    *) echo "--precision must be bf16, mxfp8, nvfp4, or nvfp4-linear-fp8-dpa" >&2; exit 2;;
+esac
 case "${PROFILE}" in none|nsys|pytorch) ;; *) echo "--profile must be none, nsys or pytorch" >&2; exit 2;; esac
 if [[ "${PROFILE}" == pytorch && -n "${METRIC_FREQUENCY}" ]]; then
     echo "--metric requires Nsight Systems and cannot be used with --profile pytorch" >&2; exit 2
@@ -722,11 +725,18 @@ case "${DTYPE}" in
         OVERRIDES+=("mixed_precision.fp8=e4m3" "mixed_precision.fp8_recipe=mxfp8" "mixed_precision.fp8_param_gather=false" "mixed_precision.reuse_grad_buf_for_mxfp8_param_ag=false")
         [[ "${DENSE}" == false ]] && OVERRIDES+=("model.moe_router_padding_for_fp8=true")
         ;;
-    nvfp4)
+    nvfp4|nvfp4-linear-fp8-dpa)
         OVERRIDES+=("mixed_precision.fp4=e2m1" "mixed_precision.fp4_recipe=nvfp4" "mixed_precision.fp4_param_gather=false")
         [[ "${DENSE}" == false ]] && OVERRIDES+=("model.moe_router_padding_for_quantization=true")
         ;;
 esac
+if [[ "${DTYPE}" == nvfp4-linear-fp8-dpa ]]; then
+    # AttnBackend.fused (2) requires a cuDNN attention plan for the requested dtype.
+    OVERRIDES+=(
+        "mixed_precision.fp8=null" "mixed_precision.fp8_dot_product_attention=true"
+        "model.attention_backend={_target_:megatron.core.transformer.enums.AttnBackend,_args_:[2],_call_:true}"
+    )
+fi
 # MCore draws N(0,1) router logits per rank and keeps the router GEMM, top-k, dispatch
 # and expert compute; only the expert choice of each token becomes uniform random.
 [[ "${FORCE_BALANCE}" == true ]] && OVERRIDES+=("model.moe_router_force_load_balancing=true")
@@ -792,6 +802,9 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
     COMMAND+=("${NUMA_WRAPPER[@]}")
 fi
 WORKER_ENV=()
+if [[ "${DTYPE}" == nvfp4-linear-fp8-dpa ]]; then
+    WORKER_ENV+=("NVTE_DPA_FP8_RECIPE=Float8CurrentScaling" "NVTE_FP8_DPA_BWD=1")
+fi
 if [[ -n "${MEGATRON_LM_DIR:-}" ]]; then
     [[ -d "${MEGATRON_LM_DIR}/megatron/core" ]] || {
         echo "MEGATRON_LM_DIR does not contain megatron/core" >&2; exit 2

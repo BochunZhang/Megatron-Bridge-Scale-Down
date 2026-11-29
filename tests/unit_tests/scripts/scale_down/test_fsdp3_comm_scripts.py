@@ -138,6 +138,21 @@ def test_experts_full_keeps_the_recipe_expert_count(tmp_path: Path):
     assert "-experts_full-" in command
 
 
+@pytest.mark.unit
+def test_nvfp4_linear_fp8_dpa_precision_requests_fused_fp8_backward(tmp_path: Path) -> None:
+    precision = "nvfp4-linear-fp8-dpa"
+    (command,) = _sweep(tmp_path, "--model", "27b", "--full", "--seq", "4096", "--fsdp", "1", "--precision", precision)
+    args = shlex.split(command)
+    assert "mixed_precision.fp4=e2m1" in args
+    assert "mixed_precision.fp4_recipe=nvfp4" in args
+    assert "mixed_precision.fp8=null" in args
+    assert "mixed_precision.fp8_dot_product_attention=true" in args
+    assert "model.attention_backend={_target_:megatron.core.transformer.enums.AttnBackend,_args_:[2],_call_:true}" in args
+    assert "NVTE_DPA_FP8_RECIPE=Float8CurrentScaling" in args
+    assert "NVTE_FP8_DPA_BWD=1" in args
+    assert f"-{precision}-" in _report_base(command).name
+
+
 def test_fsdp2_shards_gradients_with_overlapped_reduce_scatter(tmp_path: Path):
     (command,) = _sweep(tmp_path, "--model", "27b", "--fsdp", "2", "--seq", "256")
     assert "model_27b-fsdp_2-layers_8-" in command and "/qwen35_27b-fsdp_2-experts_0-" in command

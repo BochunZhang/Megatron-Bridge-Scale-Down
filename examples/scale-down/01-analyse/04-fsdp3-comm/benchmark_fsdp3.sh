@@ -106,7 +106,8 @@ Options:
   --dispatcher hybridep|alltoall MoE token dispatcher (default: hybridep)
   --force-balance               Uniform random routing for MoE cases (benchmark
                                 only; 27b is unaffected); names get "-fb"
-  --dtype bf16|mxfp8            Compute mode (default: bf16); --mxfp8 is an alias
+  --dtype|--precision bf16|mxfp8|nvfp4|nvfp4-linear-fp8-dpa
+                                Compute mode (default: bf16); --mxfp8 is an alias
   --grad-comm-dtype bf16|fp32   Gradient reduce-scatter dtype for FSDP2/3
   --offload MODULE[,MODULE...]  CPU offload for optimizer, weight, and/or gradient in each case
   --cpu-grad-accumulation       Accumulate reduced gradient shards on CPU in each case
