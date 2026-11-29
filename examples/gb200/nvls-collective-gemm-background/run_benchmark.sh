@@ -16,6 +16,7 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
+  --gemm-count N      GEMM calls per measured round (default: 20)
   --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
   --size-mib N        Full AG output and full RS input per rank (default: 1024)
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
@@ -39,8 +40,9 @@ master_addr="${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}"
 master_port="${MASTER_PORT:-29500}"
 nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
 nccl_lib="${NCCL_LIB:-}"
-metrics_set="file:$script_dir/../hbm-conflict/gb200-ce-hbm-metrics.config"
+metrics_set="file:$script_dir/gb200-hbm-nvlink.config"
 shape=4096,8192,7168
+gemm_count=20
 size_mib=1024
 sample_khz=20
 mode=
@@ -55,7 +57,7 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--node-rank|--master-addr|--master-port|--gemm-shape|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
+        --gpu|--gpus|--node-rank|--master-addr|--master-port|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
@@ -63,6 +65,7 @@ while (( $# )); do
                 --master-addr) master_addr="$2" ;;
                 --master-port) master_port="$2" ;;
                 --gemm-shape) shape="$2" ;;
+                --gemm-count) gemm_count="$2" ;;
                 --size-mib) size_mib="$2" ;;
                 --sample-khz) sample_khz="$2" ;;
                 --metrics-set) metrics_set="$2" ;;
@@ -92,6 +95,7 @@ if (( nnodes > 1 )); then
         || die "multi-host runs need a base master port in 2..65534"
 fi
 [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
+[[ "$gemm_count" =~ ^[1-9][0-9]*$ ]] || die "--gemm-count must be a positive integer"
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ ]] || die "--size-mib must be a positive integer"
 (( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
     || die "--size-mib must split evenly into $total_gpus BF16 shards"
@@ -158,8 +162,14 @@ results_root="$repo_root/results/gb200/nvls-collective-gemm-background"
 modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
+case_name() {
+    local count=0
+    [[ "$1" != gemm ]] || count="$gemm_count"
+    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+}
+
 case_directory() {
-    local path="$results_root/ag-rs-${size_mib}MiB-$1-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    local path="$results_root/$1"
     if (( nnodes > 1 )); then
         path="$path/node$node_rank"
     fi
@@ -167,7 +177,9 @@ case_directory() {
 }
 
 for mode in "${modes[@]}"; do
-    case_dir="$(case_directory "$mode")"
+    case_tag="$(case_name "$mode")"
+    case_dir="$(case_directory "$case_tag")"
+    report_name="$case_tag-node$node_rank"
     reset_clocks=(nvidia-smi -i "$local_gpus" --reset-gpu-clocks)
     worker=(
         env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_SYM_CTAS -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_CTA_POLICY
@@ -196,9 +208,10 @@ for mode in "${modes[@]}"; do
     profile=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none
         --gpu-metrics-devices="$local_gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
-        --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/trace"
+        --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/$report_name"
         "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
+        --gemm-count "$gemm_count" --case-name "$report_name"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
     )
     if $dry_run; then
@@ -219,20 +232,22 @@ done
 # Finish all rendezvous before local trace analysis so an analysis error cannot strand the next mode.
 analysis_failed=false
 for mode in "${modes[@]}"; do
-    case_dir="$(case_directory "$mode")"
-    if ! $dry_run && [[ ! -s "$case_dir/trace.nsys-rep" ]]; then
-        echo "ERROR: Nsight wrote no report in $case_dir" >&2
+    case_tag="$(case_name "$mode")"
+    case_dir="$(case_directory "$case_tag")"
+    report="$case_dir/$case_tag-node$node_rank.nsys-rep"
+    if ! $dry_run && [[ ! -s "$report" ]]; then
+        echo "ERROR: Nsight wrote no report at $report" >&2
         analysis_failed=true
         continue
     fi
-    if ! run "$nsys" export --type=sqlite --output="$case_dir/trace.sqlite" "$case_dir/trace.nsys-rep"; then
+    if ! run "$nsys" export --type=sqlite --output="$case_dir/trace.sqlite" "$report"; then
         analysis_failed=true
         continue
     fi
     analyse=(
         uv run --active --no-sync python "$script_dir/analyse_nsys.py" --sqlite "$case_dir/trace.sqlite"
         --size-mib "$size_mib" --ranks "$gpus_per_host" --rank-offset "$((node_rank * gpus_per_host))"
-        --mode "$mode" --frequency-hz "$frequency_hz" --output-dir "$case_dir"
+        --mode "$mode" --gemm-count "$gemm_count" --frequency-hz "$frequency_hz" --output-dir "$case_dir"
     )
     if $dry_run; then
         run "${analyse[@]}"

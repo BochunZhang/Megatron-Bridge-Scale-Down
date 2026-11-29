@@ -32,7 +32,7 @@ from mbench.gate import LaunchGate  # noqa: E402
 logger = logging.getLogger(__name__)
 SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
 ROUNDS = 10
-GEMMS_PER_ROUND = 10
+DEFAULT_GEMM_COUNT = 20
 WARMUP_ROUNDS = 3
 GPUS_PER_HOST = 4
 _NCCL_BFLOAT16 = 9
@@ -180,6 +180,13 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     rank = dist.get_rank()
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
+    gemm_count = args.gemm_count if args.gemm else 0
+    mode = "gemm" if args.gemm else "no-gemm"
+    shape = "x".join(map(str, args.gemm_shape))
+    case_name = args.case_name or (
+        f"{mode}-gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
+        f"gemm{shape}-count{gemm_count}-{args.frequency_hz / 1000:g}kHz"
+    )
     if size_bytes % (world * 2) != 0:
         raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
     if os.environ.get("NCCL_SYM_KERNEL") != SYM_KERNELS or os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1":
@@ -214,7 +221,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         def gemm() -> None:
             torch.mm(a, b, out=out)
 
-        operations.append(("gemm", gemm_stream, (gemm,) * GEMMS_PER_ROUND))
+        operations.append(("gemm", gemm_stream, (gemm,) * gemm_count))
 
     # Connect each operation once before holding any CUDA stream behind the gate.
     ag.launch()
@@ -248,7 +255,8 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         if profile_leader:
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
-        timings = [_run_round(operations, control, gate, round_index=index) for index in range(ROUNDS)]
+        with nvtx.range(f"nvls-gemm-case/{case_name}"):
+            timings = [_run_round(operations, control, gate, round_index=index) for index in range(ROUNDS)]
     finally:
         if profile_leader:
             time.sleep(2 / args.frequency_hz)
@@ -260,7 +268,14 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     if args.gemm:
         torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
     props = torch.cuda.get_device_properties(device)
+    case_data = {
+        "case_name": case_name,
+        "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
+        "gemms_per_round": gemm_count,
+        "sample_frequency_hz": args.frequency_hz,
+    }
     data = {
+        **case_data,
         "rank": rank,
         "local_rank": device.index,
         "world_size": world,
@@ -271,9 +286,6 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "payload_bytes_per_collective": size_bytes,
-        "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
-        "gemms_per_round": GEMMS_PER_ROUND if args.gemm else 0,
-        "sample_frequency_hz": args.frequency_hz,
         "communication_priority": high_priority,
         "gemm_priority": low_priority if args.gemm else None,
         "rounds": timings,
@@ -285,6 +297,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     dist.gather_object(timings, object_gather_list=timings_by_rank, dst=0)
     if timings_by_rank is not None:
         summary = _collective_bandwidth(timings_by_rank, size_bytes)
+        summary.update(case_data)
         (args.output_dir / "collective_bandwidth.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
@@ -307,6 +320,10 @@ def main() -> None:
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--gemm-shape", type=_gemm_shape, default=(4096, 8192, 7168), metavar="M,N,K")
     parser.add_argument(
+        "--gemm-count", type=int, default=DEFAULT_GEMM_COUNT, help="GEMMs per measured round (default: %(default)s)"
+    )
+    parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
+    parser.add_argument(
         "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
     )
     parser.add_argument("--nccl-lib", type=Path, help="Verify that PyTorch has loaded this NCCL library")
@@ -317,6 +334,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
+    if args.gemm_count <= 0:
+        parser.error("--gemm-count must be positive")
 
     logging.basicConfig(level=logging.INFO)
     world_size = int(os.environ["WORLD_SIZE"])

@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 
 LOGGER = logging.getLogger(__name__)
-ROUNDS = GEMMS_PER_ROUND = 10
+ROUNDS = 10
 LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
 COLLECTIVES = {
     "ag": "ncclSymkDevKernel_AllGather_STMC",
@@ -113,10 +113,10 @@ def _duration(spans: list[Interval]) -> int:
 
 
 def _rounds(
-    kernels: dict[tuple[int, int, str], list[Kernel]], *, ranks: int, rank_offset: int, payload: int, gemm: bool
+    kernels: dict[tuple[int, int, str], list[Kernel]], *, ranks: int, rank_offset: int, payload: int, gemm_count: int
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
     collectives = list(COLLECTIVES)
-    gemms = [f"gemm/{index}" for index in range(GEMMS_PER_ROUND)] if gemm else []
+    gemms = [f"gemm/{index}" for index in range(gemm_count)]
     captured_ranks = range(rank_offset, rank_offset + ranks)
     expected = {(rank, trial, op) for rank in captured_ranks for trial in range(ROUNDS) for op in collectives + gemms}
     if kernels.keys() != expected:
@@ -149,7 +149,7 @@ def _rounds(
             rs = kernels[rank, trial, "rs"][0]
             mm = [k for op in gemms for k in kernels[rank, trial, op]]
             mm_streams = {k.stream for k in mm}
-            if ag.stream == rs.stream or (gemm and (len(mm_streams) != 1 or mm_streams & {ag.stream, rs.stream})):
+            if ag.stream == rs.stream or (gemms and (len(mm_streams) != 1 or mm_streams & {ag.stream, rs.stream})):
                 raise ValueError(f"Rank {rank}, round {trial}, AG, RS and GEMM must use distinct streams")
             starts[trial].append(min(k.start for k in (ag, rs, *mm)))
             finishes[trial].append(max(k.end for k in (ag, rs, *mm)))
@@ -157,11 +157,11 @@ def _rounds(
             ag_rs = _intersection(rs_span, [(ag.start, ag.end)])
             mm_spans = _union([(k.start, k.end) for k in mm])
             triple = _intersection(ag_rs[0], mm_spans) if ag_rs else []
-            if not ag_rs or (gemm and not triple):
+            if not ag_rs or (gemms and not triple):
                 overlap_errors.append(f"rank {rank}, round {trial}")
             windows[gpu, trial, "rs"] = [rs_span]
             windows[gpu, trial, "ag_rs"] = ag_rs
-            if gemm:
+            if gemms:
                 windows[gpu, trial, "ag_rs_gemm"] = triple
             rs_ns = rs.end - rs.start
             rows.append(
@@ -319,6 +319,7 @@ def _summary(
     rank_offset: int,
     payload: int,
     mode: str,
+    gemm_count: int,
     frequency: int,
     overlap_errors: list[str],
 ) -> dict:
@@ -342,6 +343,7 @@ def _summary(
         "ranks": ranks,
         "rank_offset": rank_offset,
         "round_count": ROUNDS,
+        "gemms_per_round": gemm_count,
         "gpu_metrics_frequency_hz": frequency,
         "logical_payload_bytes_per_rank": payload,
         "overlap_valid": not overlap_errors,
@@ -376,6 +378,7 @@ def main() -> int:
     parser.add_argument("--ranks", type=int, required=True, help="Number of ranks captured in this trace")
     parser.add_argument("--rank-offset", type=int, default=0, help="First global rank captured in this trace")
     parser.add_argument("--mode", choices=("gemm", "no-gemm"), required=True)
+    parser.add_argument("--gemm-count", type=int, help="Expected GEMMs per round in GEMM mode (infer if omitted)")
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -384,11 +387,19 @@ def main() -> int:
         parser.error("Expected positive size and frequency, and at least two ranks")
     if args.rank_offset < 0:
         parser.error("Expected nonnegative rank offset")
+    if args.gemm_count is not None and args.gemm_count <= 0:
+        parser.error("Expected positive GEMM count")
     payload = args.size_mib << 20
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            kernels = _kernels(db)
+            gemm_count = 0
+            if args.mode == "gemm":
+                gemm_count = args.gemm_count or len({op for _, _, op in kernels if op.startswith("gemm/")})
+                if not gemm_count:
+                    raise ValueError("GEMM mode requires at least one captured GEMM launch")
             rounds, windows, overlap_errors = _rounds(
-                _kernels(db), ranks=args.ranks, rank_offset=args.rank_offset, payload=payload, gemm=args.mode == "gemm"
+                kernels, ranks=args.ranks, rank_offset=args.rank_offset, payload=payload, gemm_count=gemm_count
             )
             _write_csv(args.output_dir / "rounds.csv", rounds)
             metrics = _metric_rows(db, windows, args.frequency_hz)
@@ -400,6 +411,7 @@ def main() -> int:
             rank_offset=args.rank_offset,
             payload=payload,
             mode=args.mode,
+            gemm_count=gemm_count,
             frequency=args.frequency_hz,
             overlap_errors=overlap_errors,
         )
