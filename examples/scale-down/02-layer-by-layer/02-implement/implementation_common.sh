@@ -98,21 +98,13 @@ done
 if [[ "${loss_atol}" =~ ^0+(\.0+)?$ && "${loss_rtol}" =~ ^0+(\.0+)?$ ]]; then
     deterministic=true
 fi
-width=tiny
-if [[ "${full_size}" == true ]]; then
-    width=full
-else
+if [[ "${full_size}" == false ]]; then
     args+=(--tiny)
 fi
 if [[ "${deterministic}" == true ]]; then
     args+=(--deterministic)
 fi
 
-config="${width}-layers_${layers}-seq_${seq_length}-mbs_${micro_batch_size}-mb_${microbatches}-steps_${steps}"
-config+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
-if [[ "${deterministic}" == true ]]; then
-    config+="-deterministic"
-fi
 case "${profile}" in
     none) ;;
     nsys)
@@ -122,13 +114,12 @@ case "${profile}" in
         profile_end="${profile_end:-$((profile_start + 1))}"
         [[ "${profile_end}" =~ ^[1-9][0-9]*$ ]] && (( profile_start < profile_end && profile_end <= steps )) ||
             fail "Profile range must fit in the training step count."
-        config+="-capture_${profile_start}_${profile_end}"
         args+=(--nsys-version 2026.6.1 --profile-start "${profile_start}" --profile-end "${profile_end}");;
     *) fail "--profile must be nsys or none";;
 esac
 
 [[ "${output_dir}" == /* ]] || output_dir="${PWD}/${output_dir}"
-result_parent="${output_dir%/}/${config}"
+result_parent="${output_dir%/}"
 result_dir="${result_parent}/${case_name}"
 if [[ "${print_result_dir}" == true ]]; then
     printf '%s\n' "${result_dir}"

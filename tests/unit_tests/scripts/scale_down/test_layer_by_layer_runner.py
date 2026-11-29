@@ -24,7 +24,6 @@ _FAKE_CASE = r"""
 set -euo pipefail
 name="$1"; reference="$2"; requirement="$3"; shift 3
 target=""
-profile=nsys
 mode=run
 while (( $# )); do
     case "$1" in
@@ -33,13 +32,12 @@ while (( $# )); do
         --print-result-dir) mode=result; shift;;
         --dry-run) mode=dry; shift;;
         --output-dir) target="$2"; shift 2;;
-        --profile) profile="$2"; shift 2;;
-        --nvme-dir|--rdma-rendezvous) shift 2;;
+        --profile|--nvme-dir|--rdma-rendezvous) shift 2;;
         --with-rdma) shift;;
         *) exit 2;;
     esac
 done
-target="$target/profile_$profile/$name"
+target="$target/$name"
 case "$mode" in
     result) printf '%s\n' "$target"; exit 0;;
     dry) printf 'Dry case %s\n' "$name"; exit 0;;
@@ -79,12 +77,12 @@ def runner(tmp_path):
     def command(*args):
         return ["bash", str(runner), "--output-dir", str(output), "--profile", "none", *args]
 
-    return command, env, output, output / "profile_none"
+    return command, env, output
 
 
 @pytest.mark.unit
 def test_selects_ordered_references_without_writes_in_dry_run(runner):
-    command, env, output, _ = runner
+    command, env, output = runner
     run = subprocess.run(
         command("--case", "06", "--case", "cpu-greedy", "--dry-run"),
         env=env,
@@ -101,20 +99,28 @@ def test_selects_ordered_references_without_writes_in_dry_run(runner):
 
 
 @pytest.mark.unit
-def test_reuses_passing_cases_and_profiles_have_separate_targets(runner):
-    command, env, _, results = runner
+def test_reuses_passing_cases_per_output_directory(runner):
+    command, env, results = runner
     flags = ("--case", "02-cpu-greedy")
     subprocess.run(command(*flags), env=env, check=True, capture_output=True, text=True)
     again = subprocess.run(command(*flags), env=env, check=True, capture_output=True, text=True)
     assert again.stdout.count("Skip completed:") == 2
     assert (results / "02-cpu-greedy/launcher.log").read_text() == "Output from 02-cpu-greedy\n"
-    profile = subprocess.run(command(*flags, "--profile", "nsys"), env=env, check=True, capture_output=True, text=True)
+    other_results = results.with_name("profiled results")
+    profile = subprocess.run(
+        command(*flags, "--profile", "nsys", "--output-dir", str(other_results)),
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert "Running 02-cpu-greedy" in profile.stdout
+    assert (other_results / "02-cpu-greedy/case_passed").is_file()
 
 
 @pytest.mark.unit
 def test_failures_archive_with_hong_kong_timestamp_and_next_run_retries(runner):
-    command, env, _, results = runner
+    command, env, results = runner
     first = subprocess.run(
         command("--case", "02", "--case", "06"),
         env={**env, "CASE_FAIL_BEFORE": "01-gpu-reference", "CASE_FAIL_AFTER": "06-independent"},
@@ -139,7 +145,7 @@ def test_failures_archive_with_hong_kong_timestamp_and_next_run_retries(runner):
 
 @pytest.mark.unit
 def test_preserves_incomplete_result_and_log_with_different_archive_names(runner):
-    command, env, _, results = runner
+    command, env, results = runner
     target = results / "06-independent"
     target.mkdir(parents=True)
     (target / "run_info.txt").write_text("status=0\n")
@@ -160,7 +166,7 @@ def test_preserves_incomplete_result_and_log_with_different_archive_names(runner
 
 @pytest.mark.unit
 def test_external_rdma_reserves_one_case_and_filters_optional_default_cases(runner):
-    command, env, _, _ = runner
+    command, env, _ = runner
     default = subprocess.run(command("--dry-run"), env=env, check=True, capture_output=True, text=True)
     assert "nvme-activation" not in default.stdout
     assert "rdma-activation" not in default.stdout
@@ -184,7 +190,7 @@ def test_external_rdma_reserves_one_case_and_filters_optional_default_cases(runn
 
 @pytest.mark.unit
 def test_active_case_is_locked_and_sigterm_archives_the_interrupted_run(runner):
-    command, env, _, results = runner
+    command, env, results = runner
     target = results / "06-independent"
     flags = ("--case", target.name)
     active = subprocess.Popen(

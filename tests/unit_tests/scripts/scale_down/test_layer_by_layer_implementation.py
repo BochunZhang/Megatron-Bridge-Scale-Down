@@ -206,7 +206,7 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         timeout=15,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    (result,) = results.glob("*/01-gpu-reference")
+    result = results / "01-gpu-reference"
     assert (result / "case_passed").is_file()
     launch = json.loads((result / "launch.json").read_text())
     assert launch["megatron_core_version"] == "99.1"
