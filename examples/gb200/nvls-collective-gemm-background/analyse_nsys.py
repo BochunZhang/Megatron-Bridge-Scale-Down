@@ -113,11 +113,12 @@ def _duration(spans: list[Interval]) -> int:
 
 
 def _rounds(
-    kernels: dict[tuple[int, int, str], list[Kernel]], *, ranks: int, payload: int, gemm: bool
+    kernels: dict[tuple[int, int, str], list[Kernel]], *, ranks: int, rank_offset: int, payload: int, gemm: bool
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
     collectives = list(COLLECTIVES)
     gemms = [f"gemm/{index}" for index in range(GEMMS_PER_ROUND)] if gemm else []
-    expected = {(rank, trial, op) for rank in range(ranks) for trial in range(ROUNDS) for op in collectives + gemms}
+    captured_ranks = range(rank_offset, rank_offset + ranks)
+    expected = {(rank, trial, op) for rank in captured_ranks for trial in range(ROUNDS) for op in collectives + gemms}
     if kernels.keys() != expected:
         raise ValueError(
             f"Missing launch ranges {sorted(expected - kernels.keys())[:6]}; "
@@ -129,7 +130,7 @@ def _rounds(
     overlap_errors = []
     starts = defaultdict(list)
     finishes = defaultdict(list)
-    for rank in range(ranks):
+    for rank in captured_ranks:
         identities = {
             (k.pid, k.gpu) for trial in range(ROUNDS) for op in collectives + gemms for k in kernels[rank, trial, op]
         }
@@ -315,6 +316,7 @@ def _summary(
     metrics: list[OutputRow],
     *,
     ranks: int,
+    rank_offset: int,
     payload: int,
     mode: str,
     frequency: int,
@@ -338,12 +340,15 @@ def _summary(
     return {
         "mode": mode,
         "ranks": ranks,
+        "rank_offset": rank_offset,
         "round_count": ROUNDS,
         "gpu_metrics_frequency_hz": frequency,
         "logical_payload_bytes_per_rank": payload,
         "overlap_valid": not overlap_errors,
         "missing_overlap": overlap_errors,
-        "bandwidth_scope": "Logical payload over earliest rank kernel start to latest rank kernel finish",
+        "bandwidth_scope": (
+            "Logical payload over earliest kernel start to latest kernel finish across ranks captured in this trace"
+        ),
         "collective_logical_gb_per_s": bandwidth,
         "gpu_metric_medians": {
             region: {
@@ -368,7 +373,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sqlite", type=Path, required=True)
     parser.add_argument("--size-mib", type=int, required=True)
-    parser.add_argument("--ranks", type=int, required=True)
+    parser.add_argument("--ranks", type=int, required=True, help="Number of ranks captured in this trace")
+    parser.add_argument("--rank-offset", type=int, default=0, help="First global rank captured in this trace")
     parser.add_argument("--mode", choices=("gemm", "no-gemm"), required=True)
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -376,11 +382,13 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if min(args.size_mib, args.frequency_hz) <= 0 or args.ranks < 2:
         parser.error("Expected positive size and frequency, and at least two ranks")
+    if args.rank_offset < 0:
+        parser.error("Expected nonnegative rank offset")
     payload = args.size_mib << 20
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
             rounds, windows, overlap_errors = _rounds(
-                _kernels(db), ranks=args.ranks, payload=payload, gemm=args.mode == "gemm"
+                _kernels(db), ranks=args.ranks, rank_offset=args.rank_offset, payload=payload, gemm=args.mode == "gemm"
             )
             _write_csv(args.output_dir / "rounds.csv", rounds)
             metrics = _metric_rows(db, windows, args.frequency_hz)
@@ -389,6 +397,7 @@ def main() -> int:
             rounds,
             metrics,
             ranks=args.ranks,
+            rank_offset=args.rank_offset,
             payload=payload,
             mode=args.mode,
             frequency=args.frequency_hz,
@@ -403,7 +412,12 @@ def main() -> int:
     except (OSError, ValueError, sqlite3.Error) as error:
         LOGGER.error("Nsight analysis failed: %s", error)
         return 1
-    LOGGER.info("Median RS logical bandwidth: %.2f GB/s", summary["collective_logical_gb_per_s"]["rs"]["median"])
+    LOGGER.info(
+        "Median RS logical bandwidth across captured ranks %d–%d: %.2f GB/s",
+        args.rank_offset,
+        args.rank_offset + args.ranks - 1,
+        summary["collective_logical_gb_per_s"]["rs"]["median"],
+    )
     return 0
 
 

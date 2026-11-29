@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from statistics import median
 
 import torch
 import torch.distributed as dist
@@ -33,6 +34,7 @@ SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
 ROUNDS = 10
 GEMMS_PER_ROUND = 10
 WARMUP_ROUNDS = 3
+GPUS_PER_HOST = 4
 _NCCL_BFLOAT16 = 9
 _NCCL_SUM = 0
 _Operation = tuple[str, torch.cuda.Stream, tuple[Callable[[], None], ...]]
@@ -144,16 +146,42 @@ def _run_round(
     dist.barrier()
     return {
         **{f"{name}_ms": begin.elapsed_time(end) for name, (begin, end) in intervals.items()},
+        **{f"{name}_completion_ms": origin.elapsed_time(end) for name, (_, end) in intervals.items()},
         "makespan_ms": origin.elapsed_time(done),
     }
+
+
+def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_bytes: int) -> dict[str, object]:
+    """Aggregate completion latency and effective payload rate across all ranks."""
+    rounds = []
+    for index, rank_timings in enumerate(zip(*timings_by_rank, strict=True)):
+        result: dict[str, int | float] = {"round": index}
+        for op in ("ag", "rs"):
+            key = f"{op}_completion_ms"
+            result[key] = max(timing[key] for timing in rank_timings)
+            result[f"{op}_algbw_gbps"] = size_bytes / (result[key] * 1e6)
+        rounds.append(result)
+
+    summary: dict[str, object] = {
+        "world_size": len(timings_by_rank),
+        "payload_bytes_per_collective": size_bytes,
+        "bandwidth_unit": "GB/s",
+        "time_basis": "Maximum rank-local CUDA event duration from gate release to collective completion",
+        "rounds": rounds,
+    }
+    for op in ("ag", "rs"):
+        key = f"{op}_algbw_gbps"
+        rates = [row[key] for row in rounds]
+        summary[key] = {"median": median(rates), "min": min(rates), "max": max(rates)}
+    return summary
 
 
 def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) -> None:
     rank = dist.get_rank()
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
-    if world < 2 or size_bytes % (world * 2) != 0:
-        raise ValueError("Use at least two ranks and a communication size divisible into equal BF16 shards")
+    if size_bytes % (world * 2) != 0:
+        raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
     if os.environ.get("NCCL_SYM_KERNEL") != SYM_KERNELS or os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1":
         raise RuntimeError(f"Set NCCL_SYM_KERNEL={SYM_KERNELS!r} and NCCL_LAUNCH_ORDER_IMPLICIT=1 via the launcher")
 
@@ -213,15 +241,16 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     torch.cuda.synchronize(device)
     dist.barrier()
 
-    if rank == 0:
+    profile_leader = device.index == 0
+    if profile_leader:
         torch.cuda.profiler.start()
     try:
-        if rank == 0:
+        if profile_leader:
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
         timings = [_run_round(operations, control, gate, round_index=index) for index in range(ROUNDS)]
     finally:
-        if rank == 0:
+        if profile_leader:
             time.sleep(2 / args.frequency_hz)
             torch.cuda.profiler.stop()
     dist.barrier()
@@ -233,6 +262,8 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     props = torch.cuda.get_device_properties(device)
     data = {
         "rank": rank,
+        "local_rank": device.index,
+        "world_size": world,
         "gpu_name": props.name,
         "gpu_uuid": str(props.uuid),
         "nccl_library": str(library),
@@ -249,6 +280,14 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    timings_by_rank: list[list[dict[str, float]]] | None = [[] for _ in range(world)] if rank == 0 else None
+    dist.gather_object(timings, object_gather_list=timings_by_rank, dst=0)
+    if timings_by_rank is not None:
+        summary = _collective_bandwidth(timings_by_rank, size_bytes)
+        (args.output_dir / "collective_bandwidth.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        )
     logger.info("rank %d validated AG and RS after %d measured rounds", rank, ROUNDS)
 
 
@@ -280,8 +319,13 @@ def main() -> None:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
 
     logging.basicConfig(level=logging.INFO)
-    if int(os.environ["WORLD_SIZE"]) != int(os.environ["LOCAL_WORLD_SIZE"]):
-        raise RuntimeError("Run this benchmark on one host in a single NVLink multicast domain")
+    world_size = int(os.environ["WORLD_SIZE"])
+    if (
+        int(os.environ["LOCAL_WORLD_SIZE"]) != GPUS_PER_HOST
+        or world_size < GPUS_PER_HOST
+        or world_size % GPUS_PER_HOST != 0
+    ):
+        raise RuntimeError("Launch four ranks per host with all hosts in the same NVLink multicast domain")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("gloo")

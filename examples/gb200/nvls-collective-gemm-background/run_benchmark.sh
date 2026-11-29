@@ -7,10 +7,13 @@ set -euo pipefail
 usage() {
     cat <<'USAGE'
 Profile concurrent symmetric AllGather and ReduceScatter, with and without BF16 GEMM.
-The selected GPUs must belong to the same NVLink multicast domain on one host.
-The launcher resets their GPU clock locks with nvidia-smi before profiling.
+Run this launcher on every host in one NVLink multicast domain.
+Each host uses four GPUs and resets their GPU clock locks before profiling.
 
-  --gpus LIST         nvidia-smi GPU indices (default: CUDA_VISIBLE_DEVICES or 0,1,2,3)
+  --gpu, --gpus N     Total GPU count, a multiple of four (default: 4)
+  --node-rank N       Host index (default: NODE_RANK or RANK)
+  --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
+  --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
   --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
@@ -28,7 +31,12 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
-gpus="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+total_gpus=4
+gpus_per_host=4
+local_gpus=0,1,2,3
+node_rank="${NODE_RANK:-${RANK:-}}"
+master_addr="${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}"
+master_port="${MASTER_PORT:-29500}"
 nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
 nccl_lib="${NCCL_LIB:-}"
 metrics_set="file:$script_dir/../hbm-conflict/gb200-ce-hbm-metrics.config"
@@ -47,10 +55,13 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpus|--gemm-shape|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
+        --gpu|--gpus|--node-rank|--master-addr|--master-port|--gemm-shape|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
-                --gpus) gpus="$2" ;;
+                --gpu|--gpus) total_gpus="$2" ;;
+                --node-rank) node_rank="$2" ;;
+                --master-addr) master_addr="$2" ;;
+                --master-port) master_port="$2" ;;
                 --gemm-shape) shape="$2" ;;
                 --size-mib) size_mib="$2" ;;
                 --sample-khz) sample_khz="$2" ;;
@@ -64,20 +75,33 @@ while (( $# )); do
     esac
 done
 
-[[ "$gpus" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))+$ ]] || die "--gpus needs at least two numeric GPU indices"
-IFS=, read -r -a gpu_list <<<"$gpus"
-ranks="${#gpu_list[@]}"
-[[ "$(printf '%s\n' "${gpu_list[@]}" | sort -u | wc -l)" -eq "$ranks" ]] || die "--gpus must list distinct GPUs"
+[[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus % gpus_per_host == 0 )) \
+    || die "--gpu/--gpus needs a total GPU count divisible by four"
+nnodes=$((total_gpus / gpus_per_host))
+if (( nnodes == 1 )); then
+    node_rank="${node_rank:-0}"
+else
+    [[ -n "$node_rank" ]] || die "multi-host runs need --node-rank, NODE_RANK or RANK"
+fi
+[[ "$node_rank" =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( node_rank < nnodes )) \
+    || die "node rank must be in 0..$((nnodes - 1))"
+if (( nnodes > 1 )); then
+    [[ -n "$master_addr" && "$master_addr" != localhost && "$master_addr" != 127.* && "$master_addr" != ::1 ]] \
+        || die "multi-host runs need a reachable --master-addr, MASTER_ADDR or DLC_MASTER_ADDR"
+    [[ "$master_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port >= 2 && master_port <= 65534 )) \
+        || die "multi-host runs need a base master port in 2..65534"
+fi
 [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ ]] || die "--size-mib must be a positive integer"
-(( (size_mib * 1048576) % (2 * ranks) == 0 )) || die "--size-mib must split evenly into $ranks BF16 shards"
+(( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
+    || die "--size-mib must split evenly into $total_gpus BF16 shards"
 [[ "$sample_khz" =~ ^[1-9][0-9]{0,2}$ ]] && (( sample_khz <= 200 )) || die "--sample-khz must be in 1..200"
 frequency_hz=$((sample_khz * 1000))
 [[ -z "$nccl_lib" || "$nccl_lib" == /* ]] || nccl_lib="$PWD/$nccl_lib"
 [[ "$nsys" != */* || "$nsys" == /* ]] || nsys="$PWD/$nsys"
 [[ "$metrics_set" != file:* || "${metrics_set#file:}" == /* ]] || metrics_set="file:$PWD/${metrics_set#file:}"
 
-cuda_visible="$gpus"
+cuda_visible="$local_gpus"
 if ! $dry_run; then
     command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
     command -v nvidia-smi >/dev/null || die "nvidia-smi is required"
@@ -87,6 +111,7 @@ if ! $dry_run; then
     nsys_version="$("$nsys" --version)"
     # Match CUDA workers to the physical GPUs selected for clock reset and profiling.
     uuids=()
+    IFS=, read -r -a gpu_list <<<"$local_gpus"
     for gpu in "${gpu_list[@]}"; do
         uuid="$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)" || die "cannot identify GPU $gpu"
         [[ "$uuid" =~ ^GPU-[0-9a-fA-F-]+$ ]] || die "invalid UUID for GPU $gpu: $uuid"
@@ -104,19 +129,51 @@ run() {
     fi
 }
 
-timestamp="$(date +%y%m%d-%H%M%S)"
+gloo_ifname="${GLOO_SOCKET_IFNAME:-}"
+if (( nnodes > 1 )); then
+    if [[ -z "$gloo_ifname" ]]; then
+        if $dry_run; then
+            gloo_ifname=bond1
+        else
+            # shellcheck source=../../../scripts/scale-down/common/gloo_socket_ifname.sh
+            source "$repo_root/scripts/scale-down/common/gloo_socket_ifname.sh"
+            resolve_gloo_socket_ifname "$nnodes"
+            gloo_ifname="$GLOO_SOCKET_IFNAME"
+        fi
+    fi
+    [[ "$gloo_ifname" != lo ]] || die "multi-host Gloo needs a non-loopback interface"
+    # shellcheck source=../../../scripts/scale-down/common/run_timestamp_and_logs.sh
+    source "$repo_root/scripts/scale-down/common/run_timestamp_and_logs.sh"
+    export NNODES="$nnodes" NODE_RANK="$node_rank" MASTER_ADDR="$master_addr"
+    export MASTER_PORT="$((master_port - 1))" GLOO_SOCKET_IFNAME="$gloo_ifname"
+    UV_PROJECT_ENVIRONMENT="${VIRTUAL_ENV:-${UV_PROJECT_ENVIRONMENT:-$repo_root/.venv}}" \
+        resolve_run_time "$dry_run" >/dev/null
+    [[ "$RUN_TIME" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "RUN_TIME must be yyyymmdd-hhmmss"
+    timestamp="${RUN_TIME:2}"
+else
+    gloo_ifname="${gloo_ifname:-lo}"
+    timestamp="$(date +%y%m%d-%H%M%S)"
+fi
 results_root="$repo_root/results/gb200/nvls-collective-gemm-background"
 modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
+case_directory() {
+    local path="$results_root/ag-rs-${size_mib}MiB-$1-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    if (( nnodes > 1 )); then
+        path="$path/node$node_rank"
+    fi
+    printf '%s\n' "$path"
+}
+
 for mode in "${modes[@]}"; do
-    case_dir="$results_root/ag-rs-${size_mib}MiB-${mode}-mnk${shape//,/x}-${sample_khz}kHz-gpu${ranks}-${timestamp}"
-    reset_clocks=(nvidia-smi -i "$gpus" --reset-gpu-clocks)
+    case_dir="$(case_directory "$mode")"
+    reset_clocks=(nvidia-smi -i "$local_gpus" --reset-gpu-clocks)
     worker=(
         env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_SYM_CTAS -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_CTA_POLICY
         -u NCCL_MIN_NCHANNELS -u NCCL_MAX_NCHANNELS -u NCCL_NCHANNELS
         "CUDA_DEVICE_ORDER=PCI_BUS_ID" "CUDA_VISIBLE_DEVICES=$cuda_visible" CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
-        "GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}" TORCH_NCCL_USE_COMM_NONBLOCKING=0
+        "GLOO_SOCKET_IFNAME=$gloo_ifname" TORCH_NCCL_USE_COMM_NONBLOCKING=0
         NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
         NCCL_SYM_CE_THRESHOLD=9223372036854775807 NCCL_LAUNCH_ORDER_IMPLICIT=1
         NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
@@ -129,35 +186,58 @@ for mode in "${modes[@]}"; do
         worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
         nccl_args=(--nccl-lib "$nccl_lib")
     fi
+    rendezvous=(--standalone)
+    if (( nnodes > 1 )); then
+        port="$master_port"
+        [[ "$mode" != gemm ]] || port=$((master_port + 1))
+        rendezvous=(--nnodes="$nnodes" --node_rank="$node_rank" --master_addr="$master_addr" --master_port="$port")
+        worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
+    fi
     profile=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none
-        --gpu-metrics-devices="$gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
+        --gpu-metrics-devices="$local_gpus" --gpu-metrics-set="$metrics_set" --gpu-metrics-frequency="$frequency_hz"
         --capture-range=cudaProfilerApi --capture-range-end=stop --output="$case_dir/trace"
-        "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node="$ranks"
+        "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
-    )
-    export_sqlite=("$nsys" export --type=sqlite --output="$case_dir/trace.sqlite" "$case_dir/trace.nsys-rep")
-    analyse=(
-        uv run --active --no-sync python "$script_dir/analyse_nsys.py" --sqlite "$case_dir/trace.sqlite"
-        --size-mib "$size_mib" --ranks "$ranks" --mode "$mode" --frequency-hz "$frequency_hz" --output-dir "$case_dir"
     )
     if $dry_run; then
         run "${reset_clocks[@]}"
         run "${profile[@]}"
-        run "${export_sqlite[@]}"
-        run "${analyse[@]}"
         continue
     fi
-    mkdir -p -- "$results_root"
+    mkdir -p -- "$(dirname -- "$case_dir")"
     mkdir -- "$case_dir" || die "cannot create $case_dir"
     printf '%s\n' "$nsys_version" >"$case_dir/nsys-version.txt"
     printf '%q ' "${profile[@]}" >"$case_dir/command.txt"
     printf '\n' >>"$case_dir/command.txt"
-    "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $gpus"
+    "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $local_gpus"
     echo "=== $case_dir"
     "${profile[@]}" 2>&1 | tee "$case_dir/run.log"
-    [[ -s "$case_dir/trace.nsys-rep" ]] || die "Nsight wrote no report in $case_dir"
-    "${export_sqlite[@]}"
-    "${analyse[@]}" 2>&1 | tee "$case_dir/analysis.log"
 done
+
+# Finish all rendezvous before local trace analysis so an analysis error cannot strand the next mode.
+analysis_failed=false
+for mode in "${modes[@]}"; do
+    case_dir="$(case_directory "$mode")"
+    if ! $dry_run && [[ ! -s "$case_dir/trace.nsys-rep" ]]; then
+        echo "ERROR: Nsight wrote no report in $case_dir" >&2
+        analysis_failed=true
+        continue
+    fi
+    if ! run "$nsys" export --type=sqlite --output="$case_dir/trace.sqlite" "$case_dir/trace.nsys-rep"; then
+        analysis_failed=true
+        continue
+    fi
+    analyse=(
+        uv run --active --no-sync python "$script_dir/analyse_nsys.py" --sqlite "$case_dir/trace.sqlite"
+        --size-mib "$size_mib" --ranks "$gpus_per_host" --rank-offset "$((node_rank * gpus_per_host))"
+        --mode "$mode" --frequency-hz "$frequency_hz" --output-dir "$case_dir"
+    )
+    if $dry_run; then
+        run "${analyse[@]}"
+    elif ! "${analyse[@]}" 2>&1 | tee "$case_dir/analysis.log"; then
+        analysis_failed=true
+    fi
+done
+! $analysis_failed
