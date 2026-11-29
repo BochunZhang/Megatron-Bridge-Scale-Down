@@ -464,6 +464,7 @@ def test_tflops_selects_qwen35_for_unlocked_quantized_fsdp1(tmp_path: Path):
         "1",
         "--precision",
         "mxfp8,nvfp4",
+        "nvfp4-linear-fp8-dpa",
         "--unlock",
         "--profile",
         "none",
@@ -474,12 +475,17 @@ def test_tflops_selects_qwen35_for_unlocked_quantized_fsdp1(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     commands = _commands(result.stderr)
-    assert len(commands) == 6
+    assert len(commands) == 9
     assert result.stderr.splitlines().count("gpu_clocks=unlocked") == len(commands)
     assert sum("mixed_precision.fp8_recipe=mxfp8" in command for command in commands) == 3
-    assert sum("mixed_precision.fp4_recipe=nvfp4" in command for command in commands) == 3
+    assert sum("mixed_precision.fp4_recipe=nvfp4" in command for command in commands) == 6
+    assert sum("-nvfp4-linear-fp8-dpa-" in _node_dir(command).parent.name for command in commands) == 3
     for command in commands:
         args = shlex.split(command)
+        hybrid = "-nvfp4-linear-fp8-dpa-" in _node_dir(command).parent.name
+        assert ("mixed_precision.fp8_dot_product_attention=true" in args) == hybrid
+        assert ("NVTE_DPA_FP8_RECIPE=Float8CurrentScaling" in args) == hybrid
+        assert ("NVTE_FP8_DPA_BWD=1" in args) == hybrid
         assert "qwen35_text_27b_pretrain_4gpu_gb200_bf16_fsdp1_config" in args
         assert "ddp.data_parallel_sharding_strategy=optim" in args
         assert "model.cuda_graph_impl=full_iteration" in args

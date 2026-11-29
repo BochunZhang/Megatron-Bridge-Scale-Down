@@ -17,7 +17,7 @@
 
 两级都开梯度规约 overlap，使用 BF16 reduce-scatter 和 FP32 main gradient，optimizer step 后同步做参数 all-gather。四卡下 dense FSDP 的 DP×CP 组在 DP4/CP4 为 4 rank，在 TP4 为 1 rank。MoE expert DP 组在三种布局下均为 1 rank。
 
-BF16、MXFP8、NVFP4 共用 BF16 参数通信。CUDA Graph 路径与 [04-fsdp3-comm](../04-fsdp3-comm/README.md#cuda-graph) 对齐。
+各精度模式共用 BF16 参数通信。CUDA Graph 路径与 [04-fsdp3-comm](../04-fsdp3-comm/README.md#cuda-graph) 对齐。
 
 - 27B 使用 `full_iteration`，捕获整轮 forward 和 backward。Optimizer step 在图外执行。
 - 2.4T 使用原生 `local` partial graph，范围为 `[attn,moe_router,moe_preprocess]`。HybridEP dispatch、routed expert 计算、combine 和 FSDP 梯度规约在图外执行。量化 MoE 使用对应精度的 token 对齐。
@@ -34,8 +34,11 @@ bash "$study"
 bash "$study" --precision bf16 nvfp4
 bash "$study" --model 2.4t --fsdp 2 --parallel tp4 --precision mxfp8
 bash "$study" --profile none --precision bf16,mxfp8
+bash "$study" --model qwen35-27b --fsdp 1 --parallel dp4 --precision nvfp4-linear-fp8-dpa --dry-run
 bash "$study" --seq 8k --dry-run
 ```
+
+`--precision nvfp4-linear-fp8-dpa` 通过共享启动器使用 TE 2.21 的 NVFP4 线性层和 cuDNN FP8 attention forward/backward。GB200 上 `D=256` 的 FP8 backward 计划由 cuDNN 在运行时检查。
 
 `--seq` 为本次运行选中的所有布局设置同一序列长度。支持 `2k`、`4k`、`8k` 等写法，也可以直接传入整数 token 数，例如 `8192`。`k` 和 `K` 都表示乘以 1024。
 

@@ -30,7 +30,8 @@ experts and EP=4.
 
   --model 27b|qwen35-27b|2.4t   Defaults to 27b (Qwen3.8-27B) and 2.4t
   --fsdp 1|2                    Defaults to both FSDP levels
-  --precision bf16|mxfp8|nvfp4  Defaults to all three precisions
+  --precision bf16|mxfp8|nvfp4|nvfp4-linear-fp8-dpa
+                                Defaults to bf16, mxfp8 and nvfp4
   --parallel dp4|cp4|tp4        Defaults to all three layouts (4K/16K/16K)
   --seq N[k]                    Override sequence length for all selected layouts (1k = 1024 tokens)
   --profile nsys|none           Defaults to nsys, capturing step [7,8)
@@ -54,7 +55,7 @@ while (( $# > 0 )); do
             case "${option}" in
                 --model) allowed="27b qwen35-27b 2.4t";;
                 --fsdp) allowed="1 2";;
-                --precision) allowed="bf16 mxfp8 nvfp4";;
+                --precision) allowed="bf16 mxfp8 nvfp4 nvfp4-linear-fp8-dpa";;
                 --parallel) allowed="dp4 cp4 tp4";;
             esac
             shift
