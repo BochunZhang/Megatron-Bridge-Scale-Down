@@ -50,16 +50,30 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     )
     nvme_parameters = offload.parameter_tier == "nvme"
     nvme_activations = offload.activation_tier == "nvme"
-    if offload.optimizer_tier == "nvme" and not nvme_parameters:
-        raise ValueError("Layer-by-layer NVMe optimizer state requires NVMe parameters.")
+    nvme_optimizer = offload.optimizer_tier == "nvme"
+    nvme_optimizer_only = nvme_optimizer and not nvme_parameters
     if nvme_parameters and offload.optimizer_tier == "gpu":
         raise ValueError("Layer-by-layer NVMe parameters require the CPU or NVMe optimizer tier.")
-    if (nvme_parameters or nvme_activations) and not offload.nvme_dir:
+    if (nvme_parameters or nvme_activations or nvme_optimizer) and not offload.nvme_dir:
         raise ValueError("Layer-by-layer NVMe requires layer_by_layer.nvme_dir.")
-    if offload.activation_nvme_backend not in ("native", "deepspeed"):
-        raise ValueError("Layer-by-layer activation_nvme_backend must be native or deepspeed.")
-    if offload.activation_nvme_backend == "deepspeed" and not nvme_activations:
-        raise ValueError("Layer-by-layer DeepSpeed AIO requires activation_tier=nvme.")
+    if offload.activation_nvme_backend not in ("native", "deepspeed", "rdma"):
+        raise ValueError("Layer-by-layer activation_nvme_backend must be native, deepspeed or rdma.")
+    if offload.activation_nvme_backend != "native" and not nvme_activations:
+        raise ValueError("Layer-by-layer SSD activation backends require activation_tier=nvme.")
+    if offload.fsdp_nvme_backend not in ("native", "rdma") or (
+        offload.fsdp_nvme_backend == "rdma" and not (nvme_parameters or nvme_optimizer)
+    ):
+        raise ValueError("Layer-by-layer RDMA FSDP swap requires NVMe weights or optimizer state.")
+    if offload.activation_policy not in ("lazy", "greedy") or (
+        offload.activation_policy == "greedy" and offload.activation_tier == "gpu"
+    ):
+        raise ValueError("Greedy activation offload requires a CPU or SSD activation tier.")
+    if offload.recompute not in ("full", "attention", "mlp", "attention-mlp", "selective") or not (
+        offload.recompute_group_size == 1 or (offload.recompute == "full" and offload.recompute_group_size > 1)
+    ):
+        raise ValueError("Grouped layer-by-layer recompute requires full recompute and a positive group size.")
+    if offload.weight_cast not in ("post_step", "online") or offload.copy_chunk_bytes < 0:
+        raise ValueError("Layer-by-layer requires a valid cast policy and non-negative copy chunk size.")
     if offload.cpu_optimizer not in ("grace_adam", "torch") or offload.cpu_threads < 1:
         raise ValueError("Layer-by-layer requires a valid CPU optimizer and a positive CPU thread count.")
 
@@ -77,8 +91,8 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError(
             "Layer-by-layer NVMe activation offload requires the updated Megatron-LM layer-by-layer branch."
         )
-    if offload.activation_nvme_backend == "deepspeed" and not hasattr(model, "layer_by_layer_activation_nvme_backend"):
-        raise ValueError("Layer-by-layer DeepSpeed AIO requires the updated Megatron-LM layer-by-layer branch.")
+    if offload.activation_nvme_backend != "native" and not hasattr(model, "layer_by_layer_activation_nvme_backend"):
+        raise ValueError("Layer-by-layer SSD activation backends require the updated Megatron-LM branch.")
     if (
         (
             model.tensor_model_parallel_size,
@@ -114,12 +128,16 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError("Layer-by-layer training requires eager Megatron-FSDP and standard GPT layers.")
     if getattr(model, "moe_enable_routing_replay", False) or getattr(model, "moe_paged_stash", False):
         raise ValueError("Layer-by-layer training does not support MoE routing replay or paged stash.")
-    if model.recompute_granularity is not None and (
+    if offload.recompute == "selective":
+        if model.recompute_granularity != "selective" or not model.recompute_modules:
+            raise ValueError("Selective layer-by-layer recompute requires model.recompute_granularity and modules.")
+    elif model.recompute_granularity is not None and (
+        offload.recompute,
         model.recompute_granularity,
         model.recompute_method,
         model.recompute_num_layers,
-    ) != ("full", "uniform", 1):
-        raise ValueError("The layer-by-layer schedule checkpoints each decoder layer individually.")
+    ) != ("full", "full", "uniform", 1):
+        raise ValueError("Use layer_by_layer.recompute to choose the layer-major checkpoint policy.")
 
     ddp = config.ddp
     optimizer = config.optimizer
@@ -128,17 +146,17 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError(
             "Layer-by-layer NVMe parameters with the CPU optimizer require the updated Megatron-LM backend."
         )
+    if nvme_weights_only and offload.weight_cast == "online":
+        raise ValueError("Online casting requires the FP32 storage tier and cannot use BF16 weight-only swap.")
     cpu_optimizer = offload.optimizer_tier != "gpu"
-    layerwise_grace_adam = offload.optimizer_tier == "cpu" and offload.cpu_optimizer == "grace_adam"
+    layerwise_grace_adam = cpu_optimizer and offload.cpu_optimizer == "grace_adam"
     if hasattr(ddp, "fsdp_layer_by_layer_cpu_optimizer"):
         ddp.fsdp_layer_by_layer_cpu_optimizer = layerwise_grace_adam
     elif layerwise_grace_adam:
         raise ValueError("Layer-by-layer GraceAdam requires the updated Megatron-FSDP layer-by-layer backend.")
     if offload.overlap_cpu_optimizer:
         if not layerwise_grace_adam or offload.parameter_tier == "gpu":
-            raise ValueError(
-                "Layer-by-layer optimizer overlap requires CPU or NVMe weights and GraceAdam on the CPU tier."
-            )
+            raise ValueError("Layer-by-layer optimizer overlap requires CPU or NVMe weights and GraceAdam.")
         if not hasattr(ddp, "fsdp_layer_by_layer_overlap_cpu_optimizer"):
             raise ValueError("Layer-by-layer optimizer overlap requires the updated Megatron-FSDP backend.")
         if model.calculate_per_token_loss or model.qk_clip:
@@ -188,7 +206,17 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     ddp.fsdp_cpu_offload = tuple(components)
     ddp.fsdp_cpu_grad_accumulation = cpu_optimizer and not layerwise_grace_adam
     ddp.fsdp_cpu_optimizer = cpu_optimizer
-    ddp.fsdp_nvme_path = offload.nvme_dir if nvme_parameters else None
+    ddp.fsdp_nvme_path = offload.nvme_dir if nvme_parameters or nvme_optimizer else None
+    for name, value, requires_update in (
+        ("fsdp_nvme_optimizer_only", nvme_optimizer_only, nvme_optimizer_only),
+        ("fsdp_nvme_backend", offload.fsdp_nvme_backend, offload.fsdp_nvme_backend != "native"),
+        ("fsdp_layer_by_layer_weight_cast", offload.weight_cast, offload.weight_cast != "post_step"),
+        ("fsdp_layer_by_layer_copy_chunk_bytes", offload.copy_chunk_bytes, offload.copy_chunk_bytes != 4 * 1024**2),
+    ):
+        if hasattr(ddp, name):
+            setattr(ddp, name, value)
+        elif requires_update:
+            raise ValueError(f"{name} requires the updated Megatron-LM layer-by-layer branch.")
     if hasattr(ddp, "fsdp_nvme_weights_only"):
         ddp.fsdp_nvme_weights_only = nvme_weights_only
     config.checkpoint.ckpt_format = "fsdp_dtensor"
@@ -201,6 +229,15 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         model.layer_by_layer_activation_nvme_path = offload.nvme_dir if nvme_activations else None
     if hasattr(model, "layer_by_layer_activation_nvme_backend"):
         model.layer_by_layer_activation_nvme_backend = offload.activation_nvme_backend
+    for name, value, baseline in (
+        ("layer_by_layer_activation_policy", offload.activation_policy, "lazy"),
+        ("layer_by_layer_recompute", offload.recompute, "full"),
+        ("layer_by_layer_recompute_group_size", offload.recompute_group_size, 1),
+    ):
+        if hasattr(model, name):
+            setattr(model, name, value)
+        elif value != baseline:
+            raise ValueError(f"{name} requires the updated Megatron-LM layer-by-layer branch.")
     if config.tokenizer.tokenizer_type == "NullTokenizer":
         config.tokenizer.vocab_size = model.vocab_size
 
@@ -266,6 +303,14 @@ def log_layer_by_layer_result(
                 "fsdp_cpu_offload": config.ddp.fsdp_cpu_offload,
                 "fsdp_cpu_grad_accumulation": config.ddp.fsdp_cpu_grad_accumulation,
                 "fsdp_nvme_weights_only": getattr(config.ddp, "fsdp_nvme_weights_only", False),
+                "fsdp_nvme_optimizer_only": getattr(config.ddp, "fsdp_nvme_optimizer_only", False),
+                "fsdp_nvme_backend": getattr(config.ddp, "fsdp_nvme_backend", "native"),
+                "activation_policy": getattr(config.model, "layer_by_layer_activation_policy", "lazy"),
+                "recompute": getattr(config.model, "layer_by_layer_recompute", "full"),
+                "recompute_modules": config.model.recompute_modules,
+                "recompute_group_size": getattr(config.model, "layer_by_layer_recompute_group_size", 1),
+                "weight_cast": getattr(config.ddp, "fsdp_layer_by_layer_weight_cast", "post_step"),
+                "copy_chunk_bytes": getattr(config.ddp, "fsdp_layer_by_layer_copy_chunk_bytes", 0),
                 "fsdp_layer_by_layer_cpu_optimizer": getattr(config.ddp, "fsdp_layer_by_layer_cpu_optimizer", False),
                 "fsdp_layer_by_layer_overlap_cpu_optimizer": getattr(
                     config.ddp, "fsdp_layer_by_layer_overlap_cpu_optimizer", False

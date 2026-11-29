@@ -77,6 +77,14 @@ _LM_SOURCE_FILES = (
     "megatron/core/transformer/transformer_config.py",
     "megatron/training/layer_by_layer_workload.py",
 )
+_LM_IMPLEMENT_SOURCE_FILES = (
+    "megatron/core/distributed/fsdp/src/megatron_fsdp/priority_copy.py",
+    "megatron/core/distributed/fsdp/src/megatron_fsdp/storage_queue.py",
+    "megatron/core/pipeline_parallel/rdma_ssd.py",
+    "megatron/core/transformer/moe/moe_layer.py",
+    "megatron/core/transformer/transformer_layer.py",
+    "megatron/training/arguments.py",
+)
 _LM_EXPERT_SOURCE_FILES = (
     "megatron/core/transformer/moe/fused_a2a.py",
     "megatron/core/transformer/moe/router.py",
@@ -225,7 +233,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--activation-tier", type=lambda tier: tier.removesuffix("_act"), choices=_PLACEMENTS, default="gpu"
     )
-    parser.add_argument("--activation-nvme-backend", choices=("native", "deepspeed"), default="native")
+    parser.add_argument("--activation-nvme-backend", choices=("native", "deepspeed", "rdma"), default="native")
     parser.add_argument("--optimizer-tier", choices=_PLACEMENTS, default="gpu")
     parser.add_argument("--cpu-optimizer", choices=("torch", "grace_adam"), default="torch")
     parser.add_argument(
@@ -234,6 +242,10 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--cpu-threads", type=_positive, default=32)
     parser.add_argument("--profile", choices=("none", "nsys"), default="none")
+    parser.add_argument("--nsys-version", default=_NSYS_VERSION)
+    parser.add_argument("--override", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--implementation-case", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--deterministic", action="store_true")
     parser.add_argument("--profile-start", type=int, help="first profiled step, zero-based")
     parser.add_argument("--profile-end", type=int, help="exclusive end of the capture")
     parser.add_argument("--tiny", action="store_true", help="use the small smoke model")
@@ -251,21 +263,21 @@ def _arguments() -> argparse.Namespace:
         "--dry-run", action="store_true", help="show commands without writing or launching"
     )
     args = parser.parse_args()
-    if args.optimizer_tier == "nvme" and args.parameter_tier != "nvme":
-        parser.error("--optimizer-tier nvme requires --parameter-tier nvme")
     if args.parameter_tier == "nvme" and args.optimizer_tier == "gpu":
         parser.error("--parameter-tier nvme requires --optimizer-tier cpu or nvme")
-    if "nvme" in (args.parameter_tier, args.activation_tier) and args.nvme_dir is None:
+    if "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier) and args.nvme_dir is None:
         parser.error("NVMe requires --nvme-dir")
-    if args.activation_nvme_backend == "deepspeed" and args.activation_tier != "nvme":
-        parser.error("--activation-nvme-backend deepspeed requires --activation-tier nvme")
+    if args.activation_nvme_backend != "native" and args.activation_tier != "nvme":
+        parser.error("an alternate activation SSD backend requires --activation-tier nvme")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.nsys_version):
+        parser.error("--nsys-version must have format YEAR.MINOR.PATCH")
+    if any("=" not in override or not override.split("=", 1)[0] for override in args.override):
+        parser.error("--override expects KEY=VALUE")
     args.optimizer_backend = None if args.optimizer_tier == "gpu" else args.cpu_optimizer
-    if args.overlap_cpu_optimizer and (
-        args.parameter_tier == "gpu" or (args.optimizer_tier, args.optimizer_backend) != ("cpu", "grace_adam")
-    ):
+    if args.overlap_cpu_optimizer and (args.parameter_tier == "gpu" or args.optimizer_backend != "grace_adam"):
         parser.error(
             "--overlap-cpu-optimizer requires --parameter-tier cpu or nvme, "
-            "--optimizer-tier cpu, and --cpu-optimizer grace_adam"
+            "--optimizer-tier cpu or nvme, and --cpu-optimizer grace_adam"
         )
     if len(set(args.layers)) != len(args.layers):
         parser.error("--layers must contain distinct values")
@@ -320,24 +332,27 @@ def _arguments() -> argparse.Namespace:
     return args
 
 
-def _nsys_binary() -> str:
-    return os.environ.get("NSYS_BIN") or str(_REPO / f"NsightSystems-{_NSYS_VERSION}/bin/nsys")
+def _nsys_binary(version: str = _NSYS_VERSION) -> str:
+    if override := os.environ.get("NSYS_BIN"):
+        return override
+    candidates = (
+        _REPO / f"NsightSystems-{version}/bin/nsys",
+        Path(f"/opt/nvidia/nsight-systems/{version}/bin/nsys"),
+        Path(f"/opt/nvidia/nsight-systems/{version}/target-linux-sbsa-armv8/nsys"),
+    )
+    return next((str(path) for path in candidates if path.is_file()), shutil.which("nsys") or str(candidates[0]))
 
 
-def _check_nsys_version() -> str:
-    binary = _nsys_binary()
+def _check_nsys_version(required: str = _NSYS_VERSION) -> str:
+    binary = _nsys_binary(required)
     try:
         version = subprocess.check_output(
             [binary, "--version"], cwd=_REPO, stderr=subprocess.STDOUT, text=True
         ).strip()
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(
-            f"Cannot run {binary}. Set NSYS_BIN to Nsight Systems {_NSYS_VERSION}."
-        ) from exc
-    if not re.match(
-        rf"^NVIDIA Nsight Systems version {re.escape(_NSYS_VERSION)}([.\s-]|$)", version
-    ):
-        raise RuntimeError(f"Expected Nsight Systems {_NSYS_VERSION} at {binary}. Got {version!r}.")
+        raise RuntimeError(f"Cannot run {binary}. Set NSYS_BIN to Nsight Systems {required}.") from exc
+    if not re.match(rf"^NVIDIA Nsight Systems version {re.escape(required)}([.\s-]|$)", version):
+        raise RuntimeError(f"Expected Nsight Systems {required} at {binary}. Got {version!r}.")
     return version
 
 
@@ -439,6 +454,8 @@ def _command(
         f"logger.tensorboard_dir={json.dumps(str(tensorboard_dir))}",
         f"logger.save_config_filepath={json.dumps(str(config_path))}",
     ]
+    if getattr(args, "deterministic", False):
+        command.append("--deterministic")
     command.extend(f"model.{name}={value}" for name, value in args.expert_config.items())
     if args.tiny:
         command.append("layer_by_layer.tiny=true")
@@ -450,10 +467,11 @@ def _command(
         )
     if args.overlap_cpu_optimizer:
         command.append("layer_by_layer.overlap_cpu_optimizer=true")
-    if args.activation_nvme_backend == "deepspeed":
-        command.append("layer_by_layer.activation_nvme_backend=deepspeed")
+    if args.activation_nvme_backend != "native":
+        command.append(f"layer_by_layer.activation_nvme_backend={args.activation_nvme_backend}")
     if scratch is not None:
         command.append(f"layer_by_layer.nvme_dir={json.dumps(str(scratch))}")
+    command.extend(getattr(args, "override", ()))
     if args.profile == "nsys":
         command.extend(
             (
@@ -465,10 +483,10 @@ def _command(
         if args.gpu_per_node is not None:
             # The recipe defaults to ranks 0-3. Every tray needs a capture at larger world sizes.
             command.append("profiling.profile_ranks=[]")
-        if args.optimizer_tier == "cpu" and args.optimizer_backend == "grace_adam":
+        if args.optimizer_backend == "grace_adam":
             command.append("profiling.nvtx_ranges=true")
         command = [
-            _nsys_binary(),
+            _nsys_binary(getattr(args, "nsys_version", _NSYS_VERSION)),
             "profile",
             "--trace=cuda,nvtx",
             "--sample=none",
@@ -551,7 +569,7 @@ def _read_result(
     reserved = metrics.get("peak_reserved_bytes")
     actual_optimizer = metrics.get("optimizer_backend")
     offload = metrics.get("fsdp_cpu_offload")
-    layerwise_grace_adam = optimizer_tier == "cpu" and optimizer_backend == "grace_adam"
+    layerwise_grace_adam = optimizer_tier != "gpu" and optimizer_backend == "grace_adam"
     expected_cpu_accumulation = optimizer_tier != "gpu" and not layerwise_grace_adam
     expected_offload = []
     if optimizer_tier != "gpu":
@@ -841,7 +859,8 @@ def main() -> int:
     if sys.argv[1:2] == ["--finish-case"]:
         return _finish_case(Path(sys.argv[2]), int(sys.argv[3]))
     args = _arguments()
-    nvme_dir = args.nvme_dir.absolute() if "nvme" in (args.parameter_tier, args.activation_tier) else None
+    use_nvme = "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier)
+    nvme_dir = args.nvme_dir.absolute() if use_nvme else None
     if args.dry_run:
         results = args.results_dir or Path("results/02-layer-by-layer-<unique>")
         for layers in args.layers:
@@ -858,7 +877,11 @@ def main() -> int:
         _LOG.info("%s", host_info.rstrip())
     try:
         lm_dir = _installed_megatron_lm()
-        nsys_version = _check_nsys_version() if args.profile == "nsys" else None
+        if args.implementation_case:
+            missing = [path for path in _LM_IMPLEMENT_SOURCE_FILES if not (lm_dir / path).is_file()]
+            if missing:
+                raise RuntimeError(f"MEGATRON-LM layer-by-layer-1129 sources missing under {lm_dir}: {missing}")
+        nsys_version = _check_nsys_version(args.nsys_version) if args.profile == "nsys" else None
         worker_overrides = (
             resolve_network(os.environ, multi_node=args.nnodes > 1) if args.single_case_layout or nsys_version else {}
         )
@@ -910,6 +933,11 @@ def main() -> int:
         )
         bridge_source_files += _CASE_SCRIPTS
     lm_source_files = _LM_SOURCE_FILES + (_LM_EXPERT_SOURCE_FILES if args.expert_config else ())
+    if args.implementation_case:
+        lm_source_files += _LM_IMPLEMENT_SOURCE_FILES
+        bridge_source_files += tuple(
+            str(path.relative_to(_REPO)) for path in sorted((_REPO / _EXAMPLE_DIR / "02-implement").glob("*.py"))
+        )
     source_hashes = {
         f"{prefix}/{path}": hashlib.sha256((root / path).read_bytes()).hexdigest()
         for prefix, root, paths in (

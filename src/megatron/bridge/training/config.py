@@ -988,8 +988,20 @@ class LayerByLayerRecipeConfig:
 
     parameter_tier: Literal["gpu", "cpu", "nvme", "gpu_param", "cpu_param", "nvme_param"] = "gpu"
     activation_tier: Literal["gpu", "cpu", "nvme", "gpu_act", "cpu_act", "nvme_act"] = "gpu"
-    activation_nvme_backend: Literal["native", "deepspeed"] = "native"
-    """File I/O backend for NVMe activations."""
+    activation_nvme_backend: Literal["native", "deepspeed", "rdma"] = "native"
+    """Storage backend for activations assigned to the SSD tier."""
+    activation_policy: Literal["lazy", "greedy"] = "lazy"
+    """When to issue the host copy of saved activations."""
+    recompute: Literal["full", "attention", "mlp", "attention-mlp", "selective"] = "full"
+    """Recompute policy for decoder layers."""
+    recompute_group_size: int = 1
+    """Save one layer input per group in full recompute."""
+    weight_cast: Literal["post_step", "online"] = "post_step"
+    """Cast master weights immediately after the update or immediately before gather."""
+    copy_chunk_bytes: int = 4 * 1024**2
+    """Maximum bytes in one priority-scheduled copy; 0 reverts to direct copies."""
+    fsdp_nvme_backend: Literal["native", "rdma"] = "native"
+    """Storage backend for FSDP weights and optimizer state assigned to the SSD tier."""
     optimizer_tier: Literal["gpu", "cpu", "nvme"] | None = None
     """Optimizer state placement. Defaults to the parameter tier."""
 
