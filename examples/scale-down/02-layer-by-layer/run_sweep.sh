@@ -8,4 +8,4 @@ if [[ -n "${PYTHON:-}" ]]; then
 fi
 
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
-exec uv run --project "${repo_root}" --no-sync python "${script_dir}/sweep.py" "$@"
+exec uv run --active --project "${repo_root}" --no-sync python "${script_dir}/sweep.py" "$@"

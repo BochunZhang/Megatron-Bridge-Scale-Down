@@ -4,12 +4,6 @@ The numbered experiments and capacity sweep run Bridge pretraining with Megatron
 
 ## Prepare the training environment
 
-Check out and update the `layer-by-layer` branch in the Megatron-LM source checkout already installed in the Bridge environment. From the Bridge root, this command shows which Megatron Core the environment resolves.
-
-```bash
-uv run --no-sync python -c 'from importlib.util import find_spec; print(find_spec("megatron.core").origin)'
-```
-
 From the Bridge root, update the scripts on `v0.6.0-scale-down`.
 
 ```bash
@@ -18,19 +12,13 @@ git switch v0.6.0-scale-down
 git pull --ff-only origin v0.6.0-scale-down
 ```
 
-The capacity launchers use Bridge's configured CUDA environment through `uv run --no-sync` and the native scheduler and Megatron-FSDP from the installed Megatron-LM checkout. The default is one GB200 node with four CUDA/NCCL ranks. Case 08 also supports selecting GPUs on each of multiple GB200 trays. Set `PYTHON` to use an explicit interpreter with that same environment configuration.
-
-If the environment resolves the older pinned submodule, put the updated sibling checkout first on the Python import path from the Bridge root.
-
-```bash
-export PYTHONPATH="$PWD/../megatron-lm${PYTHONPATH:+:$PYTHONPATH}"
-```
+Activate the CUDA training environment with a Megatron build that includes the layer-by-layer scheduler and Megatron-FSDP. The launchers use the environment's installed Megatron and prefer the active virtual environment through `uv run --active --no-sync`. Set `PYTHON` to select an explicit interpreter. The default is one GB200 node with four CUDA/NCCL ranks. Case 08 also supports selecting GPUs on each of multiple GB200 trays.
 
 The sweep defaults to PyTorch CPU AdamW for CPU and NVMe optimizer tiers. Cases 04 through 08 default to GraceAdam, which requires Megatron-LM's native Megatron-FSDP GraceAdam support and an SVE-enabled build of DeepSpeed `v0.20.1`. The launchers use `--cpu-threads` (default 32) for PyTorch intra-op and OpenMP parallelism, per rank. Overlap cases also pass the thread count to the patched native CPUAdam update. For a direct recipe launch, set `OMP_NUM_THREADS` before startup to match `layer_by_layer.cpu_threads`. When enabling `layer_by_layer.overlap_cpu_optimizer`, also set `MEGATRON_GRACEADAM_OMP_THREADS` to the same value and apply the CPUAdam patches below.
 
 ## Native schedule smoke test
 
-Run from the Bridge root with the updated Megatron-LM checkout on the Python import path. The launcher uses the same model and training path as the numbered baseline.
+Run from the Bridge root in the configured training environment. The launcher uses the same model and training path as the numbered baseline.
 
 ```bash
 bash examples/scale-down/02-layer-by-layer/run_sweep.sh \
@@ -126,7 +114,7 @@ The overlap path uses BF16 with unit loss scale and per-microbatch loss normaliz
 On the GB200 node, run the patch helper from the Bridge root, including when upgrading a build that already releases the GIL. The helper patches the installed DeepSpeed `v0.20.1` CPUAdam C++ sources in place and JIT-compiles the extension. It verifies GIL release and the `graceadam_omp_threads_patch` marker for setting the OpenMP thread count in the native update. The installed package must use JIT for CPUAdam (`DS_BUILD_CPU_ADAM=0` at installation). The command below selects the same Python as the numbered launcher.
 
 ```bash
-train_python="${PYTHON:-$(uv run --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')}"
+train_python="${PYTHON:-$(uv run --active --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')}"
 patch_helper=examples/scale-down/01-analyse/02-deepspeed-offload/apply_cpu_adam_gil_patch.sh
 PYTHON_BIN="$train_python" bash "$patch_helper"
 ```
@@ -147,11 +135,15 @@ Case 06 places all BF16 FSDP compute-weight shards on NVMe and uses case 05's CP
 
 Decoder layer 0 keeps its FP32 master weights, main gradients, and Adam moments on the GPU. Its AdamW update casts the updated shard to BF16 on the GPU and writes it through CPU memory to NVMe. GraceAdam updates the remaining buckets' FP32 master weights on the CPU, then casts their updated shards to BF16 on the CPU for NVMe writeback. The next forward reads the updated shards after these writes complete.
 
-Install the Megatron-LM `megatron_nvme_aio` extension in the training environment. It uses the DeepSpeed-derived Linux `libaio` worker and host direct I/O. Building it requires a C++17 compiler, `libaio-dev`, and NVTX3 headers. Set `NVTX_INCLUDE_DIR` if the headers live outside the CUDA include directory.
+The NVMe case uses the installed `megatron_nvme_aio` extension. If you need to build the extension, pass an explicit Megatron-LM source directory. Building it requires a C++17 compiler, `libaio-dev`, and NVTX3 headers. Set `NVTX_INCLUDE_DIR` if the headers live outside the CUDA include directory.
 
 ```bash
-uv pip install --no-build-isolation --no-deps --reinstall ../megatron-lm/src/nvme/deepspeed
+train_python="${PYTHON:-$(uv run --active --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')}"
+uv pip install --python "$train_python" --no-build-isolation --no-deps --reinstall \
+  "$MEGATRON_LM_SOURCE/src/nvme/deepspeed"
+```
 
+```bash
 study=examples/scale-down/02-layer-by-layer/01-baseline
 bash "$study/06_param_nvme_act_cpu_opt_cpu_overlap.sh" --dry-run
 bash "$study/06_param_nvme_act_cpu_opt_cpu_overlap.sh" --cpu-threads 32
@@ -184,7 +176,7 @@ bash "$study/08_param_cpu_act_nvme_opt_cpu_overlap.sh" --dry-run
 
 Set `--gpu-per-node` to the available GPUs on each tray (default 4) and `--node` to the number of trays (default 1). Set `--use-gpu-per-node N` to select the first `N` local GPUs in PCI bus order. It defaults to `--gpu-per-node`. The total rank count is `node × use-gpu-per-node`, and GBS is four times that count.
 
-Prepare the same Megatron-LM layer-by-layer sources, patched DeepSpeed CPUAdam, and `megatron_nvme_aio` environment on all trays. NVMe scratch defaults to `/tmp` on each tray. Pass `--nvme DIR` or set `NVME_PATH` to override it. Before launching, verify the chosen directory is backed by that tray's local NVMe. Each launcher creates and removes its own scratch directory.
+Use the same installed Megatron build, patched DeepSpeed CPUAdam, and `megatron_nvme_aio` on all trays. NVMe scratch defaults to `/tmp` on each tray. Pass `--nvme DIR` or set `NVME_PATH` to override it. Before launching, verify the chosen directory is backed by that tray's local NVMe. Each launcher creates and removes its own scratch directory.
 
 To run on GPU 0 of each of four trays, launch once per tray with `NODE_RANK` set to 0, 1, 2, or 3 and the same reachable tray-0 `MASTER_ADDR` and `MASTER_PORT`. On trays with one available GPU, use `--gpu-per-node 1` with the same `--node 4 --use-gpu-per-node 1` for world size 4.
 
@@ -197,7 +189,7 @@ bash "$study/08_param_cpu_act_nvme_opt_cpu_overlap.sh" \
 
 Add `--dry-run` to inspect the local command and `--print-result-dir` to see the path. The run above writes under `results/02-layer-by-layer/01-baseline/08-param-cpu-act-nvme-opt-cpu-overlap-4-gpus-4-nodes/`. The model directory and Nsight report names also include `gpus_4-nodes_4`. Each tray prints `df -h`, disk space for its scratch directory, `ip addr`, and host memory from `free -h` before training, and saves the output in its `nodeN/host_info.txt`. Check the aggregate loss, optimizer steps, placement, and peak HBM in `node0/summary.csv`. Each tray's `run_info.txt` should show `status=0`. TensorBoard is written on the last tray.
 
-The default `native` activation backend runs NVMe reads and writes on separate `megatron_nvme_aio` workers at queue depth 16 per worker. Rebuild the extension with the install command above after updating Megatron-LM. Before the first decoder layer, each rank reserves the activation space for the step in one `activations.bin` file. Later steps reuse the file, workers and pinned staging buffers, with additional space reserved at step entry if the activation layout grows. Both handles drain at step exit and are released with the file when training exits. Nsight Systems records `activation native AIO` ranges on the caller and `NVMe AIO` ranges on the I/O workers.
+The default `native` activation backend runs NVMe reads and writes on separate `megatron_nvme_aio` workers at queue depth 16 per worker. Before the first decoder layer, each rank reserves the activation space for the step in one `activations.bin` file. Later steps reuse the file, workers and pinned staging buffers, with additional space reserved at step entry if the activation layout grows. Both handles drain at step exit and are released with the file when training exits. Nsight Systems records `activation native AIO` ranges on the caller and `NVMe AIO` ranges on the I/O workers.
 
 Add `--activation-nvme-backend deepspeed` to the case 08 command on all trays to use DeepSpeed v0.20.1's `async_io` operator at queue depth 64 per handle. Both backends submit each write from an aligned pinned buffer and wait when the next activation needs to reuse it. The schedule prefetches one activation within the current backward group. GPU-to-host and host-to-GPU copies complete synchronously. The DeepSpeed model directory and Nsight report names include `act_aio_deepspeed`, and the trace records `activation DeepSpeed AIO submit` and `activation DeepSpeed AIO wait` ranges.
 
@@ -226,8 +218,8 @@ bash examples/scale-down/02-layer-by-layer/run_sweep.sh \
 
 Defaults are eight decoder layers, sequence length 4096, micro-batch size 1, four microbatches per rank per step, three optimizer steps, and GPU placement for every tier. Choose `gpu` or `cpu` independently for `--parameter-tier`, `--activation-tier`, and `--optimizer-tier`. CPU activation placement covers the saved layer boundaries. CPU-tier PyTorch AdamW uses CPU gradient accumulation. CPU-tier GraceAdam uses the direct per-layer FP32 transfer from case 04. Add `--overlap-cpu-optimizer` with `--parameter-tier cpu --optimizer-tier cpu --cpu-optimizer grace_adam` to enable case 05's optimizer scheduling.
 
-Use `--parameter-tier nvme --optimizer-tier cpu --nvme-dir /tmp` to swap BF16 compute weights and add `--activation-tier nvme` to swap saved layer-boundary activations. Use `--optimizer-tier nvme` with the same parameter tier to swap both weights and optimizer state. Any NVMe tier requires `--nvme-dir` and the `megatron_nvme_aio` extension from the Megatron-LM checkout's `src/nvme/deepspeed`. Each NVMe case uses a fresh scratch directory. Its filesystem holds all four ranks' files. With `--optimizer-tier nvme` at full depth, FP32 master weights and the two Adam moments alone require roughly 324 GB in total, with additional storage for compute weights and staging.
+Use `--parameter-tier nvme --optimizer-tier cpu --nvme-dir /tmp` to swap BF16 compute weights and add `--activation-tier nvme` to swap saved layer-boundary activations. Use `--optimizer-tier nvme` with the same parameter tier to swap both weights and optimizer state. Any NVMe tier requires `--nvme-dir` and the `megatron_nvme_aio` extension in the training environment. Each NVMe case uses a fresh scratch directory. Its filesystem holds all four ranks' files. With `--optimizer-tier nvme` at full depth, FP32 master weights and the two Adam moments alone require roughly 324 GB in total, with additional storage for compute weights and staging.
 
 Add `--dry-run` to inspect the commands. To narrow the capacity limit, rerun at depths between the largest passing case and the first allocation failure.
 
-Each sweep creates a new result directory under `./results`, or at the unused path passed as `--results-dir`. It retains the Bridge revision in `revision.txt`, the Megatron-LM revision in `megatron_lm_revision.txt`, and SHA-256 hashes keyed by `bridge/<file>` and `megatron-lm/<file>` in `source_sha256.json`. It also saves commands, per-depth training logs and TensorBoard directories, and `summary.csv`. A pass requires successful worker exit, the expected number of successful optimizer steps, finite final loss, valid measured peak GPU memory, and an exact match for the scheduler and FSDP offload settings in `LAYER_BY_LAYER_RESULT`. CUDA allocation errors, explicit host allocation errors, and NVMe space or quota errors get separate statuses. The reported depth is the largest observed passing case.
+Each sweep creates a new result directory under `./results`, or at the unused path passed as `--results-dir`. It retains the Bridge revision in `revision.txt` and SHA-256 hashes of Bridge files and available Megatron modules in `source_sha256.json`. The installed Megatron package's VCS revision is recorded in `megatron_lm_revision.txt` when its package metadata includes one. The sweep also saves commands, per-depth training logs and TensorBoard directories, and `summary.csv`. A pass requires successful worker exit, the expected number of successful optimizer steps, finite final loss, valid measured peak GPU memory, and an exact match for the scheduler and FSDP offload settings in `LAYER_BY_LAYER_RESULT`. CUDA allocation errors, explicit host allocation errors, and NVMe space or quota errors get separate statuses. The reported depth is the largest observed passing case.

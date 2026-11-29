@@ -18,7 +18,7 @@ layers=8 steps=10 seq_length=4096 microbatches=4 micro_batch_size=1 profile=nsys
 profile_start="" profile_end=""
 loss_atol=0.002 loss_rtol=0.001
 output_dir="${OUTPUT_DIR:-${repo_root}/results/02-layer-by-layer/02-implement}"
-lm_dir="${MEGATRON_LM_DIR:-${repo_root}/../megatron-lm}"
+lm_dir="${MEGATRON_LM_DIR:-}"
 nvme_dir="${NVME_PATH:-}"
 with_rdma=false rdma_rendezvous="" host_bytes=200000000000 hbm_bytes=auto
 dry_run=false print_result_dir=false full_size=false deterministic=false
@@ -135,12 +135,14 @@ if [[ "${print_result_dir}" == true ]]; then
     exit 0
 fi
 
-[[ "${lm_dir}" == /* ]] || lm_dir="${PWD}/${lm_dir}"
-python_command=(uv run --project "${repo_root}" --no-sync python)
+if [[ -n "${lm_dir}" && "${lm_dir}" != /* ]]; then
+    lm_dir="${PWD}/${lm_dir}"
+fi
+python_command=(uv run --active --project "${repo_root}" --no-sync python)
 if [[ -n "${PYTHON:-}" ]]; then
     python_command=("${PYTHON}")
 fi
-export PYTHONPATH="${lm_dir}:${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH="${lm_dir:+${lm_dir}:}${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
 command=(bash "${launcher}" --single-case-layout --implementation-case --results-dir "${result_dir}"
     --layers "${layers}" --steps "${steps}" --seq-length "${seq_length}" --microbatches "${microbatches}"
@@ -159,7 +161,7 @@ case "${requirement}" in
             prefix=(env -u MEGATRON_RDMA_SSD_PAIR "MEGATRON_RDMA_SSD_RENDEZVOUS=${rdma_rendezvous}")
         else
             [[ "${with_rdma}" == true ]] || fail "Pass --with-rdma or --rdma-rendezvous for ${case_name}."
-            prefix=("${python_command[@]}" "${lm_dir}/megatron/core/pipeline_parallel/rdma_ssd.py" launch
+            prefix=("${python_command[@]}" -m megatron.core.pipeline_parallel.rdma_ssd launch
                 --train-devices 0,1,2,3 --storage-devices 4,5,6,7
                 --host-bytes "${host_bytes}" --hbm-bytes "${hbm_bytes}" --write-gib-s 10 --read-gib-s 12.5 --)
         fi;;
@@ -175,7 +177,6 @@ if [[ "${dry_run}" == true ]]; then
     exec "${command[@]}" --dry-run
 fi
 
-[[ -d "${lm_dir}/megatron/core" ]] || fail "Megatron-LM checkout missing at ${lm_dir}."
 if [[ "${reference}" != - ]]; then
     [[ -f "${result_parent}/${reference}/case_passed" ]] || fail "Run reference ${reference} first via run_tests.sh."
 fi

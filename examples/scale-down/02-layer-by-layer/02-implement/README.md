@@ -1,6 +1,6 @@
 # Layer-by-layer implementation tests
 
-Run from Megatron Bridge with the existing GB200 CUDA training environment. Keep the Megatron-LM `layer-by-layer-1129` checkout alongside Bridge, or pass `--megatron-lm DIR`. Each numbered Bash script declares the recipe overrides for one experiment. Both `01-baseline` and `02-implement` call `../run_pretrain_layer_by_layer.sh` to wrap `scripts/training/run_recipe.py` with torch distributed and Nsight Systems.
+Run from Megatron Bridge with the GB200 CUDA training environment active and the layer-by-layer build of Megatron installed. The launcher prefers that environment through `uv run --active --no-sync`. Set `PYTHON` to select a specific interpreter. For source development, `--megatron-lm DIR` or `MEGATRON_LM_DIR` explicitly selects a source tree. Each numbered Bash script declares the recipe overrides for one experiment. Both `01-baseline` and `02-implement` call `../run_pretrain_layer_by_layer.sh` to launch `scripts/training/run_recipe.py` with torch distributed and Nsight Systems.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
@@ -44,8 +44,6 @@ The copy queue issues one DMA chunk at a time per direction. Activation and boun
 
 ```bash
 # Test local native NVMe I/O on the actual target volume.
-MEGATRON_FSDP_TEST_NVME_PATH="$NVME_PATH" \
-  uv run --no-sync python ../megatron-lm/src/nvme/deepspeed/verify_aio.py
 bash "$case_dir/run_tests.sh" --nvme-dir "$NVME_PATH" --case 17 --case 19
 
 # Eight visible GPUs on the same host, four for training and four for SSDs.
@@ -53,11 +51,12 @@ UCX_PROTO_INFO=y UCX_LOG_LEVEL=info \
   bash "$case_dir/run_tests.sh" --with-rdma --profile none --case 21 --case 22
 ```
 
-For native NVMe, an installed `megatron_nvme_aio` built from Megatron-LM `526ad88a6` (package 0.1.1) already provides the required `create_worker`, `submit` and `wait` APIs. The numbered-launcher and cast changes are Python/Bash changes. An editable Megatron-LM checkout and a working native extension can be used after pulling. If the native verification fails because the extension is missing or old, build it in the active Linux training environment with a C++17 compiler, libaio development headers and NVTX headers.
+For native NVMe, an installed `megatron_nvme_aio` built from Megatron-LM `526ad88a6` (package 0.1.1) provides the required `create_worker`, `submit` and `wait` APIs. If the extension needs to be built, set `MEGATRON_LM_SOURCE` to the source tree and use a Linux training environment with a C++17 compiler, libaio development headers and NVTX headers.
 
 ```bash
-uv pip install --python "$(uv run --no-sync which python)" \
-  --no-build-isolation --no-deps --reinstall ../megatron-lm/src/nvme/deepspeed
+train_python="${PYTHON:-$(uv run --active --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')}"
+uv pip install --python "$train_python" --no-build-isolation --no-deps --reinstall \
+  "$MEGATRON_LM_SOURCE/src/nvme/deepspeed"
 ```
 
 GraceAdam variants require a compatible Linux AArch64 SVE DeepSpeed CPUAdam build. MoE cases require HybridEP. RDMA cases require NIXL with UCX and a visible RC/DC-capable RDMA NIC. Each storage GPU provides up to its available HBM minus the CUDA reserve plus 200 GB host RAM, with write and read limits of 10 and 12.5 GiB/s respectively.
@@ -68,8 +67,8 @@ Use a fresh private shared rendezvous directory for each RDMA case. Start the fi
 
 ```bash
 UCX_PROTO_INFO=y UCX_LOG_LEVEL=info \
-  uv run --no-sync python "$case_dir/run_rdma_storage.py" \
-  --megatron-lm ../megatron-lm --rendezvous-dir "$SSD_RENDEZVOUS" --log-dir "$SSD_LOGS"
+  uv run --active --no-sync python "$case_dir/run_rdma_storage.py" \
+  --rendezvous-dir "$SSD_RENDEZVOUS" --log-dir "$SSD_LOGS"
 
 UCX_PROTO_INFO=y UCX_LOG_LEVEL=info \
   bash "$case_dir/run_tests.sh" --case 22 --profile none --rdma-rendezvous "$SSD_RENDEZVOUS"
@@ -77,17 +76,24 @@ UCX_PROTO_INFO=y UCX_LOG_LEVEL=info \
 
 ### Isolated queue and RDMA checks
 
-```bash
-mlm=../megatron-lm
-uv run --no-sync python "$case_dir/test_copy_queue.py" --megatron-lm "$mlm"
-uv run --no-sync python "$case_dir/test_storage_queue.py" "$mlm"
-uv run --no-sync python "$case_dir/test_rdma_ssd_queue.py" --megatron-lm "$mlm"
+The optional source-level checks take an explicit `MEGATRON_LM_SOURCE` directory.
 
+```bash
+uv run --active --no-sync python "$case_dir/test_copy_queue.py" --megatron-lm "$MEGATRON_LM_SOURCE"
+uv run --active --no-sync python "$case_dir/test_storage_queue.py" "$MEGATRON_LM_SOURCE"
+uv run --active --no-sync python "$case_dir/test_rdma_ssd_queue.py" --megatron-lm "$MEGATRON_LM_SOURCE"
+MEGATRON_FSDP_TEST_NVME_PATH="$NVME_PATH" \
+  uv run --active --no-sync python "$MEGATRON_LM_SOURCE/src/nvme/deepspeed/verify_aio.py"
+```
+
+The RDMA storage smoke uses the installed Megatron module.
+
+```bash
 # Force a byte round-trip across both the host and HBM regions.
-ssd="$mlm/megatron/core/pipeline_parallel/rdma_ssd.py"
-UCX_PROTO_INFO=y UCX_LOG_LEVEL=info uv run --no-sync python "$ssd" launch \
+train_python="${PYTHON:-$(uv run --active --no-sync python -c 'import sys; sys.stdout.write(sys.executable)')}"
+UCX_PROTO_INFO=y UCX_LOG_LEVEL=info "$train_python" -m megatron.core.pipeline_parallel.rdma_ssd launch \
   --train-devices 0 --storage-devices 4 --host-bytes 16777216 --hbm-bytes 33554432 -- \
-  python "$ssd" smoke --bytes 37748736 --require-hbm
+  "$train_python" -m megatron.core.pipeline_parallel.rdma_ssd smoke --bytes 37748736 --require-hbm
 ```
 
 The storage smoke checks data, capacity reuse and rate caps. Use the UCX protocol output and NIC counters to verify the RDMA lane on the development host.

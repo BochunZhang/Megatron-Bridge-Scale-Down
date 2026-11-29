@@ -20,7 +20,12 @@ logger = logging.getLogger(__name__)
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--megatron-lm", type=Path, required=True)
+    parser.add_argument(
+        "--megatron-lm",
+        type=Path,
+        default=os.environ.get("MEGATRON_LM_DIR") or None,
+        help="Optional Megatron-LM source directory to prepend to PYTHONPATH",
+    )
     parser.add_argument(
         "--rendezvous-dir", type=Path, required=True, help="Private path shared with the training tray"
     )
@@ -62,9 +67,6 @@ def _plans(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[di
         if any(device in {"", "-1"} for device in devices) or len(devices) != len(set(devices)):
             parser.error("The selected CUDA_VISIBLE_DEVICES entries must be distinct visible GPUs")
 
-    runtime = args.megatron_lm.resolve() / "megatron/core/pipeline_parallel/rdma_ssd.py"
-    if not runtime.is_file():
-        parser.error(f"RDMA SSD runtime missing at {runtime}")
     return [
         {
             "pair": pair,
@@ -72,7 +74,8 @@ def _plans(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[di
             "log": str(args.log_dir.resolve() / f"pair-{pair}.log"),
             "command": [
                 sys.executable,
-                str(runtime),
+                "-m",
+                "megatron.core.pipeline_parallel.rdma_ssd",
                 "serve",
                 "--rendezvous-dir",
                 str(args.rendezvous_dir.resolve()),
@@ -129,6 +132,11 @@ def _signal_group(process: subprocess.Popen, signum: int) -> None:
 
 def _run(args: argparse.Namespace, plans: list[dict]) -> int:
     _check_host_capacity(len(plans) * (args.host_bytes + args.chunk_bytes))
+    child_env = os.environ.copy()
+    if args.megatron_lm is not None:
+        lm_source = str(args.megatron_lm.expanduser().resolve())
+        python_path = child_env.get("PYTHONPATH")
+        child_env["PYTHONPATH"] = os.pathsep.join((lm_source, python_path)) if python_path else lm_source
     args.rendezvous_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args.rendezvous_dir.stat().st_mode & 0o077:
         raise ValueError("The rendezvous directory must be private (mode 0700)")
@@ -156,7 +164,7 @@ def _run(args: argparse.Namespace, plans: list[dict]) -> int:
             with Path(plan["log"]).open("xb") as stream:
                 process = subprocess.Popen(
                     plan["command"],
-                    env={**os.environ, "CUDA_VISIBLE_DEVICES": plan["device"]},
+                    env={**child_env, "CUDA_VISIBLE_DEVICES": plan["device"]},
                     stdout=stream,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,

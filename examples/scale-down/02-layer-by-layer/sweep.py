@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 from contextlib import nullcontext
+from importlib.machinery import PathFinder
+from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -36,7 +38,6 @@ _DEFAULT_NUM_EXPERTS = 16
 _EXPERT_PARALLEL_SIZE = 4
 _EXPERT_ROUTER_TOPK = 8
 _RECIPE_RUNNER = "scripts/training/run_recipe.py"
-_LM_FSDP_SOURCE = "megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py"
 _BRIDGE_SOURCE_FILES = (
     f"{_EXAMPLE_DIR}/run_sweep.sh",
     f"{_EXAMPLE_DIR}/run_pretrain_layer_by_layer.sh",
@@ -61,7 +62,7 @@ _LM_SOURCE_FILES = (
     "megatron/core/distributed/distributed_data_parallel_config.py",
     "megatron/core/distributed/fsdp/mcore_fsdp_adapter.py",
     "megatron/core/distributed/fsdp/src/megatron_fsdp/distributed_data_parallel_config.py",
-    _LM_FSDP_SOURCE,
+    "megatron/core/distributed/fsdp/src/megatron_fsdp/megatron_fsdp.py",
     "megatron/core/distributed/fsdp/src/megatron_fsdp/offload.py",
     "megatron/core/distributed/fsdp/src/megatron_fsdp/param_and_grad_buffer.py",
     "megatron/core/distributed/fsdp/src/megatron_fsdp/utils.py",
@@ -158,12 +159,15 @@ def _module_source(module: str) -> Path | None:
             return None
         fullname = ".".join(parts[:end])
         # An editable install can resolve a child via a meta path finder.
-        search_paths = spec.submodule_search_locations
+        search_paths = list(spec.submodule_search_locations)
         spec = None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None)
             if find is not None:
-                spec = find(fullname, search_paths, None)
+                # PathFinder already has the parent paths. A qualified lookup
+                # would make namespace packages consult an unimported parent.
+                name = parts[end - 1] if finder is PathFinder else fullname
+                spec = find(name, search_paths, None)
                 if spec is not None:
                     break
     if spec is None or spec.origin is None:
@@ -171,42 +175,33 @@ def _module_source(module: str) -> Path | None:
     return Path(spec.origin).resolve()
 
 
-def _installed_megatron_lm() -> Path:
-    workload = _module_source("megatron.training.layer_by_layer_workload")
-    schedules = _module_source("megatron.core.pipeline_parallel.schedules")
-    if workload is not None and schedules is not None:
-        root = workload.parents[2]
-        if (
-            schedules == root / "megatron/core/pipeline_parallel/schedules.py"
-            and all((root / source).is_file() for source in _LM_SOURCE_FILES)
-            and "def layer_by_layer_forward_backward_no_pipelining(" in schedules.read_text(encoding="utf-8")
-            and "def layer_by_layer_unit(" in (root / _LM_FSDP_SOURCE).read_text(encoding="utf-8")
-        ):
-            return root
-    training_source = workload or _module_source("megatron.training")
-    core_source = schedules or _module_source("megatron.core")
-    raise RuntimeError(
-        "The Bridge Python environment does not expose the native layer-by-layer schedule and Megatron-FSDP sources.\n"
-        f"Python: {sys.executable}\n"
-        f"Megatron training source: {training_source or 'missing'}\n"
-        f"Megatron Core source: {core_source or 'missing'}\n"
-        "Check out layer-by-layer in the Megatron-LM already installed in this environment."
-    )
+def _megatron_source_hashes(paths: tuple[str, ...]) -> dict[str, str]:
+    # Source evidence is optional, for example for a wheel with only bytecode.
+    hashes = {}
+    for path in paths:
+        module = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        try:
+            source = _module_source(module)
+            if source is not None and source.suffix == ".py":
+                hashes[f"megatron-lm/{path}"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        except (ImportError, KeyError, OSError, ValueError):
+            continue
+    return hashes
 
 
-def _lm_revision(lm_dir: Path) -> str | None:
-    revision = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel", "HEAD"],
-        cwd=lm_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if revision.returncode == 0:
-        top_level, head = revision.stdout.splitlines()
-        if Path(top_level).resolve() == lm_dir:
-            return head
-    return None
+def _megatron_distribution() -> tuple[str | None, str | None]:
+    """Read package provenance when the installer supplied it."""
+    try:
+        package = distribution("megatron-core")
+        version = package.version
+    except (PackageNotFoundError, OSError):
+        return None, None
+    try:
+        direct_url = json.loads(package.read_text("direct_url.json") or "{}")
+        revision = direct_url.get("vcs_info", {}).get("commit_id")
+    except (AttributeError, OSError, ValueError):
+        revision = None
+    return version, revision
 
 
 def _arguments() -> argparse.Namespace:
@@ -381,9 +376,7 @@ def _command(
     report: Path,
     worker_overrides: dict[str, str] | None = None,
 ) -> list[str]:
-    python = (
-        [sys.executable] if os.environ.get("PYTHON") else ["uv", "run", "--project", str(_REPO), "--no-sync", "python"]
-    )
+    python = sys.executable
     config_path = report.parent / ("config.yaml" if args.single_case_layout else f"layers-{layers}.config.yaml")
     tensorboard_dir = report.parent / ("tensorboard" if args.single_case_layout else f"layers-{layers}.tensorboard")
     _, numa_wrapper = _numa_worker(args)
@@ -407,14 +400,14 @@ def _command(
     if args.overlap_cpu_optimizer:
         worker_env.append(f"MEGATRON_GRACEADAM_OMP_THREADS={args.cpu_threads}")
     command = [
-        *python,
+        python,
         "-m",
         "torch.distributed.run",
         *torchrun_topology,
         "--no-python",
         *numa_wrapper,
         *worker_env,
-        *python,
+        python,
         str(_REPO / _RECIPE_RUNNER),
         "--recipe",
         _EXPERT_RECIPE if args.expert_config else _DENSE_RECIPE,
@@ -857,11 +850,6 @@ def main() -> int:
         host_info = _host_info(nvme_dir)
         _LOG.info("%s", host_info.rstrip())
     try:
-        lm_dir = _installed_megatron_lm()
-        if args.implementation_case:
-            missing = [path for path in _LM_IMPLEMENT_SOURCE_FILES if not (lm_dir / path).is_file()]
-            if missing:
-                raise RuntimeError(f"MEGATRON-LM layer-by-layer-1129 sources missing under {lm_dir}: {missing}")
         nsys_version = (
             os.fsdecode(_nsys_launcher("--nsys-version-check", args.nsys_version)).strip()
             if args.profile == "nsys"
@@ -873,7 +861,7 @@ def main() -> int:
     except RuntimeError as exc:
         _LOG.error("%s", exc)
         return 2
-    _LOG.info("Megatron-LM in the launch environment | %s", lm_dir)
+    _LOG.info("Training Python | %s", sys.executable)
     if worker_overrides:
         _LOG.info(
             "Socket interfaces | Gloo %s | NCCL %s",
@@ -896,7 +884,7 @@ def main() -> int:
     bridge_revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=_REPO, text=True
     ).strip()
-    lm_revision = _lm_revision(lm_dir)
+    lm_version, lm_revision = _megatron_distribution()
     (results / "revision.txt").write_text(bridge_revision + "\n", encoding="utf-8")
     (results / "megatron_lm_revision.txt").write_text(
         (lm_revision or "unavailable") + "\n", encoding="utf-8"
@@ -912,7 +900,8 @@ def main() -> int:
             {
                 "bridge_dir": str(_REPO),
                 "bridge_revision": bridge_revision,
-                "megatron_lm_dir": str(lm_dir),
+                "python_executable": sys.executable,
+                "megatron_core_version": lm_version,
                 "megatron_lm_revision": lm_revision,
             },
         )
@@ -926,13 +915,9 @@ def main() -> int:
             if path.is_file() and path.suffix in (".py", ".sh")
         )
     source_hashes = {
-        f"{prefix}/{path}": hashlib.sha256((root / path).read_bytes()).hexdigest()
-        for prefix, root, paths in (
-            ("bridge", _REPO, bridge_source_files),
-            ("megatron-lm", lm_dir, lm_source_files),
-        )
-        for path in paths
+        f"bridge/{path}": hashlib.sha256((_REPO / path).read_bytes()).hexdigest() for path in bridge_source_files
     }
+    source_hashes.update(_megatron_source_hashes(lm_source_files))
     (results / "source_sha256.json").write_text(
         json.dumps(source_hashes, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

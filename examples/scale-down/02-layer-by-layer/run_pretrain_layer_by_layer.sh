@@ -39,7 +39,7 @@ case "${1:-}" in
         exit 0;;
 esac
 
-python_command=(uv run --project "${repo_root}" --no-sync python)
+python_command=(uv run --active --project "${repo_root}" --no-sync python)
 if [[ -n "${PYTHON:-}" ]]; then
     python_command=("${PYTHON}")
 fi

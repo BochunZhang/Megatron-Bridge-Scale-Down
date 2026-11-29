@@ -1,9 +1,13 @@
+import hashlib
 import importlib.util
+import json
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -75,6 +79,144 @@ def test_short_numbered_case_profiles_last_step(tmp_path):
         text=True,
     )
     assert {"profiling.profile_step_start=1", "profiling.profile_step_end=2"} <= set(shlex.split(result.stderr))
+
+
+@pytest.mark.unit
+def test_numbered_case_launches_with_installed_megatron(tmp_path):
+    env_dir = tmp_path / "training-venv"
+    venv.EnvBuilder(symlinks=True).create(env_dir)
+    python = env_dir / "bin/python"
+    packages = Path(
+        subprocess.check_output(
+            [str(python), "-c", "import sys, sysconfig; sys.stdout.write(sysconfig.get_path('purelib'))"],
+            text=True,
+        )
+    )
+
+    schedule = packages / "megatron/core/pipeline_parallel/schedules.py"
+    schedule.parent.mkdir(parents=True)
+    schedule.write_text("# Installed Megatron source used by this fixture.\n")
+    dist = packages / "megatron_core-99.1.dist-info"
+    dist.mkdir()
+    dist.joinpath("METADATA").write_text("Name: megatron-core\nVersion: 99.1\n")
+    revision = "ab" * 20
+    dist.joinpath("direct_url.json").write_text(
+        json.dumps(
+            {"url": "https://example.invalid/megatron-lm.git", "vcs_info": {"vcs": "git", "commit_id": revision}}
+        )
+    )
+
+    worker = packages / "torch/distributed/run.py"
+    worker.parent.mkdir(parents=True)
+    worker.write_text(
+        """
+import os
+import sys
+from pathlib import Path
+
+from megatron.core.pipeline_parallel import schedules
+
+assert sys.executable == os.environ["LBL_TEST_PYTHON"]
+assert any(arg.endswith("/scripts/training/run_recipe.py") for arg in sys.argv)
+assert sys.executable in sys.argv
+assert Path(schedules.__file__) == Path(os.environ["LBL_TEST_SCHEDULE"])
+sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
+"""
+    )
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    ip = tools / "ip"
+    ip.write_text("#!/usr/bin/env bash\nprintf '%s\\n' '2: eth0 inet 192.0.2.1/24'\n")
+    ip.chmod(0o755)
+    uv = tools / "uv"
+    uv.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -eu\n"
+        '[[ " $* " == *" --active "* ]]\n'
+        'while [[ "$1" != python ]]; do shift; done\n'
+        "shift\n"
+        'exec "$VIRTUAL_ENV/bin/python" "$@"\n'
+    )
+    uv.chmod(0o755)
+
+    # Exercise the real Bash entry points in a layout with no sibling checkout.
+    examples = tmp_path / "bridge/examples/scale-down/02-layer-by-layer"
+    cases = examples / "02-implement"
+    cases.mkdir(parents=True)
+    for script in (IMPLEMENTATION / "01-gpu-reference.sh", IMPLEMENTATION / "implementation_common.sh", LAUNCHER):
+        shutil.copyfile(script, cases / script.name if script.parent == IMPLEMENTATION else examples / script.name)
+    (examples / "sweep.py").symlink_to(LAYER_BY_LAYER / "sweep.py")
+    (cases / "verify_case.py").symlink_to(IMPLEMENTATION / "verify_case.py")
+
+    metrics = {
+        "schedule": "layer_by_layer",
+        "parameter_backend": "megatron_fsdp",
+        "fsdp_strategy": "optim_grads_params",
+        "fsdp_cpu_offload": [],
+        "world_size": 4,
+        "layers": 8,
+        "steps": 2,
+        "loss": 7.0,
+        "peak_allocated_bytes": 1024,
+        "peak_reserved_bytes": 2048,
+        "parameter_tier": "gpu",
+        "activation_tier": "gpu",
+        "optimizer_tier": "gpu",
+        "optimizer_backend": "FusedAdam",
+        "activation_policy": "lazy",
+        "recompute": "full",
+        "recompute_group_size": 1,
+        "weight_cast": "offline",
+        "copy_chunk_bytes": 4194304,
+        "activation_nvme_backend": "native",
+        "fsdp_nvme_backend": "native",
+        "fsdp_nvme_optimizer_only": False,
+        "fsdp_layer_by_layer_overlap_cpu_optimizer": False,
+    }
+    env = {
+        **os.environ,
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+        "VIRTUAL_ENV": str(env_dir),
+        "LBL_TEST_PYTHON": str(python),
+        "LBL_TEST_SCHEDULE": str(schedule),
+        "LBL_TEST_TRAIN_LOG": (
+            "iteration 1 / 2 | lm loss: 8.0\n"
+            "iteration 2 / 2 | lm loss: 7.0\n"
+            f"LAYER_BY_LAYER_RESULT {json.dumps(metrics)}\n"
+        ),
+    }
+    env.pop("MEGATRON_LM_DIR", None)
+    env.pop("PYTHON", None)
+    env.pop("PYTHONPATH", None)
+    results = tmp_path / "results"
+    proc = subprocess.run(
+        [
+            "bash",
+            str(cases / "01-gpu-reference.sh"),
+            "--output-dir",
+            str(results),
+            "--profile",
+            "none",
+            "--steps",
+            "2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (result,) = results.glob("*/01-gpu-reference")
+    assert (result / "case_passed").is_file()
+    launch = json.loads((result / "launch.json").read_text())
+    assert launch["megatron_core_version"] == "99.1"
+    assert launch["python_executable"] == str(python)
+    assert (result / "megatron_lm_revision.txt").read_text().strip() == revision
+    hashes = json.loads((result / "source_sha256.json").read_text())
+    assert (
+        hashes["megatron-lm/megatron/core/pipeline_parallel/schedules.py"]
+        == hashlib.sha256(schedule.read_bytes()).hexdigest()
+    )
 
 
 @pytest.mark.unit
