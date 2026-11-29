@@ -10,6 +10,7 @@ import ctypes
 import json
 import logging
 import os
+import socket
 import sys
 import time
 from collections.abc import Callable
@@ -23,14 +24,16 @@ from torch.cuda import nvtx
 
 
 _GB200_EXAMPLES = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(_GB200_EXAMPLES / "hbm-conflict"), str(_GB200_EXAMPLES / "benchmark")]
+sys.path[:0] = [str(_GB200_EXAMPLES / directory) for directory in ("hbm-conflict", "benchmark", "nvls-collective")]
 
 from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
 from mbench.gate import LaunchGate  # noqa: E402
+from nvls_collective_benchmark import COPY_ENGINE_NVLS_SYNC, nccl_debug_path, parse_tuning_line  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
 SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
+CE_SYM_KERNEL = "reducescatter:ReduceScatter_LDMC"
 ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
 WARMUP_ROUNDS = 3
@@ -131,6 +134,7 @@ def _enqueue_round(
     *,
     capture: bool,
     round_index: int | None,
+    ce_shard_bytes: int | None = None,
 ) -> None:
     timing.origin.record(control)
     # In a capture the fork and join need internal dependency events.
@@ -143,6 +147,8 @@ def _enqueue_round(
             begin.record(stream)
             for index, launch in enumerate(launches):
                 operation = f"gemm/{index}" if name == "gemm" else name
+                if name == "ag" and ce_shard_bytes is not None:
+                    operation = f"ag-ce/{ce_shard_bytes}"
                 label = f"nvls-gemm/{rank}/{round_index}/{operation}"
                 with nvtx.range(label) if round_index is not None else nullcontext():
                     launch()
@@ -181,6 +187,7 @@ def _run_round(
     *,
     round_index: int | None,
     captured: _CapturedRound | None = None,
+    ce_shard_bytes: int | None = None,
 ) -> dict[str, float]:
     timing = _RoundTiming(operations, capture=False) if captured is None else captured[1]
 
@@ -189,11 +196,15 @@ def _run_round(
         # Queue both communications first. All three streams are released by
         # the same event and the two NCCL streams have the higher priority.
         if captured is None:
-            _enqueue_round(operations, control, timing, capture=False, round_index=round_index)
+            _enqueue_round(
+                operations, control, timing, capture=False, round_index=round_index, ce_shard_bytes=ce_shard_bytes
+            )
         else:
             graph, _ = captured
             gemm_count = next((len(launches) for name, _, launches in operations if name == "gemm"), 0)
             label = f"nvls-gemm-graph/{dist.get_rank()}/{round_index}/{gemm_count}"
+            if ce_shard_bytes is not None:
+                label += f"/ce/{ce_shard_bytes}"
             with torch.cuda.stream(control), nvtx.range(label) if round_index is not None else nullcontext():
                 graph.replay()
         # Each rank queues the complete round before any GPU begins executing it.
@@ -221,6 +232,42 @@ def _require_graph_driver() -> None:
             f"--cuda-graph needs CUDA driver API 12.9 or newer for concurrent NCCL graph launches "
             f"(cuDriverGetVersion status {status}, version code {version.value})"
         )
+
+
+def _check_nccl_env(ce_shard_bytes: int | None) -> None:
+    expected = {
+        "NCCL_SYM_KERNEL": SYM_KERNELS if ce_shard_bytes is None else CE_SYM_KERNEL,
+        "NCCL_LAUNCH_ORDER_IMPLICIT": "1",
+    }
+    if ce_shard_bytes is not None:
+        expected.update(
+            NCCL_NVLS_ENABLE="1", NCCL_WIN_ENABLE="1", NCCL_SYM_CE_THRESHOLD="0", NCCL_CE_INTRA_GPU_MEMCPY_ENABLE="1"
+        )
+    for key, value in expected.items():
+        if os.environ.get(key) != value:
+            raise RuntimeError(f"Set {key}={value!r} via the launcher")
+    if ce_shard_bytes is not None:
+        threshold_name = "NCCL_CE_COLL_AG_MULTICAST_THRESHOLD"
+        threshold = os.environ.get(threshold_name, "")
+        if not threshold.isdecimal() or int(threshold) < ce_shard_bytes:
+            raise RuntimeError(
+                f"--copy-engine needs {threshold_name} to be at least the shard size ({ce_shard_bytes})"
+            )
+
+
+def _validate_ce_routing(shard_bytes: int) -> None:
+    template = os.environ.get("NCCL_DEBUG_FILE")
+    if not template:
+        return
+    path = nccl_debug_path(template, hostname=socket.gethostname(), pid=os.getpid())
+    all_gather = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        launch = parse_tuning_line(line)
+        if launch is not None and launch[0] == "AllGather":
+            all_gather.add(launch[1:])
+    expected = {(COPY_ENGINE_NVLS_SYNC, shard_bytes)}
+    if all_gather != expected:
+        raise RuntimeError(f"Expected {expected} for CE AllGather in {path}, found {all_gather}")
 
 
 def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_bytes: int) -> dict[str, object]:
@@ -252,18 +299,20 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     rank = dist.get_rank()
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
+    ce_shard_bytes = size_bytes // world if args.copy_engine else None
+    ag_transport = "ce-multicast" if args.copy_engine else "stmc"
     gemm_count = args.gemm_count if args.gemm else 0
     mode = "gemm" if args.gemm else "no-gemm"
     execution = "graph" if args.cuda_graph else "eager"
+    transport_tag = "ce-multicast-" if args.copy_engine else ""
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
-        f"{mode}-{execution}-gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
+        f"{mode}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
         f"gemm{shape}-count{gemm_count}-{args.frequency_hz / 1000:g}kHz"
     )
     if size_bytes % (world * 2) != 0:
         raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
-    if os.environ.get("NCCL_SYM_KERNEL") != SYM_KERNELS or os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1":
-        raise RuntimeError(f"Set NCCL_SYM_KERNEL={SYM_KERNELS!r} and NCCL_LAUNCH_ORDER_IMPLICIT=1 via the launcher")
+    _check_nccl_env(ce_shard_bytes)
     if args.cuda_graph:
         _require_graph_driver()
 
@@ -338,7 +387,10 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         dist.barrier()
         with nvtx.range(f"nvls-gemm-case/{case_name}"):
             timings = [
-                _run_round(operations, control, gate, round_index=index, captured=captured) for index in range(ROUNDS)
+                _run_round(
+                    operations, control, gate, round_index=index, captured=captured, ce_shard_bytes=ce_shard_bytes
+                )
+                for index in range(ROUNDS)
             ]
     finally:
         if profile_leader:
@@ -348,11 +400,15 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
 
     ag.validate()
     rs.validate()
+    if rank == 0 and ce_shard_bytes is not None:
+        _validate_ce_routing(ce_shard_bytes)
     if args.gemm:
         torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
     props = torch.cuda.get_device_properties(device)
     case_data = {
         "case_name": case_name,
+        "copy_engine": args.copy_engine,
+        "ag_transport": ag_transport,
         "cuda_graph": args.cuda_graph,
         "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
         "gemms_per_round": gemm_count,
@@ -408,6 +464,7 @@ def main() -> None:
     )
     parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
+    parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
     parser.add_argument(
         "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
     )

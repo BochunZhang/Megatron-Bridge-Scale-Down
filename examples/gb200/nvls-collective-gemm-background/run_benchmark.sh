@@ -18,6 +18,7 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --no-gemm           Run only without background GEMM
   --gemm-count N      GEMM calls per measured round (default: 20)
   --cuda-graph        Capture one round per rank and replay it for each measured round
+  --copy-engine       Use multicast copy-engine AllGather (default: AllGather_STMC)
   --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
   --size-mib N        Full AG output and full RS input per rank (default: 1024)
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
@@ -48,6 +49,7 @@ size_mib=1024
 sample_khz=20
 mode=
 cuda_graph=false
+copy_engine=false
 dry_run=false
 
 while (( $# )); do
@@ -55,6 +57,7 @@ while (( $# )); do
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
+        --copy-engine) copy_engine=true; shift ;;
         --gemm|--no-gemm)
             [[ -z "$mode" || "$mode" == "${1#--}" ]] || die "--gemm and --no-gemm are mutually exclusive"
             mode="${1#--}"
@@ -162,12 +165,15 @@ modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
 case_name() {
-    local count=0 graph_tag=
+    local count=0 graph_tag= ag_tag=
     [[ "$1" != gemm ]] || count="$gemm_count"
     if $cuda_graph; then
         graph_tag=-cuda-graph
     fi
-    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    if $copy_engine; then
+        ag_tag=-copy-engine
+    fi
+    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}${ag_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -177,6 +183,13 @@ case_directory() {
     fi
     printf '%s\n' "$path"
 }
+
+sym_kernel='allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
+ce_threshold=9223372036854775807
+if $copy_engine; then
+    sym_kernel='reducescatter:ReduceScatter_LDMC'
+    ce_threshold=0
+fi
 
 capture_failed=false
 for mode in "${modes[@]}"; do
@@ -190,9 +203,9 @@ for mode in "${modes[@]}"; do
         "CUDA_DEVICE_ORDER=PCI_BUS_ID" "CUDA_VISIBLE_DEVICES=$cuda_visible" CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
         "GLOO_SOCKET_IFNAME=$gloo_ifname" TORCH_NCCL_USE_COMM_NONBLOCKING=0
         NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
-        NCCL_SYM_CE_THRESHOLD=9223372036854775807 NCCL_LAUNCH_ORDER_IMPLICIT=1
+        "NCCL_SYM_CE_THRESHOLD=$ce_threshold" NCCL_LAUNCH_ORDER_IMPLICIT=1
         NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
-        'NCCL_SYM_KERNEL=allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
+        "NCCL_SYM_KERNEL=$sym_kernel"
         NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING
         "NCCL_DEBUG_FILE=$case_dir/nccl-%h-%p.log"
     )
@@ -209,7 +222,10 @@ for mode in "${modes[@]}"; do
         worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
     fi
     if $cuda_graph; then
-        worker+=(NCCL_GRAPH_MIXING_SUPPORT=2 NCCL_GRAPH_STREAM_ORDERING=1)
+        worker+=(NCCL_GRAPH_MIXING_SUPPORT=1 NCCL_GRAPH_STREAM_ORDERING=1)
+    fi
+    if $copy_engine; then
+        worker+=(NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=4611686018427387904 NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1)
     fi
     profile=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
@@ -227,6 +243,9 @@ for mode in "${modes[@]}"; do
     )
     if $cuda_graph; then
         profile+=(--cuda-graph)
+    fi
+    if $copy_engine; then
+        profile+=(--copy-engine)
     fi
     if $dry_run; then
         show_command "${reset_clocks[@]}"

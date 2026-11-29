@@ -1,6 +1,6 @@
 # GB200 上 AG 和 RS 与背景 GEMM 的重叠
 
-每台 GB200 host 固定使用 4 张 GPU，每卡一个 rank。所有 GPU 必须在同一 NVLink multicast 域。多机运行要求 MNNVL 和 IMEX 可用。AllGather 和 ReduceScatter 使用各自的 NCCL communicator、对称内存 window 和高优先级 CUDA stream。实际 kernel 必须是 `AllGather_STMC` 和 `ReduceScatter_LDMC`。 [NCCL MNNVL 设置](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-mnnvl-enable)
+每台 GB200 host 固定使用 4 张 GPU，每卡一个 rank。所有 GPU 必须在同一 NVLink multicast 域。多机运行要求 MNNVL 和 IMEX 可用。AllGather 和 ReduceScatter 使用各自的 NCCL communicator、对称内存 window 和高优先级 CUDA stream。默认 kernel 为 `AllGather_STMC` 和 `ReduceScatter_LDMC`。 [NCCL MNNVL 设置](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-mnnvl-enable)
 
 每组预热后采 10 轮。每轮把一次 AG、一次 RS 和可选的 BF16 GEMM 先排入各自的流，再从同一个 CUDA event 放行。有 GEMM 组默认每轮执行 20 次 GEMM，可用 `--gemm-count` 调整。通信先入队，GEMM 在普通优先级流运行。各 rank 等待本轮全部工作结束后才进入下一轮。CUDA stream priority 影响 CTA 调度，实际通信和计算的重叠由 trace 校验。 [CUDA stream priority](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__STREAM.html) · [NCCL 多 communicator 并发](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html#using-multiple-nccl-communicators-concurrently)
 
@@ -30,7 +30,17 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --
 
 加 `--cuda-graph` 后，每个 rank 在预热后捕获一轮的 AG、RS 和配置的 GEMM，再回放 10 轮。无 GEMM 组的图只含 AG 和 RS。每次回放结束后，各 rank 仍同步再进入下一轮。当前 NCCL 2.32.3 路径需要 CUDA driver API 12.9 或更新版本，以支持图内多个 communicator 的重叠。 [NCCL CUDA Graph 用法](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html)
 
-图回放结果的目录名与报告名带 `-cuda-graph`。Nsight 按节点采集，仍可查看各个 AG、RS 和 GEMM kernel，离线分析按每轮 graph launch 归因。 [Nsight CUDA Graph Trace](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
+图回放结果的目录名与报告名带 `-cuda-graph`。Nsight 按节点采集，显示图内 kernel 和拷贝，离线分析按每轮 graph launch 归因。 [Nsight CUDA Graph Trace](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)
+
+### Copy-engine AllGather
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --copy-engine
+```
+
+`--copy-engine` 让 AG 使用 NCCL 的 multicast copy-engine 路径，每卡把自己的 BF16 shard 拷贝到 multicast window，RS 继续运行 `ReduceScatter_LDMC`。有 GEMM 和无 GEMM 两组都使用相同的 AG 路径。可搭配 `--cuda-graph`，NCCL 2.32.3 在图捕获时用 `cudaMemcpyAsync` 提交 AG 数据拷贝。结果目录和报告名带 `-copy-engine`。 [仓库的 NVLS 对照配置](../nvls-collective/README.md)
+
+离线分析会核对每个 rank 的 AG 数据拷贝量等于一个 shard，并合并该 host 采到的源 rank 数据拷贝区间，计算和 RS、GEMM 的重叠。全局 `collective_bandwidth.json` 的 AG 完成时间仍包含 NCCL 同步。Nsight trace 中的 AG 数据拷贝时长单独记入本机结果。
 
 ### 多 host
 
@@ -50,6 +60,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
 - `collective_bandwidth.json` 汇总全局 RS 和 AG 带宽。每轮取所有 rank 从本地起跑 event 到该 collective 完成的最长时长，用每卡完整 RS 输入或 AG 输出的字节数除以该时长，单位为十进制 GB/s。
 - 每台 host 各采一份原始 `.nsys-rep`，并保存各 rank 的 CUDA event 计时、NCCL 日志和启动参数。多机结果按 `node0/`、`node1/` 等落盘，全局带宽文件在 `node0/`。
 - 默认指标集在报告的 GPU Metrics 下显示 `NVLink RX User Data` 和 `NVLink TX User Data`。每个方向的 request 和 response 都有 `Bytes`、`GB/s` 和 `Throughput %`。
+- `DRAM` 轨道分别显示读、写的 `Sectors`、`GB/s` 和 `Throughput %`。每个 sector 按 32 字节换算吞吐。
 
 ## 下载后在本机分析
 
