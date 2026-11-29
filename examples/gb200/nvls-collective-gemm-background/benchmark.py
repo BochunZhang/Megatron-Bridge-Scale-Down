@@ -1,0 +1,296 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Run lockstep pairs of symmetric NCCL collectives with optional BF16 GEMMs."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import logging
+import os
+import sys
+import time
+from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from torch.cuda import nvtx
+
+
+_GB200_EXAMPLES = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(_GB200_EXAMPLES / "hbm-conflict"), str(_GB200_EXAMPLES / "benchmark")]
+
+from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
+from mbench.gate import LaunchGate  # noqa: E402
+
+
+logger = logging.getLogger(__name__)
+SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
+ROUNDS = 10
+GEMMS_PER_ROUND = 10
+WARMUP_ROUNDS = 3
+_NCCL_BFLOAT16 = 9
+_NCCL_SUM = 0
+_Operation = tuple[str, torch.cuda.Stream, tuple[Callable[[], None], ...]]
+
+
+class _SymmetricCollective:
+    def __init__(
+        self,
+        nccl: ctypes.CDLL,
+        device: torch.device,
+        *,
+        name: str,
+        size_bytes: int,
+        priority: int,
+        cleanup: ExitStack,
+    ) -> None:
+        options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
+        options.config.blocking = 1
+        group = dist.new_group(backend="nccl", device_id=device, pg_options=options)
+        cleanup.callback(dist.destroy_process_group, group)
+        backend = group._get_backend(device)
+        self._comm = backend._comm_ptr()
+        if not self._comm:
+            raise RuntimeError(f"PyTorch did not initialize the {name} communicator")
+        self._nccl = nccl
+        self._name = name
+        self.stream = torch.cuda.Stream(device=device, priority=priority)
+
+        self._rank = dist.get_rank()
+        self._world = dist.get_world_size()
+        elements = size_bytes // 2
+        self._shard = elements // self._world
+        pool = torch.cuda.MemPool(backend.mem_allocator)
+        with torch.cuda.use_mem_pool(pool):
+            if name == "ag":
+                self._input = torch.full((self._shard,), self._rank + 1, dtype=torch.bfloat16, device=device)
+                self.output = torch.empty(elements, dtype=torch.bfloat16, device=device)
+            else:
+                self._input = torch.empty(elements, dtype=torch.bfloat16, device=device)
+                for peer, shard in enumerate(self._input.split(self._shard)):
+                    shard.fill_(1 + self._rank % 2 + peer % 2)
+                self.output = torch.empty(self._shard, dtype=torch.bfloat16, device=device)
+        torch.cuda.synchronize(device)
+        backend.register_mem_pool(pool, symm=True)
+        cleanup.callback(backend.deregister_mem_pool, pool)
+
+    def launch(self) -> None:
+        """Enqueue the native collective on this communicator's high-priority stream."""
+        args = (self._input.data_ptr(), self.output.data_ptr(), self._shard, _NCCL_BFLOAT16)
+        if self._name == "ag":
+            result = self._nccl.ncclAllGather(*args, self._comm, self.stream.cuda_stream)
+            _check_nccl(self._nccl, result, "ncclAllGather")
+        else:
+            result = self._nccl.ncclReduceScatter(*args, _NCCL_SUM, self._comm, self.stream.cuda_stream)
+            _check_nccl(self._nccl, result, "ncclReduceScatter")
+
+    def validate(self) -> None:
+        """Validate the full receiving buffer outside the timed region."""
+        if self._name == "ag":
+            expected = range(1, self._world + 1)
+        else:
+            expected = (self._world * (1 + self._rank % 2) + self._world // 2,)
+        for shard, value in zip(self.output.split(self._shard), expected, strict=True):
+            if not shard.eq(value).all().item():
+                raise RuntimeError(f"rank {self._rank}: {self._name} result does not match {value}")
+
+
+def _run_round(
+    operations: list[_Operation],
+    control: torch.cuda.Stream,
+    gate: LaunchGate,
+    *,
+    round_index: int | None,
+) -> dict[str, float]:
+    origin = torch.cuda.Event(enable_timing=True)
+    done = torch.cuda.Event(enable_timing=True)
+    intervals = {
+        name: (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for name, _, _ in operations
+    }
+    rank = dist.get_rank()
+
+    gate.arm(control)
+    try:
+        origin.record(control)
+        # Queue both communications first. All three streams are released by
+        # the same event and the two NCCL streams have the higher priority.
+        for name, stream, launches in operations:
+            begin, end = intervals[name]
+            with torch.cuda.stream(stream):
+                stream.wait_event(origin)
+                begin.record(stream)
+                for index, launch in enumerate(launches):
+                    operation = f"gemm/{index}" if name == "gemm" else name
+                    label = f"nvls-gemm/{rank}/{round_index}/{operation}"
+                    with nvtx.range(label) if round_index is not None else nullcontext():
+                        launch()
+                end.record(stream)
+            control.wait_event(end)
+        done.record(control)
+        # Each rank queues the complete round before any GPU begins executing it.
+        dist.barrier()
+    finally:
+        gate.release()
+
+    done.synchronize()
+    if gate.watchdog_fired():
+        raise RuntimeError("CUDA launch gate timed out before the whole round was queued")
+    # A local join is insufficient if another rank's GEMMs are still running.
+    dist.barrier()
+    return {
+        **{f"{name}_ms": begin.elapsed_time(end) for name, (begin, end) in intervals.items()},
+        "makespan_ms": origin.elapsed_time(done),
+    }
+
+
+def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) -> None:
+    rank = dist.get_rank()
+    size_bytes = args.size_mib * (1 << 20)
+    world = dist.get_world_size()
+    if world < 2 or size_bytes % (world * 2) != 0:
+        raise ValueError("Use at least two ranks and a communication size divisible into equal BF16 shards")
+    if os.environ.get("NCCL_SYM_KERNEL") != SYM_KERNELS or os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1":
+        raise RuntimeError(f"Set NCCL_SYM_KERNEL={SYM_KERNELS!r} and NCCL_LAUNCH_ORDER_IMPLICIT=1 via the launcher")
+
+    nccl = _loaded_nccl()
+    library = Path(nccl._name).resolve()
+    if args.nccl_lib is not None and library != args.nccl_lib.resolve():
+        raise RuntimeError(f"PyTorch loaded {library} instead of {args.nccl_lib}")
+    version = ctypes.c_int()
+    _check_nccl(nccl, nccl.ncclGetVersion(ctypes.byref(version)), "ncclGetVersion")
+    if version.value < 23203:
+        raise RuntimeError(f"NCCL 2.32.3 or newer is required, got version code {version.value}")
+    ag_signature = nccl.ncclAllGather.argtypes
+    nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
+
+    low_priority, high_priority = torch.cuda.Stream.priority_range()
+    ag, rs = (
+        _SymmetricCollective(nccl, device, name=name, size_bytes=size_bytes, priority=high_priority, cleanup=cleanup)
+        for name in ("ag", "rs")
+    )
+    operations: list[_Operation] = [("ag", ag.stream, (ag.launch,)), ("rs", rs.stream, (rs.launch,))]
+
+    if args.gemm:
+        m, n, k = args.gemm_shape
+        generator = torch.Generator(device=device).manual_seed(2026 + rank)
+        a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=generator)
+        b = torch.randn((k, n), dtype=torch.bfloat16, device=device, generator=generator)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        gemm_stream = torch.cuda.Stream(device=device, priority=low_priority)
+
+        def gemm() -> None:
+            torch.mm(a, b, out=out)
+
+        operations.append(("gemm", gemm_stream, (gemm,) * GEMMS_PER_ROUND))
+
+    # Connect each operation once before holding any CUDA stream behind the gate.
+    ag.launch()
+    ag.stream.synchronize()
+    rs.launch()
+    rs.stream.synchronize()
+    if args.gemm:
+        gemm_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(gemm_stream):
+            gemm()
+    torch.cuda.synchronize(device)
+    control = torch.cuda.Stream(device=device)
+    gate = LaunchGate(timeout_s=30.0)
+    cleanup.callback(gate.close)
+    for _ in range(WARMUP_ROUNDS):
+        _run_round(operations, control, gate, round_index=None)
+
+    ag.output.zero_()
+    rs.output.zero_()
+    if args.gemm:
+        sample = out[-4:, -4:]
+        reference = (a[-4:].float() @ b[:, -4:].float()).to(out.dtype)
+        sample.fill_(float("nan"))
+    torch.cuda.synchronize(device)
+    dist.barrier()
+
+    if rank == 0:
+        torch.cuda.profiler.start()
+    try:
+        if rank == 0:
+            time.sleep(2 / args.frequency_hz)
+        dist.barrier()
+        timings = [_run_round(operations, control, gate, round_index=index) for index in range(ROUNDS)]
+    finally:
+        if rank == 0:
+            time.sleep(2 / args.frequency_hz)
+            torch.cuda.profiler.stop()
+    dist.barrier()
+
+    ag.validate()
+    rs.validate()
+    if args.gemm:
+        torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
+    props = torch.cuda.get_device_properties(device)
+    data = {
+        "rank": rank,
+        "gpu_name": props.name,
+        "gpu_uuid": str(props.uuid),
+        "nccl_library": str(library),
+        "nccl_version_code": version.value,
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
+        "payload_bytes_per_collective": size_bytes,
+        "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
+        "gemms_per_round": GEMMS_PER_ROUND if args.gemm else 0,
+        "sample_frequency_hz": args.frequency_hz,
+        "communication_priority": high_priority,
+        "gemm_priority": low_priority if args.gemm else None,
+        "rounds": timings,
+    }
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    logger.info("rank %d validated AG and RS after %d measured rounds", rank, ROUNDS)
+
+
+def _gemm_shape(value: str) -> tuple[int, int, int]:
+    try:
+        m, n, k = (int(dimension) for dimension in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Specify the GEMM shape as M,N,K") from exc
+    if min(m, n, k) <= 0:
+        raise argparse.ArgumentTypeError("GEMM dimensions must be positive")
+    return m, n, k
+
+
+def main() -> None:
+    """Launch one measured case from torch.distributed.run."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size-mib", type=int, default=1024)
+    parser.add_argument("--gemm-shape", type=_gemm_shape, default=(4096, 8192, 7168), metavar="M,N,K")
+    parser.add_argument(
+        "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
+    )
+    parser.add_argument("--nccl-lib", type=Path, help="Verify that PyTorch has loaded this NCCL library")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--gemm", action="store_true")
+    mode.add_argument("--no-gemm", dest="gemm", action="store_false")
+    args = parser.parse_args()
+    if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
+        parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
+
+    logging.basicConfig(level=logging.INFO)
+    if int(os.environ["WORLD_SIZE"]) != int(os.environ["LOCAL_WORLD_SIZE"]):
+        raise RuntimeError("Run this benchmark on one host in a single NVLink multicast domain")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("gloo")
+    try:
+        with ExitStack() as cleanup:
+            _run(args, device, cleanup=cleanup)
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
