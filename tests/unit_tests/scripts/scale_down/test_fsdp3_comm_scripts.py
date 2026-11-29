@@ -455,6 +455,19 @@ def test_tflops_rejects_invalid_sequence_length(sequence_args: tuple[str, ...]) 
 
 
 @pytest.mark.unit
+def test_tflops_head_dim_override_labels_baseline(tmp_path: Path) -> None:
+    result = _run(
+        TFLOPS, "--model", "qwen35-27b", "--fsdp", "1", "--parallel", "dp4",
+        "--precision", "nvfp4", "--head-dim", "128", "--dry-run", "--results-root", str(tmp_path),
+        RUN_DATE=RUN_DATE,
+    )
+    assert result.returncode == 0, result.stderr
+    (command,) = _commands(result.stderr)
+    assert "model.kv_channels=128" in shlex.split(command)
+    assert "-head_dim_128-" in _node_dir(command).parent.name
+
+
+@pytest.mark.unit
 def test_tflops_selects_qwen35_for_unlocked_quantized_fsdp1(tmp_path: Path):
     result = _run(
         TFLOPS,
@@ -483,6 +496,8 @@ def test_tflops_selects_qwen35_for_unlocked_quantized_fsdp1(tmp_path: Path):
     for command in commands:
         args = shlex.split(command)
         hybrid = "-nvfp4-linear-fp8-dpa-" in _node_dir(command).parent.name
+        assert "model.kv_channels=128" in args
+        assert "-head_dim_128-" in _node_dir(command).parent.name
         assert ("mixed_precision.fp8_dot_product_attention=true" in args) == hybrid
         assert ("NVTE_DPA_FP8_RECIPE=Float8CurrentScaling" in args) == hybrid
         assert ("NVTE_FP8_DPA_BWD=1" in args) == hybrid

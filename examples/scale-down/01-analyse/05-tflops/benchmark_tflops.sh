@@ -14,6 +14,7 @@ FSDP_LEVELS=(1 2)
 PRECISIONS=(bf16 mxfp8 nvfp4)
 LAYOUTS=(dp4 cp4 tp4)
 SEQ_OVERRIDE=""
+HEAD_DIM=""
 PROFILE=nsys
 RUN_OPTIONS=()
 
@@ -34,6 +35,8 @@ experts and EP=4.
                                 Defaults to bf16, mxfp8 and nvfp4
   --parallel dp4|cp4|tp4        Defaults to all three layouts (4K/16K/16K)
   --seq N[k]                    Override sequence length for all selected layouts (1k = 1024 tokens)
+  --head-dim N                  Set attention head dimension for the matrix; defaults to 128
+                                when nvfp4-linear-fp8-dpa is selected, otherwise use the recipe
   --profile nsys|none           Defaults to nsys, capturing step [7,8)
   --results-root DIR            Store this matrix under DIR/$RUN_DATE
   --unlock                      Restore automatic GPU clocks (TDP lock by default)
@@ -89,6 +92,11 @@ while (( $# > 0 )); do
             fi
             shift 2
             ;;
+        --head-dim)
+            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--head-dim requires a positive integer such as 128"
+            HEAD_DIM="$2"
+            shift 2
+            ;;
         --profile|--results-root)
             [[ -n "${2:-}" && "$2" != -* ]] || die "$1 requires a value"
             if [[ "$1" == --profile ]]; then
@@ -106,6 +114,14 @@ done
 
 [[ "${PROFILE}" == nsys || "${PROFILE}" == none ]] || die "--profile accepts nsys or none"
 [[ "${RUN_DATE}" =~ ^[0-9]{6}-[0-9]{6}$ ]] || die "RUN_DATE must use YYMMDD-HHMMSS"
+
+# GB200's FP8 attention backward requires a compatible head dimension.
+# Use one shape across the sweep so that timing comparisons isolate precision.
+if [[ -z "${HEAD_DIM}" && " ${PRECISIONS[*]} " == *" nvfp4-linear-fp8-dpa "* ]]; then
+    HEAD_DIM=128
+    echo "FP8 DPA selected: using head_dim=128 for the entire mock-data matrix." >&2
+fi
+HEAD_DIM_TAG="${HEAD_DIM:+-head_dim_${HEAD_DIM}}"
 
 # Prefer the adjacent MCore checkout when it is available. The FSDP2 cases
 # require its singleton gradient-bucket fix.
@@ -125,6 +141,9 @@ common=(
     --override 'ddp.megatron_fsdp_main_grads_dtype={_target_:megatron.bridge.utils.activation_map.str_to_dtype,name:float32}'
     --override 'ddp.megatron_fsdp_grad_comm_dtype={_target_:megatron.bridge.utils.activation_map.str_to_dtype,name:bfloat16}'
 )
+if [[ -n "${HEAD_DIM}" ]]; then
+    common+=(--override "model.kv_channels=${HEAD_DIM}")
+fi
 total=$(( ${#MODELS[@]} * ${#FSDP_LEVELS[@]} * ${#PRECISIONS[@]} * ${#LAYOUTS[@]} ))
 case_number=0
 failed=()
@@ -144,10 +163,10 @@ for model in "${MODELS[@]}"; do
         for fsdp in "${FSDP_LEVELS[@]}"; do
             for precision in "${PRECISIONS[@]}"; do
                 case_number=$((case_number + 1))
-                label="${model_label}-fsdp${fsdp}-${precision}-${layout}"
+                label="${model_label}-fsdp${fsdp}-${precision}-${layout}${HEAD_DIM_TAG}"
                 printf '[%d/%d] %s\n' "${case_number}" "${total}" "${label}"
                 if ! bash "${RUNNER}" "${common[@]}" "${model_args[@]}" "${parallel_args[@]}" \
-                    --fsdp "${fsdp}" --precision "${precision}" --run-name "${layout}-grad_bf16-main_grad_fp32" \
+                    --fsdp "${fsdp}" --precision "${precision}" --run-name "${layout}${HEAD_DIM_TAG}-grad_bf16-main_grad_fp32" \
                     ${RUN_OPTIONS[@]+"${RUN_OPTIONS[@]}"}; then
                     failed+=("${label}")
                 fi

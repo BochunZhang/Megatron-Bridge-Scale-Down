@@ -38,7 +38,7 @@ bash "$study" --model qwen35-27b --fsdp 1 --parallel dp4 --precision nvfp4-linea
 bash "$study" --seq 8k --dry-run
 ```
 
-`--precision nvfp4-linear-fp8-dpa` 通过共享启动器使用 TE 2.21 的 NVFP4 线性层和 cuDNN FP8 attention forward/backward。GB200 上 `D=256` 的 FP8 backward 计划由 cuDNN 在运行时检查。
+`--precision nvfp4-linear-fp8-dpa` 通过共享启动器使用 TE 2.21 的 NVFP4 线性层和 cuDNN FP8 attention forward/backward。GB200 的 `D=256` 运行在 attention 后端选择时失败。含这个精度的 mock 数据矩阵默认将所有 case 的 attention head dimension 设为 `128`，结果目录附带 `head_dim_128`。缩小 head dimension 会改变 QKV 和 O-proj 的形状。比较不同精度时使用同一维度，例如在单独运行 NVFP4 对照时指定 `--head-dim 128`。
 
 `--seq` 为本次运行选中的所有布局设置同一序列长度。支持 `2k`、`4k`、`8k` 等写法，也可以直接传入整数 token 数，例如 `8192`。`k` 和 `K` 都表示乘以 1024。
 
