@@ -32,6 +32,15 @@ _GEOMETRY = (
     "train_iters",
     "tiny",
 )
+_GRAPH_MATCH = (
+    "parameter_tier",
+    "activation_tier",
+    "activation_nvme_backend",
+    "optimizer_tier",
+    "optimizer_backend",
+    "overlap_cpu_optimizer",
+    "recipe_overrides",
+)
 
 
 def _expected_policies(launch):
@@ -83,6 +92,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path)
     parser.add_argument("--reference", required=True, help="sibling case name, or '-' for a reference itself")
+    parser.add_argument("--reference-dir", type=Path, help="resolved reference result directory")
     parser.add_argument("--loss-atol", type=float, required=True)
     parser.add_argument("--loss-rtol", type=float, required=True)
     args = parser.parse_args()
@@ -94,12 +104,17 @@ def main():
         paired_losses = None
         delta = None
         if args.reference != "-":
-            reference = args.case.parents[2] / args.reference / args.case.parent.name / args.case.name
+            reference = args.reference_dir or args.case.parents[2] / args.reference / args.case.parent.name / args.case.name
             if not (reference / "case_passed").is_file():
                 raise ValueError(f"reference is incomplete: {reference}")
             reference_launch = _launch(reference)
             if any(launch[key] != reference_launch[key] for key in _GEOMETRY):
                 raise ValueError(f"reference workload differs: {reference}")
+            if launch.get("cuda_graph_level") and (
+                reference_launch.get("cuda_graph_level", 0)
+                or any(launch[key] != reference_launch[key] for key in _GRAPH_MATCH)
+            ):
+                raise ValueError(f"CUDA Graph case requires a matched eager reference: {reference}")
             paired_losses = _case_losses(reference, reference_launch)
             differences = [abs(loss - ref) for loss, ref in zip(losses, paired_losses, strict=True)]
             delta = max(differences)

@@ -82,6 +82,118 @@ def test_short_numbered_case_profiles_last_step(tmp_path):
 
 
 @pytest.mark.unit
+def test_cuda_graph_cases_launch_matched_nvme_workloads(tmp_path):
+    output = tmp_path / "graph runs"
+    nvme = tmp_path / "nvme scratch"
+    result = subprocess.run(
+        [
+            "bash",
+            str(IMPLEMENTATION / "run_tests.sh"),
+            "--case",
+            "24",
+            "--case",
+            "25",
+            "--case",
+            "26",
+            "--nvme-dir",
+            str(nvme),
+            "--output-dir",
+            str(output),
+            "--profile",
+            "none",
+            "--dry-run",
+        ],
+        env={**os.environ, "PYTHON": sys.executable},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    targets = [line.partition("] ")[2] for line in result.stdout.splitlines()]
+    commands = [shlex.split(line) for line in result.stderr.splitlines()]
+    for level, (target, command) in enumerate(zip(targets, commands, strict=True)):
+        model_dir = Path(target).parent
+        assert model_dir.parent.name.startswith(f"{23 + level}-cuda-graph-")
+        assert f"-cg_{f'level{level}' if level else 'off'}-" in model_dir.name
+        expected_level = [f"layer_by_layer.cuda_graph_level={level}"] if level else []
+        assert [arg for arg in command if arg.startswith("layer_by_layer.cuda_graph_level=")] == expected_level
+        assert {
+            "--nproc-per-node=4",
+            "layer_by_layer.parameter_tier=cpu",
+            "layer_by_layer.activation_tier=nvme",
+            "layer_by_layer.optimizer_tier=gpu",
+            "layer_by_layer.copy_chunk_bytes=0",
+            "model.cuda_graph_warmup_steps=3",
+            "dataset.create_attention_mask=false",
+            "rerun_state_machine.check_for_nan_in_loss=false",
+            "ddp.check_for_nan_in_grad=false",
+            f"layer_by_layer.nvme_dir={json.dumps(str(nvme / 'layer-by-layer-8-<unique>'))}",
+        } <= set(command)
+    assert len(targets) == 4
+    assert not output.exists()
+
+
+@pytest.mark.unit
+def test_cuda_graph_parity_resolves_and_requires_matched_eager_reference(tmp_path):
+    launch = {
+        "model_type": "dense",
+        "num_layers": 8,
+        "seq_length": 4096,
+        "micro_batch_size": 1,
+        "global_batch_size": 16,
+        "data_parallel_size": 4,
+        "train_iters": 5,
+        "tiny": True,
+        "parameter_tier": "cpu",
+        "activation_tier": "nvme",
+        "activation_nvme_backend": "native",
+        "optimizer_tier": "gpu",
+        "optimizer_backend": None,
+        "overlap_cpu_optimizer": False,
+        "recipe_overrides": ["layer_by_layer.copy_chunk_bytes=0"],
+    }
+    metrics = {
+        "activation_policy": "lazy",
+        "activation_nvme_backend": "native",
+        "recompute": "full",
+        "recompute_group_size": 1,
+        "weight_cast": "offline",
+        "copy_chunk_bytes": 0,
+        "fsdp_nvme_backend": "native",
+        "fsdp_nvme_optimizer_only": False,
+        "fsdp_layer_by_layer_overlap_cpu_optimizer": False,
+    }
+    eager = tmp_path / "23-cuda-graph-eager/model_cg_off/node0"
+    graphed = tmp_path / "24-cuda-graph-iteration/model_cg_level1/node0"
+    for level, case in enumerate((eager, graphed)):
+        case.mkdir(parents=True)
+        (case / "launch.json").write_text(json.dumps({**launch, "cuda_graph_level": level}))
+        loss_lines = "".join(f"iteration {step} / 5 | lm loss: {10 - step}\n" for step in range(1, 6))
+        (case / "train.log").write_text(f"{loss_lines}LAYER_BY_LAYER_RESULT {json.dumps(metrics)}\n")
+    (eager / "case_passed").touch()
+
+    command = [
+        sys.executable,
+        str(IMPLEMENTATION / "verify_case.py"),
+        str(graphed),
+        "--reference",
+        "23-cuda-graph-eager",
+        "--reference-dir",
+        str(eager),
+        "--loss-atol",
+        "0.002",
+        "--loss-rtol",
+        "0.001",
+    ]
+    subprocess.run(command, check=True)
+    evidence = json.loads((graphed / "parity.json").read_text())
+    assert evidence["max_abs_loss_delta"] == 0.0
+    (eager / "launch.json").write_text(json.dumps({**launch, "parameter_tier": "gpu", "cuda_graph_level": 0}))
+    rejected = subprocess.run(command, capture_output=True, text=True)
+    assert rejected.returncode == 1
+    assert "requires a matched eager reference" in rejected.stderr
+
+
+@pytest.mark.unit
 def test_numbered_case_launches_with_installed_megatron(tmp_path):
     env_dir = tmp_path / "training-venv"
     venv.EnvBuilder(symlinks=True).create(env_dir)

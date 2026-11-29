@@ -16,6 +16,7 @@ esac
 
 layers=8 steps=10 seq_length=4096 microbatches=4 micro_batch_size=1 profile=nsys
 model_type=dense num_experts=16
+graph_level=0
 profile_start="" profile_end=""
 loss_atol=0.002 loss_rtol=0.001
 output_dir="${OUTPUT_DIR:-${repo_root}/results/02-layer-by-layer/02-implement}"
@@ -33,12 +34,15 @@ while (( $# )); do
     case "$1" in
         --) user_options=true; shift;;
         --parameter-tier|--activation-tier|--optimizer-tier|--cpu-optimizer|--cpu-threads|\
-        --model-type|--num-experts|--activation-nvme-backend|--learning-rate|--override)
+        --model-type|--num-experts|--activation-nvme-backend|--learning-rate|--cuda-graph-level|--override)
             [[ "${user_options}" == false ]] || fail "$1 is fixed by the numbered case."
             [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
             case "$1" in
                 --model-type) model_type="$2";;
                 --num-experts) num_experts="$2";;
+                --cuda-graph-level)
+                    [[ "$2" =~ ^[0-3]$ ]] || fail "--cuda-graph-level must be 0, 1, 2 or 3."
+                    graph_level="$2";;
                 --override)
                     case "$2" in
                         layer_by_layer.copy_chunk_bytes=*) chunk_bytes="${2#*=}";;
@@ -96,6 +100,7 @@ for value in "${layers}" "${steps}" "${seq_length}" "${microbatches}" "${micro_b
     [[ "${value}" =~ ^[1-9][0-9]*$ ]] || fail "Training dimensions and step count must be positive integers."
 done
 (( layers >= 3 && steps >= 2 && microbatches >= 2 )) || fail "Use at least 3 layers, 2 steps and 2 microbatches."
+(( graph_level == 0 || steps >= 5 )) || fail "Graph cases require at least 5 steps for warmup and repeated replay."
 for value in "${loss_atol}" "${loss_rtol}"; do
     [[ "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] || fail "Invalid loss tolerance: ${value}"
 done
@@ -118,7 +123,11 @@ case "${model_type}" in
     *) fail "--model-type must be dense or expert";;
 esac
 gbs=$((micro_batch_size * microbatches * 4))
-model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_off"
+graph_tag=off
+if (( graph_level > 0 )); then
+    graph_tag="level${graph_level}"
+fi
+model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_${graph_tag}"
 model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_4-iters_${steps}"
 model_name+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
 if [[ "${deterministic}" == true ]]; then
@@ -188,9 +197,13 @@ if [[ "${dry_run}" == true ]]; then
     exec "${command[@]}" --dry-run
 fi
 
+verify_args=(--reference "${reference}" --loss-atol "${loss_atol}" --loss-rtol "${loss_rtol}")
 if [[ "${reference}" != - ]]; then
-    [[ -f "${result_parent}/${reference}/${model_name}/node0/case_passed" ]] ||
+    reference_model="${model_name/-cg_${graph_tag}-/-cg_off-}"
+    reference_dir="${result_parent}/${reference}/${reference_model}/node0"
+    [[ -f "${reference_dir}/case_passed" ]] ||
         fail "Run reference ${reference} first via run_tests.sh."
+    verify_args+=(--reference-dir "${reference_dir}")
 fi
 
 # Under Bash 3, an empty array expanded with nounset requires the + form.
@@ -211,5 +224,5 @@ if [[ "${profile}" == nsys && ( "${verify_copy}" == true || -n "${verify_cast}" 
     "${python_command[@]}" "${script_dir}/analyse_copy_trace.py" "${result_dir}/trace.sqlite" "${trace_args[@]}"
 fi
 "${python_command[@]}" "${script_dir}/verify_case.py" "${result_dir}" \
-    --reference "${reference}" --loss-atol "${loss_atol}" --loss-rtol "${loss_rtol}"
+    "${verify_args[@]}"
 : > "${result_dir}/case_passed"

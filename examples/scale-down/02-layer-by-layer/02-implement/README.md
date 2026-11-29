@@ -27,12 +27,24 @@ The Bash launcher looks for `<Bridge root>/NsightSystems-2026.6.1/bin/nsys` for 
 | 15–16 | GraceAdam reference and overlapped CPU optimizer |
 | 17–20 | Native NVMe activation, weight, optimizer and optimizer overlap |
 | 21–22 | RDMA activation and optimizer swap |
+| 23–26 | Matched eager and CUDA Graph levels 1–3 with native NVMe activations |
 
 Each case defaults to eight Transformer layers, a sequence length of 4096 tokens, one sample per microbatch, four microbatches per GPU and ten optimizer steps. The grouped case uses two layers per group. Use `--full-size` to run the recipe at full width. Nsight Systems captures just the eighth training iteration, using the same zero-based window `[7, 8)` as the FSDP3 communication study. Runs shorter than eight steps capture their last step by default. The runner includes base cases by default and adds local NVMe or RDMA cases when their corresponding options are supplied. `--case` accepts a number or script name and runs the required references in order. To invoke a numbered script directly, run its reference first.
 
 Each numbered experiment writes to `results/02-layer-by-layer/02-implement/<NN-case>/model_<configuration>/node0/`. As in `04-fsdp3-comm`, the model folder identifies the workload and profiling mode, and the node folder contains the run artifacts. The runner reuses a configuration when its `node0/run_info.txt` reports `status=0` and `node0/case_passed` exists. The marker is written after policy, per-step loss and selected trace checks succeed. Failed or interrupted attempts are archived under the same numbered experiment as `model_<configuration>-fail-YYMMDD-HHMMSS/node0/`, with a Hong Kong timestamp, launcher log and exit status. Rerunning the same command retries failed configurations. Use `--output-dir DIR` to keep separate result sets for different builds or devices.
 
 Each case records the command, resolved config, train and launcher logs, source hashes, and `parity.json`. The loss tolerance defaults to `0.002 + 0.001 * abs(reference)`. Use `--loss-atol 0 --loss-rtol 0` to request deterministic execution and equality at log precision.
+
+## CUDA Graph levels
+
+On GB200, activate the training environment with the updated Megatron-LM backend and set `NVME_PATH` to the native NVMe test volume. Case 23 is the eager reference. Cases 24, 25 and 26 run levels 1, 2 and 3, respectively. The runner launches case 23 automatically for any selected Graph case.
+
+```bash
+bash "$case_dir/run_tests.sh" --case 24 --case 25 --case 26 \
+  --nvme-dir "$NVME_PATH" --profile none
+```
+
+The four cases use CPU weights, native NVMe activations, GPU AdamW, direct DMA and the same loss and gradient check settings. Graph cases warm up for three steps and require at least two replay steps. With the default 8 layers, 4 microbatches per rank and 10 steps, `summary.csv` must report 7, 112 and 448 total replays per rank in cases 24, 25 and 26. Each Graph case also compares per-step loss with case 23 and records it in `parity.json`. Use `--profile nsys` to capture the eighth step, and `--output-dir` for a fresh result set.
 
 ## Cast and copy validation
 
