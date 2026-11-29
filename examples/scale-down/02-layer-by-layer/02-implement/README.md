@@ -8,11 +8,10 @@ case_dir=examples/scale-down/02-layer-by-layer/02-implement
 bash "$case_dir/run_tests.sh" --list
 bash "$case_dir/run_tests.sh" --case 03 --case 07 --dry-run
 
-# Four-GPU smoke. Runs the matching references first.
-bash "$case_dir/run_tests.sh" --case 03 --case 07 --profile none \
-  --layers 3 --steps 2 --microbatches 2
+# Four-GPU training check. Runs the matching references first.
+bash "$case_dir/run_tests.sh" --case 03 --case 07 --profile none
 
-# Capture the cast and prioritized DMA cases on step 2.
+# Capture iteration 8 for the cast and prioritized DMA cases.
 bash "$case_dir/run_tests.sh" --case 03 --case 05
 ```
 
@@ -29,7 +28,7 @@ The Bash launcher looks for `<Bridge root>/NsightSystems-2026.4.1/bin/nsys` for 
 | 17–20 | Native NVMe activation, weight, optimizer and optimizer overlap |
 | 21–22 | RDMA activation and optimizer swap |
 
-The default geometry uses five small layers, 256 tokens, one sample per microbatch, four microbatches per GPU and five optimizer steps. The grouped case uses two layers per group, including a one-layer final group. Use `--full-size` to run the recipe at full width. The runner includes base cases by default and adds local NVMe or RDMA cases when their corresponding options are supplied. `--case` accepts a number or script name and runs the required references in order. To invoke a numbered script directly, run its reference first.
+Each case defaults to eight Transformer layers, a sequence length of 4096 tokens, one sample per microbatch, four microbatches per GPU and ten optimizer steps. The grouped case uses two layers per group. Use `--full-size` to run the recipe at full width. Nsight Systems captures just the eighth training iteration, using the same zero-based window `[7, 8)` as the FSDP3 communication study. Runs shorter than eight steps capture their last step by default. The runner includes base cases by default and adds local NVMe or RDMA cases when their corresponding options are supplied. `--case` accepts a number or script name and runs the required references in order. To invoke a numbered script directly, run its reference first.
 
 Results are written under `results/02-layer-by-layer/02-implement/<geometry>/<NN-case>/`. The runner reuses a result only when `run_info.txt` reports `status=0` and `case_passed` exists. The marker is written after policy, per-step loss and selected trace checks succeed. Failed or interrupted attempts are moved to `<NN-case>-fail-YYMMDD-HHMMSS` in Asia/Hong_Kong time, including the launcher log and exit status. Rerunning the same command retries failed cases. Use `--output-dir DIR` for a separate result set when comparing builds, devices or storage capacity.
 

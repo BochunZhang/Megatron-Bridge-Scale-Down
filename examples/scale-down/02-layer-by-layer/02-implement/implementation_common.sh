@@ -14,8 +14,8 @@ case "${*: -1}" in
     --reference) printf '%s\n' "${reference}"; exit 0;;
 esac
 
-layers=5 steps=5 seq_length=256 microbatches=4 micro_batch_size=1 profile=nsys
-profile_start=1 profile_end=""
+layers=8 steps=10 seq_length=4096 microbatches=4 micro_batch_size=1 profile=nsys
+profile_start="" profile_end=""
 loss_atol=0.002 loss_rtol=0.001
 output_dir="${OUTPUT_DIR:-${repo_root}/results/02-layer-by-layer/02-implement}"
 lm_dir="${MEGATRON_LM_DIR:-${repo_root}/../megatron-lm}"
@@ -80,7 +80,8 @@ while (( $# )); do
         --dry-run) dry_run=true; shift;;
         --print-result-dir) print_result_dir=true; shift;;
         -h|--help)
-            printf 'Run %s. Default: tiny, 5 layers, 5 optimizer steps, 4 microbatches, Nsight Systems 2026.4.1.\n' "${case_name}"
+            printf 'Run %s with 8 layers, 4096 tokens, and 10 optimizer steps by default.\n' "${case_name}"
+            printf '%s\n' 'Nsight Systems 2026.4.1 captures step 7 (zero-based) by default.'
             printf '%s\n' 'Use --profile none for loss-only validation. Run run_tests.sh --help for the shared options.'
             exit 0;;
         *) fail "Unknown option $1";;
@@ -115,6 +116,8 @@ fi
 case "${profile}" in
     none) ;;
     nsys)
+        # Match the FSDP3 communication study's one-step window after warmup.
+        profile_start="${profile_start:-$((steps < 8 ? steps - 1 : 7))}"
         [[ "${profile_start}" =~ ^(0|[1-9][0-9]*)$ ]] || fail "Invalid --profile-start"
         profile_end="${profile_end:-$((profile_start + 1))}"
         [[ "${profile_end}" =~ ^[1-9][0-9]*$ ]] && (( profile_start < profile_end && profile_end <= steps )) ||

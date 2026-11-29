@@ -52,10 +52,29 @@ def test_cast_cases_compare_host_master_placement(tmp_path, case, cast):
         "layer_by_layer.optimizer_tier=cpu",
         "layer_by_layer.cpu_optimizer=torch",
         f"layer_by_layer.weight_cast={cast}",
+        "model.num_layers=8",
+        "dataset.seq_length=4096",
+        "train.train_iters=10",
         "profiling.nvtx_ranges=true",
+        "profiling.profile_step_start=7",
+        "profiling.profile_step_end=8",
     } <= set(command)
     assert any(argument.endswith("/scripts/training/run_recipe.py") for argument in command)
     assert not root.exists()
+
+
+@pytest.mark.unit
+def test_short_numbered_case_profiles_last_step(tmp_path):
+    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.4.1/bin/nsys"}
+    script = IMPLEMENTATION / "01-gpu-reference.sh"
+    result = subprocess.run(
+        ["bash", str(script), "--output-dir", str(tmp_path), "--steps", "2", "--dry-run"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert {"profiling.profile_step_start=1", "profiling.profile_step_end=2"} <= set(shlex.split(result.stderr))
 
 
 @pytest.mark.unit

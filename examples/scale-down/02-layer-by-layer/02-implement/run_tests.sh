@@ -11,11 +11,12 @@ Usage: run_tests.sh [--case NN|NAME ...] [OPTIONS]
 
 Run numbered cases in order, including the references they need. Completed
 result directories are reused. Failures are saved with a Hong Kong timestamp.
+Each case defaults to 8 layers, 4096 tokens and 10 optimizer steps.
 
   --case NN|NAME          Select a case by number or name; repeat to select more
   --list                  Show numbered cases and storage requirements
   --output-dir DIR        Result root (default: results/02-layer-by-layer/02-implement)
-  --profile nsys|none     Capture Nsight Systems or run without profiling
+  --profile nsys|none     Capture Nsight Systems at step 7 (zero-based) by default
   --nvme-dir DIR          Include local NVMe cases (or set NVME_PATH)
   --with-rdma             Include RDMA cases with four local storage GPUs
   --rdma-rendezvous DIR   Use an external storage tray for one selected RDMA case
