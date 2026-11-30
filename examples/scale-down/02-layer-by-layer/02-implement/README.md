@@ -124,13 +124,17 @@ FSDP buffers. Its completion is an HBM as well as storage capacity test.
 The GPU-compute model gives about 101k global tokens/s for case 27 and
 82k for case 28 at their default depths. It includes the vocabulary head,
 embedding and grouped recompute work. The measured throughput includes
-collectives, I/O, optimizer tail and scheduling. Use `throughput.json`
-under the leader's `node0` directory for the median and fastest non-warmup
-step, tokens/s per GPU, and any per-rank peak RSS recorded in the node logs.
+collectives, I/O, optimizer tail and scheduling. Run with `--profile none`
+to measure steady-state throughput. The leader writes `node0/throughput.json`
+with the median and fastest measured steps, tokens/s per GPU, and any
+per-rank peak RSS recorded in the node logs.
 
-Both benchmarks default to CUDA Graph L2 with profiling off. They warm up
-for three steps and capture on iteration 4. Steady-state throughput starts
-at iteration 5. Use `--cuda-graph-level 0` for an eager comparison. Case 27
+Both benchmarks default to CUDA Graph L2 and Nsight Systems profiling.
+They warm up for three steps and capture the CUDA graphs on iteration 4.
+Nsight Systems captures iteration 8 by default, or the last iteration
+for shorter runs, and writes a `.nsys-rep` in each participating node's
+result directory. A `--profile none` run measures throughput from
+iteration 5. Use `--cuda-graph-level 0` for an eager comparison. Case 27
 also accepts Graph L3 with one layer per checkpoint.
 
 Case 28 uses the same 9-layer NVMe checkpoint groups with L2. Disk writes,
@@ -157,11 +161,11 @@ topologies.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
-bash "$case_dir/run_tests.sh" --case 27 --microbatches 8
 bash "$case_dir/run_tests.sh" --case 27
 bash "$case_dir/run_tests.sh" --case 27 --gpu-ids 1
-bash "$case_dir/run_tests.sh" --case 27 --layers 9 --gpu-optimizer-layers 2
-bash "$case_dir/run_tests.sh" --case 27 --profile nsys
+bash "$case_dir/run_tests.sh" --case 27 --microbatches 8 --profile none
+bash "$case_dir/run_tests.sh" --case 27 --profile none
+bash "$case_dir/run_tests.sh" --case 27 --layers 9 --gpu-optimizer-layers 2 --profile none
 ```
 
 Case 28 defaults to **16 hosts and one GPU per host**. Set `--nnodes` to
@@ -178,9 +182,10 @@ wait for all hosts to finish between runs.
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
 topology=(--nnodes 16 --gpu-ids 1)
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}"
-bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 32
-bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 64
-bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 128
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --profile none
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 32 --profile none
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 64 --profile none
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 128 --profile none
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 --train-iters 5
 ```
 

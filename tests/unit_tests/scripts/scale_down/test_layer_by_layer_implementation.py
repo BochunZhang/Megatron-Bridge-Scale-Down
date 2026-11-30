@@ -23,7 +23,18 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
 @pytest.mark.parametrize(
     ("case", "options", "expected"),
     [
-        ("27", (), {"--nnodes=1", "--nproc-per-node=4", "model.num_layers=8", "train.global_batch_size=64"}),
+        (
+            "27",
+            (),
+            {
+                "--nnodes=1",
+                "--nproc-per-node=4",
+                "model.num_layers=8",
+                "train.global_batch_size=64",
+                "profiling.profile_step_start=7",
+                "profiling.profile_step_end=8",
+            },
+        ),
         (
             "28",
             ("--node-rank", "15", "--master-addr", "leader.example", "--sample-multiplier", "16", "--train-iters", "5"),
@@ -36,6 +47,8 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
                 "model.num_layers=64",
                 "train.global_batch_size=4096",
                 "train.train_iters=5",
+                "profiling.profile_step_start=4",
+                "profiling.profile_step_end=5",
                 "layer_by_layer.recompute_group_size=9",
                 "layer_by_layer.prefetch_nvme_groups=true",
                 'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
@@ -45,7 +58,7 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
 )
 def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case, options, expected):
     output = tmp_path / "benchmark outputs"
-    env = {**os.environ, "PYTHON": sys.executable}
+    env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.6.1/bin/nsys"}
     env.pop("CUDA_VISIBLE_DEVICES", None)
     result = subprocess.run(
         [
@@ -74,9 +87,11 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
         "layer_by_layer.gpu_optimizer_embedding=true",
         "layer_by_layer.cuda_graph_level=2",
         "model.cuda_graph_warmup_steps=3",
+        env["NSYS_BIN"],
+        "--capture-range=cudaProfilerApi",
+        "profiling.use_nsys_profiler=true",
     } <= command
     assert "layer_by_layer.tiny=true" not in command
-    assert "profiling.use_nsys_profiler=true" not in command
     assert not output.exists()
 
 
@@ -112,6 +127,8 @@ def test_offload_benchmarks_select_devices_per_host(
             "leader.example",
             "--gpu-ids",
             gpu_ids,
+            "--profile",
+            "none",
             "--dry-run",
         ],
         check=True,
@@ -127,6 +144,7 @@ def test_offload_benchmarks_select_devices_per_host(
         f"CUDA_VISIBLE_DEVICES={expected_mask}",
         f"train.global_batch_size={batch}",
     } <= command
+    assert "profiling.use_nsys_profiler=true" not in command
     assert ("CUDA_DEVICE_ORDER=PCI_BUS_ID" in command) == (visible is None)
     assert f"-gpus_{3 * gpus_per_node}-" in result.stdout
     assert result.stdout.rstrip().endswith("/node2")

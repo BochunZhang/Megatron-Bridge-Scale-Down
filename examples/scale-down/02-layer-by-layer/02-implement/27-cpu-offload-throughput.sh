@@ -4,7 +4,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 exec bash "${script_dir}/implementation_common.sh" 27-cpu-offload-throughput - benchmark \
-    --full-size --layers 8 --microbatches 16 --cuda-graph-level 2 --profile none \
+    --full-size --layers 8 --microbatches 16 --cuda-graph-level 2 --profile nsys \
     --gpu-ids 0,1,2,3 \
     --parameter-tier cpu --activation-tier cpu --optimizer-tier cpu \
     --cpu-optimizer grace_adam --overlap-cpu-optimizer \
