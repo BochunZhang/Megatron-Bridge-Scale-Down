@@ -20,6 +20,96 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "options", "expected"),
+    [
+        ("27", (), {"--nnodes=1", "--nproc-per-node=4", "model.num_layers=8", "train.global_batch_size=64"}),
+        (
+            "28",
+            ("--node-rank", "15", "--master-addr", "leader.example", "--sample-multiplier", "16", "--train-iters", "5"),
+            {
+                "--nnodes=16",
+                "--nproc-per-node=1",
+                "--node-rank=15",
+                "--master-addr=leader.example",
+                "CUDA_VISIBLE_DEVICES=0",
+                "model.num_layers=64",
+                "train.global_batch_size=4096",
+                "train.train_iters=5",
+                "layer_by_layer.recompute_group_size=9",
+                "layer_by_layer.prefetch_nvme_groups=true",
+                'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
+            },
+        ),
+    ],
+)
+def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case, options, expected):
+    output = tmp_path / "benchmark outputs"
+    env = {**os.environ, "PYTHON": sys.executable}
+    result = subprocess.run(
+        [
+            "bash",
+            str(IMPLEMENTATION / "run_tests.sh"),
+            "--case",
+            case,
+            "--output-dir",
+            str(output),
+            *options,
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    command = set(shlex.split(result.stderr))
+    assert expected <= command
+    assert {
+        "model.hf_model_id=Qwen/Qwen3.8-27B",
+        "layer_by_layer.cpu_optimizer=grace_adam",
+        "layer_by_layer.overlap_cpu_optimizer=true",
+        "layer_by_layer.weight_cast=online",
+        "layer_by_layer.gpu_optimizer_layers=1",
+        "layer_by_layer.gpu_optimizer_embedding=true",
+        "layer_by_layer.cuda_graph_level=2",
+        "model.cuda_graph_warmup_steps=3",
+    } <= command
+    assert "layer_by_layer.tiny=true" not in command
+    assert "profiling.use_nsys_profiler=true" not in command
+    assert not output.exists()
+
+
+@pytest.mark.unit
+def test_throughput_uses_complete_non_warmup_steps(tmp_path):
+    spec = importlib.util.spec_from_file_location("verify_case", IMPLEMENTATION / "verify_case.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    node = tmp_path / "node0"
+    node.mkdir()
+    (node / "train.log").write_text(
+        "".join(
+            f"iteration {step} / 6 | elapsed time per iteration (ms): {value}\n"
+            for step, value in enumerate([9000, 8500, 7000, 1000, 800, 1200], start=1)
+        )
+        + "LAYER_BY_LAYER_PEAK_RSS rank=0 bytes=123\n"
+    )
+    module._write_throughput(
+        node,
+        {
+            "seq_length": 4096,
+            "global_batch_size": 64,
+            "data_parallel_size": 4,
+            "train_iters": 6,
+            "cuda_graph_level": 0,
+        },
+    )
+    result = json.loads((node / "throughput.json").read_text())
+    assert result["step_ms"] == {"4": 1000, "5": 800, "6": 1200}
+    assert result["median_tokens_per_second"] == 262144
+    assert result["peak_rss_bytes_by_node_and_rank"] == {"node0": {"0": 123}}
+
+
+@pytest.mark.unit
 def test_nsys_uses_explicit_installation(tmp_path):
     fake = tmp_path / "nsys"
     fake.write_text("#!/usr/bin/env bash\nprintf '%s\\n' 'NVIDIA Nsight Systems version 2026.6.1.9'\n")
@@ -194,7 +284,8 @@ def test_cuda_graph_parity_resolves_and_requires_matched_eager_reference(tmp_pat
 
 
 @pytest.mark.unit
-def test_numbered_case_launches_with_installed_megatron(tmp_path):
+@pytest.mark.parametrize("case_name", ["01-gpu-reference", "27-cpu-offload-throughput"])
+def test_numbered_case_launches_with_installed_megatron(tmp_path, case_name):
     env_dir = tmp_path / "training-venv"
     venv.EnvBuilder(symlinks=True).create(env_dir)
     python = env_dir / "bin/python"
@@ -255,11 +346,12 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
     examples = tmp_path / "bridge/examples/scale-down/02-layer-by-layer"
     cases = examples / "02-implement"
     cases.mkdir(parents=True)
-    for script in (IMPLEMENTATION / "01-gpu-reference.sh", IMPLEMENTATION / "implementation_common.sh", LAUNCHER):
+    for script in (IMPLEMENTATION / f"{case_name}.sh", IMPLEMENTATION / "implementation_common.sh", LAUNCHER):
         shutil.copyfile(script, cases / script.name if script.parent == IMPLEMENTATION else examples / script.name)
     (examples / "sweep.py").symlink_to(LAYER_BY_LAYER / "sweep.py")
     (cases / "verify_case.py").symlink_to(IMPLEMENTATION / "verify_case.py")
 
+    steps = 5 if case_name == "27-cpu-offload-throughput" else 2
     metrics = {
         "schedule": "layer_by_layer",
         "parameter_backend": "megatron_fsdp",
@@ -267,7 +359,7 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         "fsdp_cpu_offload": [],
         "world_size": 4,
         "layers": 8,
-        "steps": 2,
+        "steps": steps,
         "loss": 7.0,
         "peak_allocated_bytes": 1024,
         "peak_reserved_bytes": 2048,
@@ -285,17 +377,38 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         "fsdp_nvme_optimizer_only": False,
         "fsdp_layer_by_layer_overlap_cpu_optimizer": False,
     }
+    if case_name == "27-cpu-offload-throughput":
+        metrics.update(
+            fsdp_cpu_offload=["weight", "gradient", "optimizer"],
+            fsdp_cpu_grad_accumulation=False,
+            fsdp_layer_by_layer_cpu_optimizer=True,
+            fsdp_layer_by_layer_overlap_cpu_optimizer=True,
+            clip_grad=0.0,
+            parameter_tier="cpu",
+            activation_tier="cpu",
+            optimizer_tier="cpu",
+            optimizer_backend="grace_adam",
+            weight_cast="online",
+            activation_policy="greedy",
+            gpu_optimizer_layers=1,
+            gpu_optimizer_embedding=True,
+            cuda_graph_level=2,
+            cuda_graph_warmup_steps=3,
+            cuda_graph_replay_steps=2,
+            cuda_graph_replays=32,
+        )
+    iterations = "".join(
+        f"iteration {step} / {steps} | elapsed time per iteration (ms): {3000.0 if step < steps else 1000.0}"
+        f" | lm loss: {steps + 7 - step}.0\n"
+        for step in range(1, steps + 1)
+    )
     env = {
         **os.environ,
         "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
         "VIRTUAL_ENV": str(env_dir),
         "LBL_TEST_PYTHON": str(python),
         "LBL_TEST_SCHEDULE": str(schedule),
-        "LBL_TEST_TRAIN_LOG": (
-            "iteration 1 / 2 | lm loss: 8.0\n"
-            "iteration 2 / 2 | lm loss: 7.0\n"
-            f"LAYER_BY_LAYER_RESULT {json.dumps(metrics)}\n"
-        ),
+        "LBL_TEST_TRAIN_LOG": f"{iterations}LAYER_BY_LAYER_RESULT {json.dumps(metrics)}\n",
     }
     env.pop("MEGATRON_LM_DIR", None)
     env.pop("PYTHON", None)
@@ -304,13 +417,13 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
     proc = subprocess.run(
         [
             "bash",
-            str(cases / "01-gpu-reference.sh"),
+            str(cases / f"{case_name}.sh"),
             "--output-dir",
             str(results),
             "--profile",
             "none",
             "--steps",
-            "2",
+            str(steps),
         ],
         env=env,
         capture_output=True,
@@ -318,11 +431,17 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         timeout=15,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    (result,) = (results / "01-gpu-reference").glob("model_*/node0")
+    (result,) = (results / case_name).glob("model_*/node0")
     assert (result / "case_passed").is_file()
     launch = json.loads((result / "launch.json").read_text())
     assert launch["megatron_core_version"] == "99.1"
     assert launch["python_executable"] == str(python)
+    if case_name == "27-cpu-offload-throughput":
+        assert launch["model"] == "Qwen/Qwen3.8-27B"
+        assert launch["cuda_graph_level"] == 2
+        throughput = json.loads((result / "throughput.json").read_text())
+        assert throughput["step_ms"] == {"5": 1000.0}
+        assert throughput["median_tokens_per_second"] == 262144
     assert (result / "megatron_lm_revision.txt").read_text().strip() == revision
     hashes = json.loads((result / "source_sha256.json").read_text())
     assert (

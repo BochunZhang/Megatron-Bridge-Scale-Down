@@ -998,6 +998,8 @@ class LayerByLayerRecipeConfig:
     """Recompute policy for decoder layers."""
     recompute_group_size: int = 1
     """Save one layer input per group in full recompute."""
+    prefetch_nvme_groups: bool = False
+    """Read the next native NVMe checkpoint group during the current group's backward."""
     weight_cast: Literal["offline", "online", "post_step"] = "offline"
     """Publish BF16 after the FP32 optimizer update or cast FP32 on GPU before all-gather."""
     copy_chunk_bytes: int = 4 * 1024**2
@@ -1011,6 +1013,10 @@ class LayerByLayerRecipeConfig:
     """AdamW backend for updates with CPU or NVMe optimizer state."""
     overlap_cpu_optimizer: bool = False
     """Start GraceAdam updates as the CPU main gradients become ready."""
+    gpu_optimizer_layers: int | None = None
+    """Keep this many decoder layers from the end of backward on the GPU with GraceAdam."""
+    gpu_optimizer_embedding: bool = False
+    """Keep the input embedding's optimizer and gradient on GPU with GraceAdam."""
     nvme_dir: str = "/tmp"
     cpu_threads: int = 32
     """CPU optimizer and PyTorch intra-op thread count per rank."""

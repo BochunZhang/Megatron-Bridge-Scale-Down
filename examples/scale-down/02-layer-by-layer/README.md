@@ -230,10 +230,10 @@ Set `--cuda-graph-level` in the capacity sweep, or set `layer_by_layer.cuda_grap
 | --- | --- | --- |
 | 0 | Eager | 0 |
 | 1 | Complete forward and backward, including the embedding and output head | 1 |
-| 2 | One forward graph and one recompute/backward graph per decoder layer | Twice the decoder depth |
+| 2 | One forward graph and one recompute/backward graph per decoder layer, with a reconstruction graph for each non-final layer in a checkpoint group | Three times the decoder depth minus the number of checkpoint groups |
 | 3 | One forward graph and one recompute/backward graph per decoder layer and microbatch | Twice the decoder depth times the microbatch count per rank |
 
-Use a fixed-shape, unpacked dense BF16 workload with full recompute, one layer per checkpoint, zero dropout and unfused weight gradients. The sweep defaults to five training steps with graphs enabled, including three warmup steps. Set `--steps` above `model.cuda_graph_warmup_steps` for replay validation. The sweep checks the replay count in addition to the existing training result checks.
+Use a fixed-shape, unpacked dense BF16 workload with full recompute, zero dropout and unfused weight gradients. Levels 1 and 3 use one layer per checkpoint. Level 2 also supports grouped checkpoints, including native NVMe group read-ahead. The sweep defaults to five training steps with graphs enabled, including three warmup steps. Set `--steps` above `model.cuda_graph_warmup_steps` for replay validation. The sweep checks the replay count in addition to the existing training result checks.
 
 Level 1 uses GPU gradients and a GPU optimizer, supports GPU or CPU weights, and uses direct DMA. It accepts CPU or NVMe activation offload with native or RDMA storage. The graph orders CPU I/O callbacks between D2H and H2D operations on pinned buffers, so the corresponding GPU work waits for those callbacks. Disable host loss and gradient checks for the full-iteration capture. Levels 2 and 3 keep CPU/NVMe optimizer and parameter storage in the FSDP runtime. An activation writer waits for D2H completion, while the compute stream waits on H2D events for the activations it consumes.
 

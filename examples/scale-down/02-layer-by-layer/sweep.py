@@ -279,6 +279,13 @@ def _arguments() -> argparse.Namespace:
         parser.error("--nsys-version must have format YEAR.MINOR.PATCH")
     if any("=" not in override or not override.split("=", 1)[0] for override in args.override):
         parser.error("--override expects KEY=VALUE")
+    overrides = dict(value.split("=", 1) for value in args.override)
+    try:
+        args.recompute_group_size = _positive(overrides.get("layer_by_layer.recompute_group_size", "1"))
+    except (ValueError, argparse.ArgumentTypeError):
+        parser.error("layer_by_layer.recompute_group_size must be a positive integer")
+    if args.recompute_group_size > 1 and args.cuda_graph_level in (1, 3):
+        parser.error("Grouped checkpoints support eager or CUDA Graph level 2")
     args.optimizer_backend = None if args.optimizer_tier == "gpu" else args.cpu_optimizer
     if args.overlap_cpu_optimizer and (args.parameter_tier == "gpu" or args.optimizer_backend != "grace_adam"):
         parser.error(
@@ -347,6 +354,8 @@ def _nsys_launcher(*args: str) -> bytes:
 
 def _profile_report(args: argparse.Namespace, layers: int, results: Path) -> Path:
     model = "qwen35_tiny" if args.tiny else "qwen35_27b"
+    if not args.tiny and "model.hf_model_id=Qwen/Qwen3.8-27B" in getattr(args, "override", ()):
+        model = "qwen38_27b"
     if args.expert_config:
         model = (
             f"qwen35_35b_a3b{'_tiny' if args.tiny else ''}"
@@ -510,6 +519,7 @@ def _read_result(
     expert_config: dict[str, int | str],
     cuda_graph_level: int = 0,
     microbatches: int = 1,
+    recompute_group_size: int = 1,
 ) -> dict:
     result = {
         "layers": layers,
@@ -552,7 +562,9 @@ def _read_result(
     replay_steps = metrics.get("cuda_graph_replay_steps", 0)
     replays = metrics.get("cuda_graph_replays", 0)
     warmup_steps = metrics.get("cuda_graph_warmup_steps", 0)
-    expected_replays = {0: 0, 1: 1, 2: 2 * layers, 3: 2 * layers * microbatches}[cuda_graph_level]
+    groups = (layers + recompute_group_size - 1) // recompute_group_size
+    # L2 captures one extra forward pass for each non-final layer in a checkpoint group.
+    expected_replays = {0: 0, 1: 1, 2: 3 * layers - groups, 3: 2 * layers * microbatches}[cuda_graph_level]
     valid_replays = (
         type(replay_steps) is int
         and type(replays) is int
@@ -587,6 +599,7 @@ def _read_result(
         and metrics.get("layers") == layers
         and metrics.get("steps") == steps
         and metrics.get("cuda_graph_level", 0) == cuda_graph_level
+        and metrics.get("recompute_group_size", 1) == recompute_group_size
         and valid_replays
         and metrics.get("parameter_tier") == parameter_tier
         and metrics.get("activation_tier") == activation_tier
@@ -652,8 +665,10 @@ def _write_launch(
     nsys_version: str | None,
     source_metadata: dict[str, str | None],
 ) -> None:
+    model = "Qwen/Qwen3.5-35B-A3B-Base" if args.expert_config else "Qwen/Qwen3.5-27B"
+    overrides = dict(value.split("=", 1) for value in args.override)
     launch = {
-        "model": "Qwen/Qwen3.5-35B-A3B-Base" if args.expert_config else "Qwen/Qwen3.5-27B",
+        "model": overrides.get("model.hf_model_id", model),
         "recipe": _EXPERT_RECIPE if args.expert_config else _DENSE_RECIPE,
         "model_type": args.model_type,
         **args.expert_config,
@@ -688,6 +703,7 @@ def _write_launch(
         "optimizer_backend": args.optimizer_backend,
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "recipe_overrides": args.override,
+        "recompute_group_size": args.recompute_group_size,
         "cpu_threads": args.cpu_threads if args.optimizer_backend is not None else None,
         "nvme_path": str(nvme_dir) if nvme_dir is not None else None,
         "profile": args.profile,
@@ -766,6 +782,7 @@ def _collect_case(args: argparse.Namespace, layers: int, results: Path, log_path
         expert_config=args.expert_config,
         cuda_graph_level=args.cuda_graph_level,
         microbatches=args.microbatches,
+        recompute_group_size=args.recompute_group_size,
     )
     if args.profile == "nsys" and case["status"] in ("passed", "worker_completed"):
         report = _profile_report(args, layers, results)
@@ -829,6 +846,7 @@ def _prepare_case(
         "optimizer_backend": args.optimizer_backend,
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "cuda_graph_level": args.cuda_graph_level,
+        "recompute_group_size": args.recompute_group_size,
         "profile": args.profile,
         "worker_overrides": worker_overrides,
         "nsys_version": nsys_version,
@@ -849,6 +867,7 @@ def _finish_case(state_dir: Path, returncode: int) -> int:
     state.setdefault("expert_config", {})
     state.setdefault("cuda_graph_level", 0)
     state.setdefault("microbatches", 1)
+    state.setdefault("recompute_group_size", 1)
     args = argparse.Namespace(single_case_layout=True, **state)
     results = Path(args.results)
     case = _collect_case(args, args.layers, results, results / "train.log", returncode)

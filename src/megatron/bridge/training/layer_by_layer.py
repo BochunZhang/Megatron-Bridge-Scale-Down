@@ -17,6 +17,8 @@
 import json
 import logging
 import math
+import resource
+import sys
 from typing import Literal
 
 import torch
@@ -79,6 +81,13 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         offload.recompute_group_size == 1 or (offload.recompute == "full" and offload.recompute_group_size > 1)
     ):
         raise ValueError("Grouped layer-by-layer recompute requires full recompute and a positive group size.")
+    if offload.prefetch_nvme_groups and (
+        not nvme_activations
+        or offload.activation_nvme_backend != "native"
+        or offload.recompute_group_size <= 1
+        or graph_level not in (0, 2)
+    ):
+        raise ValueError("Checkpoint group read-ahead requires grouped recompute with native NVMe and Graph L0 or L2.")
     offload.weight_cast = _canonical_weight_cast(offload.weight_cast)
     if offload.weight_cast not in ("offline", "online") or offload.copy_chunk_bytes < 0:
         raise ValueError("Layer-by-layer requires a valid cast policy and non-negative copy chunk size.")
@@ -146,12 +155,12 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
             or model.gradient_accumulation_fusion
             or model.delay_wgrad_compute
             or offload.recompute != "full"
-            or offload.recompute_group_size != 1
+            or (offload.recompute_group_size != 1 and graph_level != 2)
             or model.recompute_granularity is not None
         ):
             raise ValueError(
                 "Layer-by-layer CUDA graphs require dense layers without dropout or fused/delayed wgrad "
-                "and full recompute with one layer per checkpoint."
+                "and full recompute. Grouped checkpoints require level 2."
             )
         if graph_level == 1:
             if offload.optimizer_tier != "gpu" or offload.weight_cast != "offline":
@@ -195,6 +204,23 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         ddp.fsdp_layer_by_layer_cpu_optimizer = layerwise_grace_adam
     elif layerwise_grace_adam:
         raise ValueError("Layer-by-layer GraceAdam requires the updated Megatron-FSDP layer-by-layer backend.")
+    if offload.gpu_optimizer_layers is not None or offload.gpu_optimizer_embedding:
+        if (
+            not layerwise_grace_adam
+            or not hasattr(ddp, "fsdp_layer_by_layer_gpu_optimizer_layers")
+            or not hasattr(ddp, "fsdp_layer_by_layer_gpu_optimizer_embedding")
+        ):
+            raise ValueError(
+                "GPU placement of the backward tail requires the updated layer-by-layer GraceAdam backend."
+            )
+        if offload.gpu_optimizer_layers is not None:
+            if (
+                type(offload.gpu_optimizer_layers) is not int
+                or not 0 <= offload.gpu_optimizer_layers <= model.num_layers
+            ):
+                raise ValueError("GPU optimizer layer count must be between zero and the decoder depth.")
+            ddp.fsdp_layer_by_layer_gpu_optimizer_layers = offload.gpu_optimizer_layers
+        ddp.fsdp_layer_by_layer_gpu_optimizer_embedding = offload.gpu_optimizer_embedding
     if offload.overlap_cpu_optimizer:
         if not layerwise_grace_adam or offload.parameter_tier == "gpu":
             raise ValueError("Layer-by-layer optimizer overlap requires CPU or NVMe weights and GraceAdam.")
@@ -292,6 +318,7 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         ("layer_by_layer_activation_policy", offload.activation_policy, "lazy"),
         ("layer_by_layer_recompute", offload.recompute, "full"),
         ("layer_by_layer_recompute_group_size", offload.recompute_group_size, 1),
+        ("layer_by_layer_prefetch_nvme_groups", offload.prefetch_nvme_groups, False),
     ):
         if hasattr(model, name):
             setattr(model, name, value)
@@ -348,6 +375,10 @@ def log_layer_by_layer_result(
         device=torch.device("cuda", device),
     )
     dist.all_reduce(peaks, op=dist.ReduceOp.MAX)
+    if offload.gpu_optimizer_layers is not None:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_rss_bytes = rss if sys.platform == "darwin" else rss * 1024
+        logger.info("LAYER_BY_LAYER_PEAK_RSS rank=%d bytes=%d", dist.get_rank(), peak_rss_bytes)
     if dist.get_rank() != 0:
         return
     allocated, reserved = peaks.tolist()
@@ -377,6 +408,9 @@ def log_layer_by_layer_result(
                 "recompute": getattr(config.model, "layer_by_layer_recompute", "full"),
                 "recompute_modules": config.model.recompute_modules,
                 "recompute_group_size": getattr(config.model, "layer_by_layer_recompute_group_size", 1),
+                "prefetch_nvme_groups": getattr(config.model, "layer_by_layer_prefetch_nvme_groups", False),
+                "gpu_optimizer_layers": getattr(config.ddp, "fsdp_layer_by_layer_gpu_optimizer_layers", 1),
+                "gpu_optimizer_embedding": getattr(config.ddp, "fsdp_layer_by_layer_gpu_optimizer_embedding", False),
                 "weight_cast": _canonical_weight_cast(
                     getattr(config.ddp, "fsdp_layer_by_layer_weight_cast", "offline")
                 ),

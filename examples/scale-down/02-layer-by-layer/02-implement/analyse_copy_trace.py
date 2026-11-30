@@ -71,7 +71,7 @@ def _check_weight_cast(db, mode):
         raise ValueError(f"found an unexpected {opposite} cast NVTX range")
 
 
-def _analyze(db, path, chunk_bytes, required=()):
+def _analyze(db, path, chunk_bytes, required=(), *, shared_h2d=False):
     totals = defaultdict(lambda: [0, 0, 0, 0])
     lanes = defaultdict(set)
     for pid, device, stream, label, start, end, size in _read(db, "CUPTI_ACTIVITY_KIND_MEMCPY", "event.bytes"):
@@ -84,6 +84,11 @@ def _analyze(db, path, chunk_bytes, required=()):
         lanes[pid, device, stream].add(prefix)
     if not totals:
         raise ValueError("no priority copy ranges with correlated memcpy activity")
+    if shared_h2d:
+        weight_streams = {lane for lane, labels in lanes.items() if "fsdp.weight.prefetch_h2d " in labels}
+        activation_streams = {lane for lane, labels in lanes.items() if "activation.reload." in labels}
+        if not weight_streams or not weight_streams <= activation_streams:
+            raise ValueError("parameter prefetch and activation reload did not share the priority H2D stream")
     unexpected = list(_read(db, "CUPTI_ACTIVITY_KIND_KERNEL", "0"))
     if unexpected:
         raise ValueError(f"found {len(unexpected)} GPU kernels launched inside the copy submission ranges")
@@ -124,11 +129,12 @@ def main():
     parser.add_argument("--chunk-bytes", type=int, default=4 * 1024**2)
     parser.add_argument("--require", choices=[prefix.rstrip(" .") for prefix in _COPY_PREFIXES], action="append")
     parser.add_argument("--weight-cast", choices=("offline", "online"))
+    parser.add_argument("--shared-h2d", action="store_true", help="check that weight prefetch shares activation H2D")
     args = parser.parse_args()
     output = args.output or args.sqlite.with_suffix(".copy.csv")
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            found = _analyze(db, output, args.chunk_bytes, args.require or ())
+            found = _analyze(db, output, args.chunk_bytes, args.require or (), shared_h2d=args.shared_h2d)
             if args.weight_cast:
                 _check_weight_cast(db, args.weight_cast)
         missing = set(args.require or ()) - found

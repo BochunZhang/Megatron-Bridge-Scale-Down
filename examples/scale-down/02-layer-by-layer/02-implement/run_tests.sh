@@ -12,6 +12,7 @@ Usage: run_tests.sh [--case NN|NAME ...] [OPTIONS]
 Run numbered cases in order, including the references they need. Completed
 result directories are reused. Failures are saved with a Hong Kong timestamp.
 Each case defaults to 8 layers, 4096 tokens and 10 optimizer steps.
+The full-width throughput cases 27 and 28 run only when selected explicitly.
 
   --case NN|NAME          Select a case by number or name; repeat to select more
   --list                  Show numbered cases and storage requirements
@@ -77,7 +78,7 @@ for script in "${scripts[@]}"; do
     name="${script##*/}"
     names+=("${name%.sh}")
     requirement="$(bash "$script" --requirement)" || fail "Cannot read storage requirement for $name"
-    case "$requirement" in base|nvme|rdma) ;; *) fail "Invalid storage requirement for $name";; esac
+    case "$requirement" in base|nvme|rdma|benchmark) ;; *) fail "Invalid storage requirement for $name";; esac
     requirements+=("$requirement")
     selected+=(false)
 done
@@ -137,11 +138,15 @@ else
 fi
 
 rdma_count=0
+benchmark_index=""
+selected_count=0
 for ((index=0; index < ${#names[@]}; index++)); do
     if [[ "${selected[index]}" != true ]]; then
         continue
     fi
+    selected_count=$((selected_count + 1))
     case "${requirements[index]}" in
+        benchmark) benchmark_index="$index";;
         nvme) [[ -n "$local_nvme" ]] || fail "${names[index]} requires --nvme-dir or NVME_PATH";;
         rdma)
             [[ "$local_rdma" == true || "$external_rdma" == true ]] ||
@@ -151,14 +156,15 @@ for ((index=0; index < ${#names[@]}; index++)); do
     if ! target="$(bash "${scripts[index]}" --print-result-dir ${forwarded[@]+"${forwarded[@]}"})"; then
         fail "Cannot resolve a result directory for ${names[index]}"
     fi
-    [[ "$target" == /*/"${names[index]}"/model_*/node0 && "$target" != *$'\n'* ]] ||
+    [[ "$target" == /*/"${names[index]}"/model_*/node[0-9]* && "$target" != *$'\n'* ]] ||
         fail "Invalid result directory for ${names[index]}: $target"
+    [[ "${requirements[index]}" == benchmark || "$target" == */node0 ]] ||
+        fail "Single-node case ${names[index]} must write to node0."
     targets[index]="$target"
 done
 if [[ "$external_rdma" == true ]] && (( rdma_count != 1 )); then
     fail "--rdma-rendezvous serves exactly one selected RDMA case"
 fi
-
 if [[ "$dry_run" == true ]]; then
     for ((index=0; index < ${#names[@]}; index++)); do
         if [[ "${selected[index]}" == true ]]; then
@@ -167,6 +173,12 @@ if [[ "$dry_run" == true ]]; then
         fi
     done
     exit 0
+fi
+if [[ -n "$benchmark_index" ]]; then
+    (( selected_count == 1 )) || fail "Run one throughput case at a time on its requested topology."
+    # Every tray must enter the same fresh rendezvous. Per-case caching and
+    # moving the common model directory would race with sibling trays.
+    exec bash "${scripts[benchmark_index]}" ${forwarded[@]+"${forwarded[@]}"}
 fi
 
 completed() {

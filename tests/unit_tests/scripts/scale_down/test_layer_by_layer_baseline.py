@@ -38,9 +38,11 @@ def test_sweep_passes_cuda_graph_level(level: int) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("level", "count"), [(1, 7), (2, 112), (3, 448)])
+@pytest.mark.parametrize(("level", "group_size", "count"), [(1, 1, 7), (2, 1, 112), (2, 3, 147), (3, 1, 448)])
 @pytest.mark.parametrize("valid", [True, False])
-def test_sweep_requires_actual_graph_replays(tmp_path: Path, level: int, count: int, valid: bool) -> None:
+def test_sweep_requires_actual_graph_replays(
+    tmp_path: Path, level: int, group_size: int, count: int, valid: bool
+) -> None:
     verify_baseline_result(
         tmp_path,
         "gpu",
@@ -48,11 +50,13 @@ def test_sweep_requires_actual_graph_replays(tmp_path: Path, level: int, count: 
         {
             "cuda_graph_level": level,
             "cuda_graph_warmup_steps": 3,
-            "cuda_graph_replay_steps": 7 if valid else 0,
-            "cuda_graph_replays": count if valid else 0,
+            "cuda_graph_replay_steps": 7,
+            "cuda_graph_replays": count if valid else count - 7,
+            "recompute_group_size": group_size,
         },
         "passed" if valid else "invalid_result",
         launch_cuda_graph_level=level,
+        launch_recompute_group_size=group_size,
     )
 
 
@@ -659,6 +663,7 @@ def verify_baseline_result(
     launch_activation_nvme_backend: str | None = None,
     launch_expert_config: dict | None = None,
     launch_cuda_graph_level: int = 0,
+    launch_recompute_group_size: int = 1,
 ) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -680,6 +685,7 @@ def verify_baseline_result(
         "optimizer_backend": cpu_optimizer,
         "profile": "none",
         "nsys_version": None,
+        "recompute_group_size": launch_recompute_group_size,
         "worker_overrides": {"GLOO_SOCKET_IFNAME": "eth0", "NCCL_SOCKET_IFNAME": "=eth0"},
     }
     if launch_overlap is not None:

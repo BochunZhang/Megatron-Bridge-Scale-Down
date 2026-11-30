@@ -9,10 +9,13 @@ import math
 import re
 import sys
 from pathlib import Path
+from statistics import median
 
 
 _LOG = logging.getLogger(__name__)
 _LOSS = re.compile(r"iteration\s+(\d+)\s*/[^\r\n]*?\blm loss:\s*([\d.eE+-]+)")
+_TIMING = re.compile(r"iteration\s+(\d+)\s*/[^\r\n]*?elapsed time per iteration \(ms\):\s*([\d.eE+-]+)")
+_HOST_PEAK = re.compile(r"LAYER_BY_LAYER_PEAK_RSS rank=(\d+) bytes=(\d+)")
 _PREFIX = "LAYER_BY_LAYER_RESULT "
 _POLICIES = {
     "activation_policy": "lazy",
@@ -21,6 +24,11 @@ _POLICIES = {
     "weight_cast": "offline",
     "copy_chunk_bytes": 4 * 1024**2,
     "fsdp_nvme_backend": "native",
+}
+_EXPLICIT_POLICIES = {
+    "gpu_optimizer_layers": int,
+    "gpu_optimizer_embedding": lambda value: {"true": True, "false": False}[value],
+    "prefetch_nvme_groups": lambda value: {"true": True, "false": False}[value],
 }
 _GEOMETRY = (
     "model_type",
@@ -56,6 +64,8 @@ def _expected_policies(launch):
             policy = key.removeprefix("layer_by_layer.")
             if policy in _POLICIES:
                 policies[policy] = int(value) if isinstance(_POLICIES[policy], int) else value
+            elif policy in _EXPLICIT_POLICIES:
+                policies[policy] = _EXPLICIT_POLICIES[policy](value)
         elif key == "model.recompute_modules":
             policies["recompute_modules"] = [name.strip() for name in value.strip("[]").split(",")]
     if policies["weight_cast"] == "post_step":
@@ -86,6 +96,40 @@ def _launch(case):
     return json.loads((case / "launch.json").read_text(encoding="utf-8"))
 
 
+def _write_throughput(case: Path, launch: dict) -> None:
+    log = (case / "train.log").read_text(encoding="utf-8")
+    timings = [(int(step), float(ms)) for step, ms in _TIMING.findall(log)]
+    steps = launch["train_iters"]
+    if [step for step, _ in timings] != list(range(1, steps + 1)) or any(
+        not math.isfinite(ms) or ms <= 0 for _, ms in timings
+    ):
+        raise ValueError("Expected one positive training time per iteration.")
+    warmup = 4 if launch["cuda_graph_level"] else min(3, steps - 1)
+    measured = timings[warmup:]
+    tokens = launch["global_batch_size"] * launch["seq_length"]
+    median_ms = median(ms for _, ms in measured)
+    throughput = tokens * 1000 / median_ms
+    rank_peaks = {}
+    for log_path in sorted(case.parent.glob("node*/train.log")):
+        peaks = _HOST_PEAK.findall(log_path.read_text(encoding="utf-8"))
+        if peaks:
+            rank_peaks[log_path.parent.name] = {rank: int(size) for rank, size in peaks}
+    evidence = {
+        "samples_per_rank": launch["global_batch_size"] // launch["data_parallel_size"],
+        "global_batch_size": launch["global_batch_size"],
+        "tokens_per_step": tokens,
+        "warmup_steps": warmup,
+        "step_ms": dict(measured),
+        "median_step_ms": median_ms,
+        "median_tokens_per_second": throughput,
+        "median_tokens_per_second_per_gpu": throughput / launch["data_parallel_size"],
+        "best_step_tokens_per_second": tokens * 1000 / min(ms for _, ms in measured),
+        "peak_rss_bytes_by_node_and_rank": rank_peaks,
+    }
+    (case / "throughput.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    _LOG.info("Steady-state median %.2f ms/step, %.0f tokens/s", median_ms, throughput)
+
+
 def main():
     """Check configuration and write parity evidence on success."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -95,6 +139,7 @@ def main():
     parser.add_argument("--reference-dir", type=Path, help="resolved reference result directory")
     parser.add_argument("--loss-atol", type=float, required=True)
     parser.add_argument("--loss-rtol", type=float, required=True)
+    parser.add_argument("--measure-throughput", action="store_true")
     args = parser.parse_args()
     try:
         if any(not math.isfinite(value) or value < 0 for value in (args.loss_atol, args.loss_rtol)):
@@ -131,6 +176,10 @@ def main():
             "reference_losses": paired_losses,
         }
         (args.case / "parity.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        if args.measure_throughput:
+            if launch["profile"] != "none":
+                raise ValueError("Throughput requires a run without profiling.")
+            _write_throughput(args.case, launch)
     except (OSError, KeyError, ValueError) as error:
         _LOG.error("%s", error)
         return 1

@@ -16,6 +16,8 @@ esac
 
 layers=8 steps=10 seq_length=4096 microbatches=4 micro_batch_size=1 profile=nsys
 model_type=dense num_experts=16
+activation_tier=gpu
+cpu_threads=32
 graph_level=0
 profile_start="" profile_end=""
 loss_atol=0.002 loss_rtol=0.001
@@ -25,6 +27,8 @@ nvme_dir="${NVME_PATH:-}"
 with_rdma=false rdma_rendezvous="" host_bytes=200000000000 hbm_bytes=auto
 dry_run=false print_result_dir=false full_size=false deterministic=false
 verify_copy=false verify_cast="" chunk_bytes=4194304
+nnodes=1 node_rank="" master_addr="" master_port=""
+gpu_optimizer_layers=1 gpu_optimizer_embedding=true recompute_group_size=1 sample_multiplier=1
 user_options=false
 args=()
 
@@ -35,14 +39,21 @@ while (( $# )); do
         --) user_options=true; shift;;
         --parameter-tier|--activation-tier|--optimizer-tier|--cpu-optimizer|--cpu-threads|\
         --model-type|--num-experts|--activation-nvme-backend|--learning-rate|--cuda-graph-level|--override)
-            [[ "${user_options}" == false ]] || fail "$1 is fixed by the numbered case."
+            if [[ "${user_options}" == true ]]; then
+                case "${requirement}:$1" in
+                    benchmark:--cpu-threads|benchmark:--cuda-graph-level) ;;
+                    *) fail "$1 is fixed by the numbered case.";;
+                esac
+            fi
             [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
             case "$1" in
+                --activation-tier) activation_tier="$2";;
+                --cpu-threads) cpu_threads="$2";;
                 --model-type) model_type="$2";;
                 --num-experts) num_experts="$2";;
                 --cuda-graph-level)
                     [[ "$2" =~ ^[0-3]$ ]] || fail "--cuda-graph-level must be 0, 1, 2 or 3."
-                    graph_level="$2";;
+                    graph_level="$2"; shift 2; continue;;
                 --override)
                     case "$2" in
                         layer_by_layer.copy_chunk_bytes=*) chunk_bytes="${2#*=}";;
@@ -76,6 +87,26 @@ while (( $# )); do
                     verify_cast="$2";;
             esac
             shift 2;;
+        --nnodes|--node-rank|--master-addr|--master-port|--gpu-optimizer-layers|\
+        --recompute-group-size|--sample-multiplier|--copy-chunk-bytes)
+            [[ "${requirement}" == benchmark ]] || fail "$1 requires an offload benchmark."
+            [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
+            case "$1" in
+                --nnodes)
+                    [[ "${user_options}" == false ]] || fail "$1 is fixed by the benchmark."
+                    nnodes="$2";;
+                --node-rank) node_rank="$2";;
+                --master-addr) master_addr="$2";;
+                --master-port) master_port="$2";;
+                --gpu-optimizer-layers) gpu_optimizer_layers="$2";;
+                --recompute-group-size) recompute_group_size="$2";;
+                --sample-multiplier) sample_multiplier="$2";;
+                --copy-chunk-bytes) chunk_bytes="$2";;
+            esac
+            shift 2;;
+        --cpu-optimizer-embedding)
+            [[ "${requirement}" == benchmark ]] || fail "$1 requires an offload benchmark."
+            gpu_optimizer_embedding=false; shift;;
         --overlap-cpu-optimizer)
             [[ "${user_options}" == false ]] || fail "$1 is fixed by the numbered case."
             args+=("$1"); shift;;
@@ -88,6 +119,16 @@ while (( $# )); do
         --dry-run) dry_run=true; shift;;
         --print-result-dir) print_result_dir=true; shift;;
         -h|--help)
+            if [[ "${requirement}" == benchmark ]]; then
+                printf '%s\n' 'Full-width offload benchmark. Options include --layers, --microbatches,' \
+                    '--gpu-optimizer-layers, --cpu-optimizer-embedding, --copy-chunk-bytes,' \
+                    '--cpu-threads, --train-iters, --profile, --output-dir and --megatron-lm.' \
+                    'CUDA Graph defaults to level 2. Use --cuda-graph-level 0 for eager.' \
+                    'Level 3 requires one layer per checkpoint.' \
+                    'The NVMe case also accepts --recompute-group-size, --sample-multiplier,' \
+                    '--node-rank, --master-addr and --master-port.'
+                exit 0
+            fi
             printf 'Run %s with 8 layers, 4096 tokens, and 10 optimizer steps by default.\n' "${case_name}"
             printf '%s\n' 'Nsight Systems 2026.6.1 captures step 7 (zero-based) by default.'
             printf '%s\n' 'Use --profile none for loss-only validation. Run run_tests.sh --help for the shared options.'
@@ -101,6 +142,47 @@ for value in "${layers}" "${steps}" "${seq_length}" "${microbatches}" "${micro_b
 done
 (( layers >= 3 && steps >= 2 && microbatches >= 2 )) || fail "Use at least 3 layers, 2 steps and 2 microbatches."
 (( graph_level == 0 || steps >= 5 )) || fail "Graph cases require at least 5 steps for warmup and repeated replay."
+args+=(--cuda-graph-level "${graph_level}")
+world_size=4
+if [[ "${requirement}" == benchmark ]]; then
+    for value in "${nnodes}" "${recompute_group_size}" "${sample_multiplier}" "${chunk_bytes}" "${cpu_threads}"; do
+        [[ "${value}" =~ ^[1-9][0-9]*$ ]] || fail "Benchmark group, sample, copy and thread counts must be positive."
+    done
+    [[ "${gpu_optimizer_layers}" =~ ^(0|[1-9][0-9]*)$ ]] && (( gpu_optimizer_layers <= layers )) ||
+        fail "--gpu-optimizer-layers must be between zero and the decoder depth."
+    (( chunk_bytes >= 4 )) || fail "Copy chunks must fit an FP32 element."
+    (( recompute_group_size <= layers )) || fail "--recompute-group-size cannot exceed the decoder depth."
+    if [[ "${activation_tier}" == nvme ]] && (( recompute_group_size < 2 )); then
+        fail "The NVMe benchmark requires at least two layers per checkpoint group."
+    fi
+    if (( graph_level > 0 )); then
+        (( graph_level == 2 || (graph_level == 3 && recompute_group_size == 1) )) ||
+            fail "CPU optimizer benchmarks support Graph L2, or L3 with one layer per checkpoint."
+        args+=(--override model.cuda_graph_warmup_steps=3)
+    fi
+    if (( nnodes > 1 )); then
+        node_rank="${node_rank:-${NODE_RANK:-${RANK:-}}}"
+        master_addr="${master_addr:-${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}}"
+        master_port="${master_port:-${MASTER_PORT:-29500}}"
+        if [[ "${dry_run}" == true || "${print_result_dir}" == true ]]; then
+            node_rank="${node_rank:-0}"
+            master_addr="${master_addr:-<rank0-host>}"
+        fi
+        [[ "${node_rank}" =~ ^(0|[1-9][0-9]*)$ ]] && (( node_rank < nnodes )) ||
+            fail "Set --node-rank or NODE_RANK between 0 and $((nnodes - 1))."
+        [[ -n "${master_addr}" ]] || fail "Set --master-addr or MASTER_ADDR to the address of node 0."
+        world_size="${nnodes}"
+        args+=(--nnodes "${nnodes}" --gpu-per-node 4 --use-gpu-per-node 1
+            --node-rank "${node_rank}" --master-addr "${master_addr}" --master-port "${master_port}")
+    elif [[ -n "${node_rank}${master_addr}${master_port}" ]]; then
+        fail "Rendezvous options require multiple nodes."
+    fi
+    microbatches=$((microbatches * sample_multiplier))
+    args+=(--override "layer_by_layer.gpu_optimizer_layers=${gpu_optimizer_layers}"
+        --override "layer_by_layer.gpu_optimizer_embedding=${gpu_optimizer_embedding}"
+        --override "layer_by_layer.recompute_group_size=${recompute_group_size}"
+        --override "layer_by_layer.copy_chunk_bytes=${chunk_bytes}")
+fi
 for value in "${loss_atol}" "${loss_rtol}"; do
     [[ "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] || fail "Invalid loss tolerance: ${value}"
 done
@@ -122,13 +204,20 @@ case "${model_type}" in
     expert) model=35b_a3b; expert_tag="-experts_${num_experts}"; ep=4;;
     *) fail "--model-type must be dense or expert";;
 esac
-gbs=$((micro_batch_size * microbatches * 4))
+if [[ "${requirement}" == benchmark ]]; then
+    model=qwen38-27b
+fi
+gbs=$((micro_batch_size * microbatches * world_size))
 graph_tag=off
 if (( graph_level > 0 )); then
     graph_tag="level${graph_level}"
 fi
 model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_${graph_tag}"
-model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_4-iters_${steps}"
+model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_${world_size}-iters_${steps}"
+if [[ "${requirement}" == benchmark ]]; then
+    model_name+="-nodes_${nnodes}-gpufirst_${gpu_optimizer_layers}-gpuemb_${gpu_optimizer_embedding}"
+    model_name+="-group_${recompute_group_size}-chunk_${chunk_bytes}-threads_${cpu_threads}"
+fi
 model_name+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
 if [[ "${deterministic}" == true ]]; then
     model_name+="-deterministic"
@@ -149,7 +238,7 @@ esac
 
 [[ "${output_dir}" == /* ]] || output_dir="${PWD}/${output_dir}"
 result_parent="${output_dir%/}"
-result_dir="${result_parent}/${case_name}/${model_name}/node0"
+result_dir="${result_parent}/${case_name}/${model_name}/node${node_rank:-0}"
 if [[ "${print_result_dir}" == true ]]; then
     printf '%s\n' "${result_dir}"
     exit 0
@@ -170,6 +259,10 @@ command=(bash "${launcher}" --single-case-layout --implementation-case --results
 prefix=()
 case "${requirement}" in
     base) ;;
+    benchmark)
+        if [[ "${activation_tier}" == nvme ]]; then
+            command+=(--nvme-dir "${nvme_dir:-/tmp}")
+        fi;;
     nvme)
         [[ -n "${nvme_dir}" ]] || fail "Set NVME_PATH or pass --nvme-dir for ${case_name}."
         command+=(--nvme-dir "${nvme_dir}");;
@@ -208,6 +301,12 @@ fi
 
 # Under Bash 3, an empty array expanded with nounset requires the + form.
 "${prefix[@]+"${prefix[@]}"}" "${command[@]}"
+if [[ "${requirement}" == benchmark ]]; then
+    grep -qx 'status=0' "${result_dir}/run_info.txt" || fail "Training failed. See ${result_dir}."
+    if [[ "${profile}" == none && "${node_rank:-0}" == 0 ]]; then
+        verify_args+=(--measure-throughput)
+    fi
+fi
 if [[ "${profile}" == nsys && ( "${verify_copy}" == true || -n "${verify_cast}" ) ]]; then
     nsys_bin="$(bash "${launcher}" --nsys-binary 2026.6.1)"
     reports=("${result_dir}"/*.nsys-rep)
@@ -218,11 +317,15 @@ if [[ "${profile}" == nsys && ( "${verify_copy}" == true || -n "${verify_cast}" 
         trace_args+=(--require activation.offload.dx --require activation.reload.dy
             --require fsdp.cpu_grad.d2h --require fsdp.weight.prefetch_h2d)
     fi
+    if [[ "${requirement}" == benchmark ]]; then
+        trace_args+=(--require activation.reload --require fsdp.weight.prefetch_h2d --shared-h2d)
+    fi
     if [[ -n "${verify_cast}" ]]; then
         trace_args+=(--weight-cast "${verify_cast}")
     fi
     "${python_command[@]}" "${script_dir}/analyse_copy_trace.py" "${result_dir}/trace.sqlite" "${trace_args[@]}"
 fi
+[[ "${node_rank:-0}" == 0 ]] || exit 0
 "${python_command[@]}" "${script_dir}/verify_case.py" "${result_dir}" \
     "${verify_args[@]}"
 : > "${result_dir}/case_passed"
