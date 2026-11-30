@@ -1,15 +1,15 @@
-# GB200：用 NCCL 2.32.3 源码编译 torch 2.13.0 + torchvision 0.28.0
+# 用 NCCL 2.32.3 源码编译 torch 2.13.0 + torchvision 0.28.0
 
-[install-torch-2.13.0-nccl-2.32.3.sh](install-torch-2.13.0-nccl-2.32.3.sh) 按官方 aarch64 cu13 wheel 的编译选项
+[install-torch-2.13.0-nccl-2.32.3.sh](install-torch-2.13.0-nccl-2.32.3.sh) 使用主机架构对应的官方 cu13 wheel 编译选项，
 从源码编 torch 2.13.0 和 torchvision 0.28.0，NCCL **动态链接**到
-[install-nccl-2.32.3.sh](install-nccl-2.32.3.sh) 编出来的 `nccl/nccl-2.32.3/build`，只编 GB200（sm_100）。
+[install-nccl-2.32.3.sh](install-nccl-2.32.3.sh) 的产物。两个脚本默认编译 `sm_100`（GB200）。H20 使用 `--arch sm_90`。
 
 官方 torch 2.13.0 编译时用的是 NCCL 2.29.7（`nvidia-nccl-cu13==2.29.7`），运行时也加载这份。编完后 torch 的
 编译期和运行期 NCCL 都是 2.32.3，并且进程里只有这一份 `libnccl`。
 
 ## 安装依赖
 
-在 GB200 节点（Linux aarch64）上运行。下面分成**需要自己装的**和**脚本自动装的**两类。
+脚本支持 Linux `aarch64` 和 `x86_64`。下面分成**需要自己装的**和**脚本自动装的**两类。
 
 ### 需要自己装的
 
@@ -59,7 +59,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh      # 装到 ~/.local/bin
 pipx install uv
 ```
 
-**NCCL 2.32.3**：用 [install-nccl-2.32.3.sh](install-nccl-2.32.3.sh) 编到 `nccl/nccl-2.32.3/build`，见下面运行步骤的第 1 步。
+用 [install-nccl-2.32.3.sh](install-nccl-2.32.3.sh) 编译 NCCL 2.32.3。`sm_100` 和 `sm_90` 的构建目录分别是
+`nccl/nccl-2.32.3/build` 和 `nccl/nccl-2.32.3/build-sm_90`。
 
 ### 脚本自动装的
 
@@ -69,14 +70,14 @@ pipx install uv
 | --- | --- | --- |
 | torch 构建依赖：cmake、ninja、setuptools、numpy 2.1.0 等（`requirements-build.txt`、`requirements.txt`）以及 build、wheel、patchelf | `.tmp/torch-2.13.0-build-py3.12` | 官方版本，只在构建 venv 里，不改动目标 venv |
 | cuDNN 9.20.0.48、cuSPARSELt 0.8.1、NVSHMEM 3.4.5、cuda-toolkit 13.0.3 的 pip wheel | 构建 venv（编译用头文件）；目标 venv（作为 torch 的运行时依赖） | 官方固定版本 |
-| NVPL（BLAS / LAPACK） | `.tmp/torch-2.13.0-build-deps/nvpl` | `/usr/local/lib` 下没有时，用官方 `install_nvpl.sh` 下载 |
-| ACL（Arm Compute Library）和 scons | `.tmp/torch-2.13.0-build-deps/acl` | `/acl` 下没有时，用官方 `install_acl.sh` 从源码编译，比较耗时 |
+| NVPL（BLAS / LAPACK） | `.tmp/torch-2.13.0-build-deps/nvpl` | 仅 aarch64，`/usr/local/lib` 下没有时用官方 `install_nvpl.sh` 下载 |
+| ACL（Arm Compute Library）和 scons | `.tmp/torch-2.13.0-build-deps/acl` | 仅 aarch64，`/acl` 下没有时用官方 `install_acl.sh` 从源码编译 |
 | build、wheel、packaging、ninja、pyyaml；没有 setuptools 时装 `setuptools<80` | 目标 venv | 编 torchvision 用；只补装缺少的，已有的版本不改 |
 | triton 3.7.1 等 torch 运行时依赖 | 目标 venv | 安装 torch wheel 时由 uv 按 wheel 的依赖安装 |
 
 另外，torch 源码（含子模块）、build 目录、NVPL / ACL 都放在 `.tmp/` 下，需要预留几十 GB 磁盘。
 
-## 运行步骤
+## GB200 构建步骤
 
 在 `megatron-bridge` 根目录执行：
 
@@ -115,13 +116,27 @@ bash install/install-torch-2.13.0-nccl-2.32.3.sh 2>&1 | tee .tmp/install-torch-n
 
 成功时最后一行是 `=== torch 2.13.0+cu130 + torchvision ready in ...`，有检查失败时脚本以非 0 退出，并打印失败项数量。
 
+## H20 构建步骤
+
+使用上面的 CUDA 13.0 或 13.2 工具链，激活目标 venv 后在仓库根目录运行这两条命令。
+
+```bash
+bash install/install-nccl-2.32.3.sh --arch sm_90
+bash install/install-torch-2.13.0-nccl-2.32.3.sh --arch sm_90
+```
+
+NCCL 构建到 `nccl/nccl-2.32.3/build-sm_90`，PyTorch 默认链接此处的 `libnccl.so`。Linux `x86_64` 的 PyTorch 构建产物和日志
+位于 `.tmp/sm_90-x86_64`。如果使用 `--check-only` 或 `--skip-torch-build`，也要传入 `--arch sm_90`。
+
 ### 常用参数
 
 | 参数 | 作用 |
 | --- | --- |
+| `--arch ARCH` | GPU 编译目标，默认 `sm_100`，也支持 `sm_90` |
 | `--python PY` | 目标环境：torch / torchvision 装进这里，torchvision 也用它编译。默认当前 venv 的 `python` |
-| `--nccl-home DIR` | NCCL 2.32.3 的 build 目录，默认 `nccl/nccl-2.32.3/build` |
+| `--nccl-home DIR` | NCCL 2.32.3 构建目录，默认选择 `--arch` 对应的目录 |
 | `--cuda-home DIR` | CUDA toolkit，默认 `CUDA_HOME` 或 `/usr/local/cuda` |
+| `--work-dir DIR` | 构建根目录，默认 `.tmp`。aarch64 的 `sm_100` 构建直接使用根目录，其余组合使用 `<arch>-<host>` 子目录 |
 | `--jobs N` | 编译并发数 `MAX_JOBS`，默认按官方取 `min(nproc - 2, 12)` |
 | `--skip-torch-build` | 复用 wheel 目录里已编好的 torch wheel：装进 `--python`，再重编 torchvision |
 | `--no-install` | 只编 torch wheel，不安装（torchvision 需要 torch 先装进 `--python`，所以这时不编） |
@@ -136,7 +151,8 @@ bash install/install-torch-2.13.0-nccl-2.32.3.sh 2>&1 | tee .tmp/install-torch-n
 3. 进程里只映射了一份 `libnccl`，并且就是 `--nccl-home/lib` 下的那份；没有安装 `nvidia-nccl-*` wheel。
 4. `libtorch_cuda.so` 的 `NEEDED` 里有 `libnccl.so.2`（说明是动态链接），RPATH 里有 `--nccl-home/lib`。
 5. `NCCLConfig.max_p2p_peers` 能访问（只有编译期 NCCL ≥ 2.30 才有这个绑定）。
-6. torchvision 0.28.0 的 CUDA 版本与 torch 一致，PNG / JPEG 编解码可用，`ops.nms` 能在 GPU 上运行，arch list 里有 `sm_100`。
+6. torch 的 arch list 包含所选的 `sm_100` 或 `sm_90`。torchvision 0.28.0 的 CUDA 版本与 torch 一致，有 GPU 时检查
+   `ops.nms`，并检查已编入的 PNG / JPEG 编解码。
 7. 有 ≥ 2 张 GPU 时跑 `all_reduce` / `all_gather_into_tensor` / `reduce_scatter_tensor`，核对结果，并确认
    `NCCL_DEBUG=VERSION` 打印的是 2.32.3。
 
@@ -187,14 +203,13 @@ bash install/install-torch-2.13.0-nccl-2.32.3.sh --check-only
 - **在仓库目录下手动 `uv pip install` 这两个 wheel 时，要加 `UV_NO_CONFIG=1`。** `uv pip` 会读取当前目录
   `pyproject.toml` 的 `[tool.uv]`，而 megatron-bridge 的 `override-dependencies` 把 torch / torchvision 改写成了
   `sys_platform == 'never'`，uv 会直接丢掉这两个要求，只输出 `Resolved in ...ms`，不报错也不安装。脚本内部已经设置了这个变量。
-- **不要删除或移动 `nccl/nccl-2.32.3/build`。** 它的绝对路径写在 `libtorch_cuda.so` 的 RPATH 里。换位置需要重新运行脚本。
+- **保留编译时使用的 NCCL 构建目录。** 它的绝对路径写在 `libtorch_cuda.so` 的 RPATH 里。换位置需要重新运行脚本。
 - **版本号和官方 wheel 相同（`2.13.0+cu130`）。** `uv pip install --reinstall torch`、`--upgrade` 或 `uv sync`
   都可能把它换回 PyPI 上的官方版本，而且从版本号上看不出区别。做完这类操作后，要用 `--check-only` 确认 NCCL 仍是 2.32.3。
-- **只有 sm_100 的 SASS，不带 PTX。** 这个 torch 只能在 GB200 / B200 这类计算能力 10.0 的 GPU 上运行，在 H100 等其他架构上
-  会报 `no kernel image is available`。
+- **torch 为所选 GPU 架构生成 SASS。** GB200 用 `sm_100`，H20 用 `sm_90`。
 - **nvshmem 会被降级。** torch 依赖 `nvidia-nvshmem-cu13==3.4.5`，安装时会把 DeepEP 用的 3.6.5 降下去，脚本会提示。
   DeepEP 需要 3.6.5 时，装完 torch 后再装一次。
-- **Transformer Engine 要用同一份 NCCL 重新编译：** `NCCL_HOME=nccl/nccl-2.32.3/build`。
+- **Transformer Engine 要用同一份 NCCL 重新编译。** 将 `NCCL_HOME` 指向 torch 所用的 NCCL 构建目录。
 - 编译时脚本会清掉 shell 里的 `USE_*` / `BUILD_*` / `CMAKE_*` / `TORCH_*` / `NCCL_*` / `NVCC_*` 和 `CFLAGS` 等变量，
   避免 [installation.md](../documents/installation/installation.md) 里 export 的那些变量混进编译选项。
 
@@ -211,15 +226,15 @@ torch v2.13.0 已经删除了 `.ci/manywheel/build_cuda.sh`，改为 `build_env_
 
 | 项 | 官方 | 本脚本 |
 | --- | --- | --- |
-| `TORCH_CUDA_ARCH_LIST`（torch） | `8.0;9.0;10.0;11.0;12.0` | `10.0` |
-| `TORCH_CUDA_ARCH_LIST`（torchvision） | `8.0;9.0;10.0;11.0;12.0+PTX` | `10.0` |
-| NCCL | 2.29.7，RPATH 为 `$ORIGIN/../../nvidia/nccl/lib` | 2.32.3，RPATH 为 `nccl-2.32.3/build/lib` 的绝对路径 |
+| `TORCH_CUDA_ARCH_LIST`（torch） | 主机架构对应的多个 GPU 目标 | `10.0` 或 `9.0` |
+| `TORCH_CUDA_ARCH_LIST`（torchvision） | 多个 GPU 目标，包括 `12.0+PTX` | `10.0` 或 `9.0` |
+| NCCL | 2.29.7，RPATH 为 `$ORIGIN/../../nvidia/nccl/lib` | 2.32.3，RPATH 为对应的 NCCL `lib` 目录的绝对路径 |
 | `nvidia-nccl-cu13` 依赖 | 有 | 去掉（否则 `import torch` 时会先预加载它） |
-| 平台标签 | `manylinux_2_28_aarch64` | `linux_aarch64`（针对本机 glibc 编译） |
+| 平台标签 | `manylinux_2_28_aarch64` / `manylinux_2_28_x86_64` | `linux_aarch64` / `linux_x86_64`（针对本机 glibc 编译） |
 
 ### 什么是 PTX
 
 `TORCH_CUDA_ARCH_LIST` 里每一项（例如 `10.0`）表示为该架构生成 **SASS**，也就是只能在这个架构上运行的机器码。
 加上 `+PTX`（例如 `12.0+PTX`）会额外嵌入 **PTX** 中间代码，遇到更新的 GPU 时，驱动可以在运行时把它 JIT 编译成机器码，
 用来做前向兼容。官方只在 nightly 版本里给 12.0 加 PTX；正式版（版本号不带 `dev`）不带 PTX，以减小 `libtorch_cuda.so`
-（见 `build_env_setup.py` 的 `_ptx_arches()`）。本脚本只编 `10.0` 的 SASS，因此只能在计算能力 10.0 的 GPU 上运行。
+（见 `build_env_setup.py` 的 `_ptx_arches()`）。本脚本按 `--arch` 选择 SASS 的编译目标。

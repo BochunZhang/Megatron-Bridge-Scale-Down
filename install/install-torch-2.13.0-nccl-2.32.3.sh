@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # torch 2.13.0 + torchvision 0.28.0 from source, linked dynamically against the NCCL 2.32.3 that
-# install-nccl-2.32.3.sh builds, with the build options of the official aarch64 cu13 wheels.
+# install-nccl-2.32.3.sh builds, using the cu13 build flags for the Linux host architecture.
 #
 #   torch        v2.13.0 replaced .ci/manywheel/build_cuda.sh with build_env_setup.py, build_wheel.py
 #                and repair_wheel.py. They are imported from the cloned tree, so the build flags
@@ -26,29 +26,29 @@
 #                    requirements: torch/__init__.py preloads it by path and would win over the RPATH.
 #                  - cuDNN / cuSPARSELt headers come from the pinned pip wheels (the manywheel image has
 #                    the same versions under /usr/local/cuda).
-#                  - NVPL and ACL are installed under the work dir with the official install_nvpl.sh /
+#                  - On aarch64, NVPL and ACL are installed with the official install_nvpl.sh /
 #                    install_acl.sh unless /usr/local/lib and /acl already have them.
-#                  - TORCH_CUDA_ARCH_LIST is only CUDA_ARCH_LIST (10.0, GB200) instead of 8.0;9.0;10.0;11.0;12.0.
-#                  - version 2.13.0+cu130 like the official wheel, but tag linux_aarch64, since the wheel is
+#                  - TORCH_CUDA_ARCH_LIST targets one GPU architecture: 10.0 (default) or 9.0.
+#                  - Version 2.13.0+cu130 like the official wheel, but a native Linux tag, since the wheel is
 #                    built against the host glibc rather than manylinux_2_28.
 #                torch itself is compiled in a build venv under --work-dir with the official build deps
 #                (requirements-build.txt, numpy pin), so they do not change --python.
 #   torchvision  v0.28.0 with the env pytorch/test-infra release/2.13 sets for CUDA wheels, also only for
-#                CUDA_ARCH_LIST. The torch wheel is installed into --python first, and torchvision is compiled
-#                with --python (its setuptools and that torch; the 0.28.0 wheel on PyPI was built against the
-#                official torch), then installed there too.
+#                the selected GPU architecture. The torch wheel is installed into --python first. Torchvision
+#                is then compiled with that Python and installed into the same environment.
 #
 # The checks confirm torch was compiled against and loads NCCL 2.32.3 (run
 # install/probe-torch-nccl-version.sh for the full report).
 #
 # Usage:
-#   ./install/install-torch-2.13.0-nccl-2.32.3.sh [--python PY] [--nccl-home DIR] [--cuda-home DIR]
-#                                                 [--work-dir DIR] [--jobs N] [--no-install] [--check-only]
+#   ./install/install-torch-2.13.0-nccl-2.32.3.sh [--arch sm_100|sm_90] [--python PY] [--nccl-home DIR]
+#       [--cuda-home DIR] [--work-dir DIR] [--jobs N] [--skip-torch-build] [--no-install] [--check-only]
 #
+#   --arch ARCH      GPU target, sm_100 (default) or sm_90
 #   --python PY      Env to install into, build torchvision with and check (default: $VIRTUAL_ENV/bin/python)
-#   --nccl-home DIR  NCCL 2.32.3 build (default: <megatron-bridge>/nccl/nccl-2.32.3/build)
+#   --nccl-home DIR  NCCL 2.32.3 build (default under nccl/nccl-2.32.3: build for sm_100, build-sm_90 for sm_90)
 #   --cuda-home DIR  CUDA 13.0 or 13.2 toolkit (default: CUDA_HOME or /usr/local/cuda)
-#   --work-dir DIR   Sources, build venv, NVPL / ACL and wheels (default: <megatron-bridge>/.tmp)
+#   --work-dir DIR   Build root (default: <megatron-bridge>/.tmp). Targets other than aarch64/sm_100 use an ARCH-HOST subdir
 #   --jobs N         MAX_JOBS (default: the official min(nproc - 2, 12))
 #   --skip-torch-build  Reuse the torch wheel already in the wheel dir; rebuild only torchvision
 #   --no-install     Stop after the torch wheel (torchvision needs that torch installed in --python)
@@ -67,15 +67,13 @@ TORCH_REPO="https://github.com/pytorch/pytorch.git"
 VISION_REPO="https://github.com/pytorch/vision.git"
 NCCL_VERSION="2.32.3"
 NCCL_VERSION_CODE=23203
-# GB200 only; the official cu13 aarch64 wheels build 8.0;9.0;10.0;11.0;12.0.
-CUDA_ARCH_LIST="10.0"
-
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
+arch=sm_100
 python_arg="${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}"
-nccl_home="${repo_root}/nccl/nccl-${NCCL_VERSION}/build"
+nccl_home=""
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
-work="${repo_root}/.tmp"
+work_dir="${repo_root}/.tmp"
 jobs=""
 install=true
 check_only=false
@@ -88,18 +86,29 @@ die() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)
+            [[ $# -ge 2 ]] || die "--arch requires sm_100 or sm_90"
+            arch="$2"
+            shift 2 ;;
         --python) python_arg="$2"; shift 2 ;;
         --nccl-home) nccl_home="$2"; shift 2 ;;
         --cuda-home) cuda_home="$2"; shift 2 ;;
-        --work-dir) work="$2"; shift 2 ;;
+        --work-dir) work_dir="$2"; shift 2 ;;
         --jobs) jobs="$2"; shift 2 ;;
         --skip-torch-build) skip_torch_build=true; shift ;;
         --no-install) install=false; shift ;;
         --check-only) check_only=true; shift ;;
-        -h|--help) sed -n '16,55p' "$0"; exit 0 ;;
+        -h|--help) sed -n '/^# Usage:/,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+
+case "$arch" in
+    sm_100) cuda_arch_list=10.0; nccl_build=build ;;
+    sm_90) cuda_arch_list=9.0; nccl_build=build-sm_90 ;;
+    *) die "invalid --arch '${arch}' (expected sm_100 or sm_90)" ;;
+esac
+nccl_home="${nccl_home:-${repo_root}/nccl/nccl-${NCCL_VERSION}/${nccl_build}}"
 
 failures=0
 ok() { echo "  [ok]   $*"; }
@@ -119,12 +128,18 @@ clean_build_env() {
     unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CUDACXX CUDAHOSTCXX BLAS ACL_ROOT_DIR MAX_JOBS FORCE_CUDA
 }
 
-[[ "$(uname -s)" == Linux && "$(uname -m)" == aarch64 ]] || die "only the GB200 (Linux aarch64) build is scripted"
+[[ "$(uname -s)" == Linux ]] || die "this installer requires Linux (aarch64 or x86_64)"
+host_arch="$(uname -m)"
+case "$host_arch" in
+    aarch64) gpu_arch_type=cuda-aarch64 ;;
+    x86_64) gpu_arch_type=cuda ;;
+    *) die "unsupported Linux host architecture: ${host_arch} (expected aarch64 or x86_64)" ;;
+esac
 [[ -n "$python_arg" ]] || die "no --python given and no virtualenv active"
 target_py="$(command -v -- "$python_arg")" || die "${python_arg} not found"
 command -v uv >/dev/null || die "uv not found"
 [[ -f "${nccl_home}/include/nccl.h" && -e "${nccl_home}/lib/libnccl.so.2" ]] \
-    || die "no NCCL build in ${nccl_home}; run install/install-nccl-${NCCL_VERSION}.sh or pass --nccl-home"
+    || die "no NCCL build in ${nccl_home}. Run install/install-nccl-${NCCL_VERSION}.sh --arch ${arch} or pass --nccl-home"
 nccl_code="$(sed -n 's/^#define NCCL_VERSION_CODE \([0-9]*\).*/\1/p' "${nccl_home}/include/nccl.h")"
 [[ "$nccl_code" == "$NCCL_VERSION_CODE" ]] || die "${nccl_home}/include/nccl.h is NCCL_VERSION_CODE ${nccl_code}, expected ${NCCL_VERSION_CODE}"
 # Empty for stock NCCL, "-cta" for install-nccl-2.32.3-cta.sh. torch reports it next to the version
@@ -132,6 +147,16 @@ nccl_code="$(sed -n 's/^#define NCCL_VERSION_CODE \([0-9]*\).*/\1/p' "${nccl_hom
 nccl_suffix="$(sed -n 's/^#define NCCL_SUFFIX "\(.*\)".*/\1/p' "${nccl_home}/include/nccl.h")"
 nccl_home="$(cd -- "$nccl_home" && pwd -P)"
 nccl_lib="${nccl_home}/lib"
+cuobjdump="${cuda_home}/bin/cuobjdump"
+if [[ -x "$cuobjdump" ]]; then
+    nccl_elfs="$("$cuobjdump" --list-elf "${nccl_lib}/libnccl.so.2")" \
+        || die "could not inspect the CUDA device code in ${nccl_lib}/libnccl.so.2"
+    grep -qwF "$arch" <<<"$nccl_elfs" || die "${nccl_lib}/libnccl.so.2 has no ${arch} SASS"
+fi
+work="$work_dir"
+if [[ "${host_arch}:${arch}" != aarch64:sm_100 ]]; then
+    work="${work_dir}/${arch}-${host_arch}"
+fi
 mkdir -p "$work"
 work="$(cd -- "$work" && pwd -P)"
 py_ver="$("$target_py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
@@ -145,6 +170,7 @@ wheel_dir="${work}/wheels/torch-${TORCH_TAG#v}-nccl-${NCCL_VERSION}"
 
 echo "target python: ${target_py} (${py_ver})"
 echo "NCCL: ${nccl_home} (${NCCL_VERSION}${nccl_suffix})"
+echo "build target: ${arch} on Linux ${host_arch} (work dir: ${work})"
 
 if ! $check_only; then
     [[ -x "${cuda_home}/bin/nvcc" ]] || die "nvcc not found under ${cuda_home}; pass --cuda-home"
@@ -213,18 +239,19 @@ PY
     ############################################################################
     # 3. Official build env, read from the v2.13.0 tree
 
-    echo "=== Official cu13 aarch64 build env"
+    echo "=== Official cu13 ${host_arch} build env"
     # binary_populate_env.sh: a tag build is <tag>+<DESIRED_CUDA>; build_env_setup.py reads it to drop +PTX.
     torch_version="${TORCH_TAG#v}+${desired_cuda}"
     env_file="${work}/torch-${TORCH_TAG#v}-build.env"
     runtime_reqs="${work}/torch-${TORCH_TAG#v}-runtime-requirements.txt"
-    PYTORCH_BUILD_VERSION="$torch_version" "$bpy" - "$torch_src" "$cuda_short" "$runtime_reqs" >"$env_file" <<'PY'
+    PYTORCH_BUILD_VERSION="$torch_version" "$bpy" - "$torch_src" "$cuda_short" "$runtime_reqs" "$host_arch" >"$env_file" <<'PY'
 import importlib.util
 import shlex
 import sys
 from pathlib import Path
 
 src, cuda, runtime_reqs = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+host_arch = sys.argv[4]
 
 
 def load(path):
@@ -234,7 +261,7 @@ def load(path):
     return module
 
 
-env = load(src / ".ci/manywheel/build_env_setup.py").cuda_build_env(cuda, "aarch64")
+env = load(src / ".ci/manywheel/build_env_setup.py").cuda_build_env(cuda, host_arch)
 matrix = load(src / ".github/scripts/generate_binary_build_matrix.py")
 reqs = [req.strip() for req in matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[cuda].split("|")]
 dropped = [req for req in reqs if req.startswith("nvidia-nccl-")]
@@ -251,7 +278,7 @@ for key, value in env.items():
 print(f"dropped from the wheel requirements: {', '.join(dropped)}", file=sys.stderr)
 PY
     sed 's/^/  /' "$env_file"
-    echo "  (the build overrides TORCH_CUDA_ARCH_LIST=${CUDA_ARCH_LIST} and the NCCL / cuDNN / cuSPARSELt paths)"
+    echo "  (the build overrides TORCH_CUDA_ARCH_LIST=${cuda_arch_list} and the NCCL / cuDNN / cuSPARSELt paths)"
 
     ############################################################################
     # 4. Libraries the manywheel image provides: the pinned CUDA wheels, NVPL, ACL
@@ -276,33 +303,37 @@ PY
     stage_wheel cudnn cudnn.h
     stage_wheel cusparselt cusparseLt.h
 
-    if [[ -f /usr/local/lib/libnvpl_blas_lp64_gomp.so.0 ]]; then
-        nvpl=/usr/local
-    else
-        nvpl="${deps}/nvpl"
-        if [[ ! -f "${nvpl}/lib/libnvpl_blas_lp64_gomp.so.0" ]]; then
-            echo "=== NVPL into ${nvpl} (.ci/docker/common/install_nvpl.sh)"
-            command -v wget >/dev/null || die "install_nvpl.sh needs wget"
-            mkdir -p "${deps}/nvpl-src"
-            sed "s#/opt/nvpl#${nvpl}#g" "${torch_src}/.ci/docker/common/install_nvpl.sh" >"${deps}/nvpl-src/install_nvpl.sh"
-            (cd "${deps}/nvpl-src" && bash install_nvpl.sh)
+    nvpl=""
+    acl=""
+    if [[ "$host_arch" == aarch64 ]]; then
+        if [[ -f /usr/local/lib/libnvpl_blas_lp64_gomp.so.0 ]]; then
+            nvpl=/usr/local
+        else
+            nvpl="${deps}/nvpl"
+            if [[ ! -f "${nvpl}/lib/libnvpl_blas_lp64_gomp.so.0" ]]; then
+                echo "=== NVPL into ${nvpl} (.ci/docker/common/install_nvpl.sh)"
+                command -v wget >/dev/null || die "install_nvpl.sh needs wget"
+                mkdir -p "${deps}/nvpl-src"
+                sed "s#/opt/nvpl#${nvpl}#g" "${torch_src}/.ci/docker/common/install_nvpl.sh" >"${deps}/nvpl-src/install_nvpl.sh"
+                (cd "${deps}/nvpl-src" && bash install_nvpl.sh)
+            fi
         fi
-    fi
-    if [[ -f /acl/build/libarm_compute.so ]]; then
-        acl=/acl
-    else
-        acl="${deps}/acl"
-        if [[ ! -f "${acl}/build/libarm_compute.so" ]]; then
-            echo "=== ACL into ${acl} (.ci/docker/common/install_acl.sh)"
-            uv pip install --python "$bpy" scons==4.7.0  # Dockerfile_cuda_aarch64
-            rm -rf "${deps}/acl-src"
-            mkdir -p "${deps}/acl-src"
-            sed -e "s#^ACL_INSTALL_DIR=.*#ACL_INSTALL_DIR=\"${acl}\"#" -e 's/sudo //g' \
-                "${torch_src}/.ci/docker/common/install_acl.sh" >"${deps}/acl-src/install_acl.sh"
-            (cd "${deps}/acl-src" && PATH="${build_venv}/bin:${PATH}" bash install_acl.sh)
+        if [[ -f /acl/build/libarm_compute.so ]]; then
+            acl=/acl
+        else
+            acl="${deps}/acl"
+            if [[ ! -f "${acl}/build/libarm_compute.so" ]]; then
+                echo "=== ACL into ${acl} (.ci/docker/common/install_acl.sh)"
+                uv pip install --python "$bpy" scons==4.7.0  # Dockerfile_cuda_aarch64
+                rm -rf "${deps}/acl-src"
+                mkdir -p "${deps}/acl-src"
+                sed -e "s#^ACL_INSTALL_DIR=.*#ACL_INSTALL_DIR=\"${acl}\"#" -e 's/sudo //g' \
+                    "${torch_src}/.ci/docker/common/install_acl.sh" >"${deps}/acl-src/install_acl.sh"
+                (cd "${deps}/acl-src" && PATH="${build_venv}/bin:${PATH}" bash install_acl.sh)
+            fi
         fi
+        echo "NVPL: ${nvpl}, ACL: ${acl}"
     fi
-    echo "NVPL: ${nvpl}, ACL: ${acl}"
 
     ############################################################################
     # 5. torch wheel (build_wheel.py), then repair_wheel.py with our NCCL in the RPATH
@@ -329,15 +360,19 @@ PY
         export CUDNN_INCLUDE_DIR="${deps}/cudnn/include" CUDNN_LIB_DIR="${deps}/cudnn/lib"
         export CUSPARSELT_ROOT="${deps}/cusparselt" CUSPARSELT_INCLUDE_DIR="${deps}/cusparselt/include"
         export CUSPARSELT_LIBRARY="${deps}/cusparselt/lib"
-        export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH_LIST"
+        export TORCH_CUDA_ARCH_LIST="$cuda_arch_list"
         # binary_populate_env.sh
         export PYTORCH_BUILD_VERSION="$torch_version" PYTORCH_BUILD_NUMBER=1 TORCH_PACKAGE_NAME=torch
         export USE_FBGEMM=1 USE_GOLD_LINKER=OFF MAX_JOBS="$jobs"
-        export GPU_ARCH_TYPE=cuda-aarch64 GPU_ARCH_VERSION="$cuda_short" DESIRED_CUDA="$desired_cuda"
-        # build_wheel.py configure_blas_env() for cuda-aarch64
-        export USE_MKLDNN=1 USE_MKLDNN_ACL=1 ACL_ROOT_DIR="$acl" BLAS=NVPL
-        export CMAKE_PREFIX_PATH="${nvpl}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
-        export LD_LIBRARY_PATH="${acl}/build${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        export GPU_ARCH_TYPE="$gpu_arch_type" GPU_ARCH_VERSION="$cuda_short" DESIRED_CUDA="$desired_cuda"
+        # build_wheel.py configure_blas_env(), with local NVPL / ACL paths on aarch64.
+        if [[ "$host_arch" == aarch64 ]]; then
+            export USE_MKLDNN=1 USE_MKLDNN_ACL=1 ACL_ROOT_DIR="$acl" BLAS=NVPL
+            export CMAKE_PREFIX_PATH="${nvpl}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
+            export LD_LIBRARY_PATH="${acl}/build${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        elif [[ -d /opt/intel/include ]]; then
+            export CMAKE_INCLUDE_PATH=/opt/intel/include CMAKE_LIBRARY_PATH=/opt/intel/lib:/lib
+        fi
         export CUDA_HOME="$cuda_home" PATH="${cuda_home}/bin:${build_venv}/bin:${PATH}"
         cd "$torch_src"
         "$bpy" -m build --wheel --no-isolation --outdir "$raw_dir"
@@ -347,6 +382,7 @@ PY
     PATH="${build_venv}/bin:${PATH}" "$bpy" - "$torch_src" "$cuda_short" "$nccl_lib" "$raw_dir" "$wheel_dir" "$acl" "$nvpl" <<'PY'
 import importlib.util
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -362,21 +398,30 @@ if official not in rpaths.split(":"):
     sys.exit(f"{official} not in the official RPATH {rpaths}; re-check before replacing it")
 rpaths = rpaths.replace(official, nccl_lib)
 
-# aarch64_extra_deps(use_cuda=True), with /usr/lib64, /acl and /usr/local/lib swapped for where they are here.
-gfortran = [p for p in (Path("/usr/lib64/libgfortran.so.5"), Path("/usr/lib/aarch64-linux-gnu/libgfortran.so.5")) if p.is_file()]
-required = [Path(acl, "build", name) for name in ("libarm_compute.so", "libarm_compute_graph.so")]
-required += [
-    Path(nvpl, "lib", name)
-    for name in (
-        "libnvpl_blas_lp64_gomp.so.0",
-        "libnvpl_lapack_lp64_gomp.so.0",
-        "libnvpl_blas_core.so.0",
-        "libnvpl_lapack_core.so.0",
-    )
-]
-missing = [str(p) for p in required if not p.is_file()]
-if missing:
-    sys.exit(f"missing libraries to bundle: {missing}")
+libgomp = repair.detect_libgomp()
+if not libgomp.is_file():
+    libgomp = Path(subprocess.check_output(["c++", "-print-file-name=libgomp.so.1"], text=True).strip())
+if not libgomp.is_file():
+    sys.exit("libgomp.so.1 not found")
+
+aarch64_deps = []
+if acl:
+    # aarch64_extra_deps(use_cuda=True), with the locally installed NVPL and ACL paths.
+    gfortran = [p for p in (Path("/usr/lib64/libgfortran.so.5"), Path("/usr/lib/aarch64-linux-gnu/libgfortran.so.5")) if p.is_file()]
+    required = [Path(acl, "build", name) for name in ("libarm_compute.so", "libarm_compute_graph.so")]
+    required += [
+        Path(nvpl, "lib", name)
+        for name in (
+            "libnvpl_blas_lp64_gomp.so.0",
+            "libnvpl_lapack_lp64_gomp.so.0",
+            "libnvpl_blas_core.so.0",
+            "libnvpl_lapack_core.so.0",
+        )
+    ]
+    missing = [str(p) for p in required if not p.is_file()]
+    if missing:
+        sys.exit(f"missing libraries to bundle: {missing}")
+    aarch64_deps = gfortran[:1] + required
 
 wheels = sorted(Path(raw_dir).glob("torch-*.whl"))
 if not wheels:
@@ -385,8 +430,8 @@ for wheel in wheels:
     repair.repair_wheel(
         wheel,
         Path(wheel_dir),
-        repair.detect_libgomp(),
-        gfortran[:1] + required,
+        libgomp,
+        aarch64_deps,
         [],
         [],
         f"{rpaths}:$ORIGIN:$ORIGIN/lib",
@@ -406,7 +451,8 @@ PY
         echo "  torchvision is built against the torch in --python, so it is not built here. Install with"
         echo "  UV_NO_CONFIG=1 uv pip uninstall --python ${target_py} torch torchvision nvidia-nccl-cu13"
         echo "  UV_NO_CONFIG=1 uv pip install --python ${target_py} ${torch_whl}"
-        echo "  then: $0 --python ${target_py} --skip-torch-build"
+        printf '  then: %q --arch %q --python %q --nccl-home %q --cuda-home %q --work-dir %q --skip-torch-build\n' \
+            "$0" "$arch" "$target_py" "$nccl_home" "$cuda_home" "$work_dir"
         exit 0
     fi
     echo "=== Installing torch into ${target_py}"
@@ -454,7 +500,7 @@ PY
         [[ -n "$tv_library" ]] && export TORCHVISION_LIBRARY="$tv_library"
         # pytorch/test-infra release/2.13 tools/pkg-helpers/pytorch_pkg_helpers/{cuda,version}.py
         export CUDA_HOME="$cuda_home" CUDA_PATH="$cuda_home" PATH="${cuda_home}/bin:$(dirname -- "$target_py"):${PATH}"
-        export TORCH_CUDA_ARCH_LIST="$CUDA_ARCH_LIST" FORCE_CUDA=1  # official: 8.0;9.0;10.0;11.0;12.0+PTX
+        export TORCH_CUDA_ARCH_LIST="$cuda_arch_list" FORCE_CUDA=1
         export BUILD_VERSION="${VISION_TAG#v}+${desired_cuda}" PYTORCH_VERSION="${TORCH_TAG#v}" MAX_JOBS="$jobs"
         cd "$vision_src"
         rm -rf build
@@ -519,15 +565,9 @@ else
 fi
 
 echo "=== torch features and torchvision"
-# One "status|message" line per check; anything else (a traceback) counts as a failure.
-while IFS='|' read -r status message; do
-    case "$status" in
-        ok) ok "$message" ;;
-        warn) note "$message" ;;
-        bad) bad "$message" ;;
-        *) bad "${status}${message:+|${message}}" ;;
-    esac
-done < <("$target_py" - 2>&1 <<'PY'
+features="$("$target_py" - "$arch" 2>&1 <<'PY'
+import sys
+
 import torch
 import torch.distributed as dist
 
@@ -562,16 +602,26 @@ for codec in ("png", "jpeg"):
         emit(True, f"torchvision {codec} round trip")
     except Exception as error:
         emit(False, f"torchvision built without {codec}: {type(error).__name__}", otherwise="warn")
+arch_list = torch.cuda.get_arch_list()
+expected_arch = sys.argv[1]
+emit(expected_arch in arch_list, f"torch arch list {arch_list} (expected {expected_arch})")
 if torch.cuda.is_available():
-    arch = torch.cuda.get_arch_list()
-    emit("sm_100" in arch, f"torch arch list {arch}")
     boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0], [50.0, 50.0, 60.0, 60.0]], device="cuda")
     keep = torchvision.ops.nms(boxes, torch.tensor([0.9, 0.8, 0.7], device="cuda"), 0.5)
     emit(keep.tolist() == [0, 2], f"torchvision.ops.nms on {torch.cuda.get_device_name()}")
 else:
-    emit(False, "no GPU visible; skipped the arch list and the CUDA nms run", otherwise="warn")
+    emit(False, "no GPU visible for the CUDA nms run", otherwise="warn")
 PY
-)
+)" || die "torch / torchvision feature checks failed"$'\n'"$features"
+# One "status|message" line per check.
+while IFS='|' read -r status message; do
+    case "$status" in
+        ok) ok "$message" ;;
+        warn) note "$message" ;;
+        bad) bad "$message" ;;
+        *) bad "${status}${message:+|${message}}" ;;
+    esac
+done <<<"$features"
 
 gpus="$("$target_py" -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null || echo 0)"
 if (( gpus >= 2 )); then
@@ -614,7 +664,7 @@ PY
     [[ "$banner" == "NCCL version ${NCCL_VERSION}${nccl_suffix}+"* ]] && ok "${banner} (NCCL_DEBUG=VERSION)" \
         || { bad "NCCL banner: ${banner:-none}"; tail -n 20 <<<"$output" | sed 's/^/    /'; }
 else
-    note "${gpus} GPU(s) visible; skipped the 2-GPU collective run (run this on the GB200 node)"
+    note "${gpus} GPU(s) visible for the 2-GPU collective run"
 fi
 
 echo
