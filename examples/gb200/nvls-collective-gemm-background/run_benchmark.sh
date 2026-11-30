@@ -19,6 +19,7 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
+  --delay-gemm US    Delay the first GEMM in each round (default: 0)
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
   --rounds N          Measured rounds per mode, positive integer (default: 10)
@@ -62,6 +63,7 @@ run_ag=true
 run_rs=true
 delay_ag=0
 delay_rs=0
+delay_gemm=0
 cuda_graph=false
 copy_engine=false
 dry_run=false
@@ -79,7 +81,7 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--delay-ag|--delay-rs|--delay)
+        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--delay-ag|--delay-rs|--delay|--delay-gemm)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
@@ -88,6 +90,7 @@ while (( $# )); do
                 --master-port) master_port="$2" ;;
                 --delay-ag) delay_ag="$2" ;;
                 --delay-rs|--delay) delay_rs="$2" ;;
+                --delay-gemm) delay_gemm="$2" ;;
                 --rounds) rounds="$2" ;;
                 --profile-ranks) profile_ranks="$2" ;;
                 --gemm-shape) shape="$2" ;;
@@ -107,8 +110,13 @@ done
 collectives=
 collective_args=()
 delay_tag=
+gemm_delay_tag=
 [[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
 [[ "$delay_rs" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-rs needs a number in microseconds"
+[[ "$delay_gemm" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-gemm needs a number in microseconds"
+if [[ "$delay_gemm" != -* && "$delay_gemm" =~ [1-9] ]]; then
+    gemm_delay_tag="-gemm-delay${delay_gemm#+}us"
+fi
 if $run_ag; then
     collectives=ag
     if [[ "$delay_ag" != -* && "$delay_ag" =~ [1-9] ]]; then
@@ -236,8 +244,11 @@ modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
 case_name() {
-    local count=0 graph_tag= ag_tag= capture_tag= workload=gemm-only
-    [[ "$1" != gemm ]] || count="$gemm_count"
+    local count=0 graph_tag= ag_tag= capture_tag= workload=gemm-only operation_delay_tag="$delay_tag"
+    if [[ "$1" == gemm ]]; then
+        count="$gemm_count"
+        operation_delay_tag+="$gemm_delay_tag"
+    fi
     [[ -z "$collectives" ]] || workload="$collectives-${size_mib}MiB-$1"
     if $cuda_graph; then
         graph_tag=-cuda-graph
@@ -247,7 +258,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${delay_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -325,6 +336,9 @@ for mode in "${modes[@]}"; do
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
         "${collective_args[@]+"${collective_args[@]}"}"
     )
+    if [[ "$mode" == gemm && -n "$gemm_delay_tag" ]]; then
+        benchmark+=(--delay-gemm "${delay_gemm#+}")
+    fi
     if $cuda_graph; then
         benchmark+=(--cuda-graph)
     fi

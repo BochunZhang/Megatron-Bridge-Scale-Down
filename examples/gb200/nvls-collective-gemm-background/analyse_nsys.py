@@ -257,7 +257,7 @@ def _graph_kernels(
                 op = "gemm"
             kernels[rank, trial, op].append(kernel)
         if delay_nodes != delay_count:
-            raise ValueError(f"Expected {delay_count} collective delay kernels in {label}, found {delay_nodes}")
+            raise ValueError(f"Expected {delay_count} delay kernels in {label}, found {delay_nodes}")
         compute_nodes = len(kernels.get((rank, trial, "gemm"), ()))
         if compute_nodes < gemm_count or (not gemm_count and compute_nodes):
             raise ValueError(f"Declared {gemm_count} GEMMs in {label}, found {compute_nodes} compute kernel nodes")
@@ -275,17 +275,19 @@ def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, 
         labels[label.partition("/")[0]].append(label)
     delay_labels = set(labels["nvls-gemm-delay-us"])
     if len(delay_labels) > 1:
-        raise ValueError(f"Collective delays vary across captured ranks: {sorted(delay_labels)}")
+        raise ValueError(f"Operation delays vary across captured ranks: {sorted(delay_labels)}")
     delays_us = {}
     if delay_labels:
         delay_label = delay_labels.pop()
+        _, *values = delay_label.split("/")
+        if len(values) not in (2, 3):
+            raise ValueError(f"Invalid operation delay range {delay_label}")
         try:
-            _, ag, rs = delay_label.split("/")
-            delays = {"ag": float(ag), "rs": float(rs)}
+            delays = dict(zip(("ag", "rs", "gemm")[: len(values)], map(float, values), strict=True))
         except ValueError as error:
-            raise ValueError(f"Invalid collective delay range {delay_label}") from error
+            raise ValueError(f"Invalid operation delay range {delay_label}") from error
         if any(not math.isfinite(value) or value < 0 for value in delays.values()):
-            raise ValueError(f"Invalid collective delay range {delay_label}")
+            raise ValueError(f"Invalid operation delay range {delay_label}")
         delays_us = {op: value for op, value in delays.items() if value > 0}
     graph = labels["nvls-gemm-graph"]
     if graph:
@@ -666,6 +668,7 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     collectives = tuple(op for op, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
+    enabled_ops = (*collectives, "gemm") if args.mode == "gemm" else collectives
     if not collectives and args.mode == "no-gemm":
         parser.error("Expect AllGather, ReduceScatter, or GEMM")
     if (args.size_mib is None and collectives) or (args.size_mib is not None and args.size_mib <= 0):
@@ -681,8 +684,8 @@ def main() -> int:
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
             kernels, graph_count, ag_shard_bytes, delays_us = _kernels(db)
-            if delays_us.keys() - set(collectives):
-                raise ValueError("Trace declares a delay for a disabled collective")
+            if delays_us.keys() - set(enabled_ops):
+                raise ValueError("Trace declares a delay for a disabled operation")
             graph_replay = graph_count is not None
             gemm_count = 0
             if graph_count is not None:

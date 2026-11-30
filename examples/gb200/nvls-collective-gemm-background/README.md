@@ -36,13 +36,13 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 保留任一项通信时，省略 `--gemm` 和 `--no-gemm` 会分别运行有 GEMM 和无 GEMM 两组。`--copy-engine` 需要启用 AG。每组至少需要启用一项操作。
 
-### 延迟通信启动
+### 延迟操作启动
 
-`--delay-ag US` 和 `--delay-rs US` 分别设置 AG 和 RS 的启动延时，`--delay` 是 `--delay-rs` 的别名。对应通信启用且延时大于 0 时生效。每轮从共同 CUDA event 放行后，对应通信流在 GPU 上先等待，再执行该操作。eager 和 CUDA Graph 共用这一路径。
+`--delay-ag US` 和 `--delay-rs US` 分别设置 AG 和 RS 的启动延时，`--delay` 是 `--delay-rs` 的别名。`--delay-gemm US` 在每轮第一条 GEMM 前等待一次。参数单位为微秒，默认值为 0。对应操作启用且延时大于 0 时，该 CUDA 流在共同放行后等待。eager 和 CUDA Graph 共用这一路径。
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
-    --gemm --delay-ag 25 --delay-rs 50
+    --gemm --delay-ag 25 --delay-rs 50 --delay-gemm 10
 ```
 
 延时用本卡标定的 SM 时钟周期实现，实际启动间隔以 Nsight trace 为准。结果目录名和 JSON 中的 `delay_us` 记录设定值。CUDA event 的各操作 `*_ms` 从等待结束后计时，`*_completion_ms` 从本轮起跑计时，包含延时。离线分析会记录实测重叠，延时导致的零重叠可以正常出报告。

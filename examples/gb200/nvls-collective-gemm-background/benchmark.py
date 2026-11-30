@@ -324,9 +324,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
     collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
-    delays_us = {
-        name: us for name, us in (("ag", args.delay_ag), ("rs", args.delay_rs)) if name in collectives and us > 0
-    }
+    enabled_ops = (*collectives, "gemm") if args.gemm else collectives
+    requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
+    delays_us = {name: us for name, us in requested_delays if name in enabled_ops and us > 0}
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
     gemm_count = args.gemm_count if args.gemm else 0
     mode = "gemm" if args.gemm else "no-gemm"
@@ -404,7 +404,10 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
             gemm()
     torch.cuda.synchronize(device)
     delay_cycles = {}
+    delay_label = None
     if delays_us:
+        delay_ops = ("ag", "rs", "gemm") if "gemm" in delays_us else ("ag", "rs")
+        delay_label = "nvls-gemm-delay-us/" + "/".join(str(delays_us.get(name, 0.0)) for name in delay_ops)
         cycles_per_us = _calibrate_sleep_cycles_per_ms() / 1000
         for name, us in delays_us.items():
             cycles = us * cycles_per_us
@@ -441,9 +444,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         dist.barrier()
         with (
             nvtx.range(f"nvls-gemm-case/{case_name}"),
-            nvtx.range(f"nvls-gemm-delay-us/{delays_us.get('ag', 0.0)}/{delays_us.get('rs', 0.0)}")
-            if delays_us
-            else nullcontext(),
+            nvtx.range(delay_label) if delay_label is not None else nullcontext(),
         ):
             timings = [
                 _run_round(
@@ -559,6 +560,9 @@ def main() -> None:
         default=0.0,
         metavar="US",
         help="Delay ReduceScatter after round start",
+    )
+    parser.add_argument(
+        "--delay-gemm", type=_delay_us, default=0.0, metavar="US", help="Delay the first GEMM in each round"
     )
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
