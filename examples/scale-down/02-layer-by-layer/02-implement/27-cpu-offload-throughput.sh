@@ -11,4 +11,4 @@ exec bash "${script_dir}/implementation_common.sh" 27-cpu-offload-throughput - b
     --override model.hf_model_id=Qwen/Qwen3.8-27B \
     --override dataset.create_attention_mask=false \
     --override layer_by_layer.activation_policy=greedy --override layer_by_layer.weight_cast=online \
-    --verify-weight-cast online -- "$@"
+    -- "$@"

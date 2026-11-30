@@ -89,9 +89,11 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
         "model.cuda_graph_warmup_steps=3",
         env["NSYS_BIN"],
         "--capture-range=cudaProfilerApi",
+        "--cuda-graph-trace=node",
         "profiling.use_nsys_profiler=true",
     } <= command
     assert "layer_by_layer.tiny=true" not in command
+    assert "-graph_trace_node/" in result.stdout
     assert not output.exists()
 
 
@@ -366,8 +368,11 @@ def test_cuda_graph_parity_resolves_and_requires_matched_eager_reference(tmp_pat
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("case_name", ["01-gpu-reference", "27-cpu-offload-throughput"])
-def test_numbered_case_launches_with_installed_megatron(tmp_path, case_name):
+@pytest.mark.parametrize(
+    ("case_name", "profile"),
+    [("01-gpu-reference", "none"), ("27-cpu-offload-throughput", "none"), ("27-cpu-offload-throughput", "nsys")],
+)
+def test_numbered_case_launches_with_installed_megatron(tmp_path, case_name, profile):
     env_dir = tmp_path / "training-venv"
     venv.EnvBuilder(symlinks=True).create(env_dir)
     python = env_dir / "bin/python"
@@ -423,6 +428,31 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         'exec "$VIRTUAL_ENV/bin/python" "$@"\n'
     )
     uv.chmod(0o755)
+    nsys = tools / "nsys"
+    nsys.write_text(
+        """#!/usr/bin/env bash
+set -eu
+if [[ "$1" == --version ]]; then
+    echo 'NVIDIA Nsight Systems version 2026.6.1'
+    exit 0
+fi
+# This fixture supports capture only. An export on the training node fails.
+[[ "$1" == profile ]]
+shift
+output="" trace_mode=""
+while [[ "$1" == --* ]]; do
+    case "$1" in
+        --output=*) output="${1#*=}";;
+        --cuda-graph-trace=*) trace_mode="${1#*=}";;
+    esac
+    shift
+done
+[[ -n "$output" && "$trace_mode" == node ]]
+"$@"
+echo 'synthetic Nsight capture' > "$output.nsys-rep"
+"""
+    )
+    nsys.chmod(0o755)
 
     # Exercise the real Bash entry points in a layout with no sibling checkout.
     examples = tmp_path / "bridge/examples/scale-down/02-layer-by-layer"
@@ -488,6 +518,7 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
         **os.environ,
         "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
         "VIRTUAL_ENV": str(env_dir),
+        "NSYS_BIN": str(nsys),
         "LBL_TEST_PYTHON": str(python),
         "LBL_TEST_SCHEDULE": str(schedule),
         "LBL_TEST_TRAIN_LOG": f"{iterations}LAYER_BY_LAYER_RESULT {json.dumps(metrics)}\n",
@@ -497,14 +528,14 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
     env.pop("PYTHONPATH", None)
     env.pop("CUDA_VISIBLE_DEVICES", None)
     results = tmp_path / "results"
+    profile_args = ("--profile", "none") if profile == "none" else ()
     proc = subprocess.run(
         [
             "bash",
             str(cases / f"{case_name}.sh"),
             "--output-dir",
             str(results),
-            "--profile",
-            "none",
+            *profile_args,
             "--steps",
             str(steps),
         ],
@@ -519,12 +550,18 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
     launch = json.loads((result / "launch.json").read_text())
     assert launch["megatron_core_version"] == "99.1"
     assert launch["python_executable"] == str(python)
+    assert launch["profile"] == profile
     if case_name == "27-cpu-offload-throughput":
         assert launch["model"] == "Qwen/Qwen3.8-27B"
         assert launch["cuda_graph_level"] == 2
-        throughput = json.loads((result / "throughput.json").read_text())
-        assert throughput["step_ms"] == {"5": 1000.0}
-        assert throughput["median_tokens_per_second"] == 262144
+        if profile == "nsys":
+            assert launch["nsys_cuda_graph_trace"] == "node"
+            assert (result / launch["nsys_report"]).stat().st_size > 0
+            assert not list(result.glob("*.sqlite"))
+        else:
+            throughput = json.loads((result / "throughput.json").read_text())
+            assert throughput["step_ms"] == {"5": 1000.0}
+            assert throughput["median_tokens_per_second"] == 262144
     assert (result / "megatron_lm_revision.txt").read_text().strip() == revision
     hashes = json.loads((result / "source_sha256.json").read_text())
     assert (

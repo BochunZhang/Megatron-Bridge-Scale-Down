@@ -237,7 +237,11 @@ case "${profile}" in
         [[ "${profile_end}" =~ ^[1-9][0-9]*$ ]] && (( profile_start < profile_end && profile_end <= steps )) ||
             fail "Profile range must fit in the training step count."
         model_name+="-capture_${profile_start}_${profile_end}"
-        args+=(--nsys-version 2026.6.1 --profile-start "${profile_start}" --profile-end "${profile_end}");;
+        args+=(--nsys-version 2026.6.1 --profile-start "${profile_start}" --profile-end "${profile_end}")
+        if [[ "${requirement}" == benchmark ]]; then
+            model_name+="-graph_trace_node"
+            args+=(--nsys-cuda-graph-trace node)
+        fi;;
     *) fail "--profile must be nsys or none";;
 esac
 
@@ -321,9 +325,6 @@ if [[ "${profile}" == nsys && ( "${verify_copy}" == true || -n "${verify_cast}" 
     if [[ "${verify_copy}" == true ]]; then
         trace_args+=(--require activation.offload.dx --require activation.reload.dy
             --require fsdp.cpu_grad.d2h --require fsdp.weight.prefetch_h2d)
-    fi
-    if [[ "${requirement}" == benchmark ]]; then
-        trace_args+=(--require activation.reload --require fsdp.weight.prefetch_h2d --shared-h2d)
     fi
     if [[ -n "${verify_cast}" ]]; then
         trace_args+=(--weight-cast "${verify_cast}")

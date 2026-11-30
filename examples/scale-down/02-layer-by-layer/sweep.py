@@ -245,6 +245,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--cpu-threads", type=_positive, default=32)
     parser.add_argument("--profile", choices=("none", "nsys"), default="none")
     parser.add_argument("--nsys-version", default=_NSYS_VERSION)
+    parser.add_argument("--nsys-cuda-graph-trace", choices=("graph", "node"), help="Nsight CUDA Graph granularity")
     parser.add_argument("--override", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--implementation-case", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--deterministic", action="store_true")
@@ -278,6 +279,8 @@ def _arguments() -> argparse.Namespace:
         parser.error("an alternate activation SSD backend requires --activation-tier nvme")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.nsys_version):
         parser.error("--nsys-version must have format YEAR.MINOR.PATCH")
+    if args.nsys_cuda_graph_trace is not None and args.profile != "nsys":
+        parser.error("--nsys-cuda-graph-trace requires --profile nsys")
     if any("=" not in override or not override.split("=", 1)[0] for override in args.override):
         parser.error("--override expects KEY=VALUE")
     overrides = dict(value.split("=", 1) for value in args.override)
@@ -511,7 +514,10 @@ def _command(
         prof = _nsys_launcher(
             "--nsys-command", getattr(args, "nsys_version", _NSYS_VERSION), str(report.with_suffix(""))
         )
-        command = [*map(os.fsdecode, prof.split(b"\0")[:-1]), *command]
+        profile_command = list(map(os.fsdecode, prof.split(b"\0")[:-1]))
+        if args.nsys_cuda_graph_trace is not None:
+            profile_command.append(f"--cuda-graph-trace={args.nsys_cuda_graph_trace}")
+        command = [*profile_command, *command]
     return [
         "env",
         "-u",
@@ -735,6 +741,7 @@ def _write_launch(
         "profile_start": args.profile_start,
         "profile_end": args.profile_end,
         "nsys_version": nsys_version,
+        "nsys_cuda_graph_trace": args.nsys_cuda_graph_trace,
         "nsys_report": _profile_report(args, args.layers[0], results).name if nsys_version else None,
         "gpu_metrics_hz": None,
         "gloo_socket_ifname": worker_overrides["GLOO_SOCKET_IFNAME"],

@@ -132,8 +132,9 @@ per-rank peak RSS recorded in the node logs.
 Both benchmarks default to CUDA Graph L2 and Nsight Systems profiling.
 They warm up for three steps and capture the CUDA graphs on iteration 4.
 Nsight Systems captures iteration 8 by default, or the last iteration
-for shorter runs, and writes a `.nsys-rep` in each participating node's
-result directory. A `--profile none` run measures throughput from
+for shorter runs. It uses `--cuda-graph-trace=node` to show individual
+GPU graph operations and writes a `.nsys-rep` in each participating
+node's result directory. A `--profile none` run measures throughput from
 iteration 5. Use `--cuda-graph-level 0` for an eager comparison. Case 27
 also accepts Graph L3 with one layer per checkpoint.
 
@@ -192,9 +193,22 @@ bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 
 The priority copy queue lets ready activation H2D pass weight prefetch and
 weight demand at the next DMA chunk boundary. The cases use 4 MiB chunks
 and one in-flight chunk per direction. Other C2C, HBM and NCCL traffic still
-shares hardware with the copies. `--profile nsys` verifies that
-activation reload and parameter prefetch actually use the same priority
-H2D stream and records bytes and DMA durations in `trace.copy.csv`.
+shares hardware with the copies.
+
+Copy the original `.nsys-rep` files to the analysis machine. Open them in
+Nsight Systems to inspect the graph nodes. To check copy placement and
+online casting, export and analyze each report locally. Use the configured
+`--copy-chunk-bytes` value if it differs from 4194304.
+
+```bash
+case_dir=examples/scale-down/02-layer-by-layer/02-implement
+report=/path/to/downloaded/node0/report.nsys-rep
+sqlite="$(dirname "$report")/trace.sqlite"
+nsys export --type=sqlite --output="$sqlite" "$report"
+python3 "$case_dir/analyse_copy_trace.py" "$sqlite" \
+  --chunk-bytes 4194304 --weight-cast online --shared-h2d \
+  --require activation.reload --require fsdp.weight.prefetch_h2d
+```
 
 ## Cast and copy validation
 

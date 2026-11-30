@@ -11,4 +11,4 @@ exec bash "${script_dir}/implementation_common.sh" 28-nvme-offload-throughput - 
     --override model.hf_model_id=Qwen/Qwen3.8-27B \
     --override dataset.create_attention_mask=false \
     --override layer_by_layer.activation_policy=greedy --override layer_by_layer.weight_cast=online \
-    --override layer_by_layer.prefetch_nvme_groups=true --verify-weight-cast online -- "$@"
+    --override layer_by_layer.prefetch_nvme_groups=true -- "$@"
