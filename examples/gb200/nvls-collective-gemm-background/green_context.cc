@@ -3,17 +3,117 @@
 
 #include <cuda.h>
 
-#if CUDA_VERSION < 13010
-#error "Splitting distinct green context SM partitions requires CUDA 13.1 or newer"
+#include <algorithm>
+#include <vector>
+
+#if CUDA_VERSION < 13000
+#error "This green context helper requires CUDA 13.0 or newer"
 #endif
 
 namespace {
 constexpr unsigned int kMaxPartitions = 3;
+
+CUresult describe_legacy_partitions(const CUdevResource& full, unsigned int partition_count,
+                                    const unsigned int* requested_sms, CUdevResourceDesc* descriptors) {
+  const unsigned int alignment = full.sm.smCoscheduledAlignment;
+  if (alignment == 0) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+  const unsigned int minimum = std::max(full.sm.minSmPartitionSize, alignment);
+  const unsigned int group_sms = (minimum + alignment - 1) / alignment * alignment;
+  const bool use_remaining = requested_sms[partition_count - 1] == 0;
+  const unsigned int reserved_count = partition_count - (use_remaining ? 1 : 0);
+
+  unsigned int reserved_sms = 0;
+  for (unsigned int i = 0; i < reserved_count; ++i) {
+    const unsigned int count = requested_sms[i];
+    if (count == 0 || count % group_sms != 0 || count > full.sm.smCount - reserved_sms) {
+      return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+    }
+    reserved_sms += count;
+  }
+  if (reserved_sms == 0 || (use_remaining && reserved_sms == full.sm.smCount)) {
+    return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+  }
+
+  // Build each reserved partition from disjoint groups returned by one split.
+  // For example, AG=8 and RS=16 take one and two eight-SM groups respectively.
+  const unsigned int groups_needed = reserved_sms / group_sms;
+  unsigned int groups_found = groups_needed;
+  std::vector<CUdevResource> groups(groups_needed);
+  CUdevResource remaining{};
+  CUresult result = cuDevSmResourceSplitByCount(groups.data(), &groups_found, &full,
+                                               use_remaining ? &remaining : nullptr, 0, group_sms);
+  if (result != CUDA_SUCCESS) return result;
+  if (groups_found != groups_needed) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+  for (const auto& group : groups) {
+    if (group.sm.smCount != group_sms) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+  }
+
+  unsigned int first_group = 0;
+  for (unsigned int i = 0; i < reserved_count; ++i) {
+    const unsigned int count = requested_sms[i] / group_sms;
+    result = cuDevResourceGenerateDesc(&descriptors[i], groups.data() + first_group, count);
+    if (result != CUDA_SUCCESS) return result;
+    first_group += count;
+  }
+  if (use_remaining) {
+    result = cuDevResourceGenerateDesc(&descriptors[reserved_count], &remaining, 1);
+  }
+  return result;
+}
+
+#if CUDA_VERSION >= 13010
 #if CUDA_VERSION >= 13020
 constexpr unsigned int kBackfill = CU_DEV_SM_RESOURCE_GROUP_BACKFILL;
 #else
 constexpr unsigned int kBackfill = CU_DEV_SM_RESOURCE_SPLIT_BACKFILL;
 #endif
+using SplitGroups = decltype(&cuDevSmResourceSplit);
+
+CUresult describe_explicit_partitions(SplitGroups split, const CUdevResource& full, unsigned int partition_count,
+                                      const unsigned int* requested_sms, CUdevResourceDesc* descriptors) {
+  CU_DEV_SM_RESOURCE_GROUP_PARAMS params[kMaxPartitions]{};
+  for (unsigned int i = 0; i < partition_count; ++i) {
+    params[i].smCount = requested_sms[i];
+    params[i].flags = kBackfill;
+    if (requested_sms[i] != 0 && requested_sms[i] < full.sm.smCoscheduledAlignment) {
+      // Retain cluster support when the requested partition is smaller than the device default.
+      params[i].coscheduledSmCount = requested_sms[i] >= 4 ? 4 : 2;
+      params[i].preferredCoscheduledSmCount = params[i].coscheduledSmCount;
+    }
+  }
+
+  // A final group with smCount=0 takes the remaining SMs. A single split
+  // keeps all partitions disjoint.
+  CUdevResource partitions[kMaxPartitions]{};
+  CUresult result = split(partitions, partition_count, &full, nullptr, 0, params);
+  if (result != CUDA_SUCCESS) return result;
+  for (unsigned int i = 0; i < partition_count; ++i) {
+    result = cuDevResourceGenerateDesc(&descriptors[i], &partitions[i], 1);
+    if (result != CUDA_SUCCESS) return result;
+  }
+  return CUDA_SUCCESS;
+}
+#endif
+
+CUresult describe_partitions(const CUdevResource& full, unsigned int partition_count,
+                             const unsigned int* requested_sms, CUdevResourceDesc* descriptors) {
+#if CUDA_VERSION >= 13010
+  int driver_version = 0;
+  CUresult result = cuDriverGetVersion(&driver_version);
+  if (result != CUDA_SUCCESS) return result;
+  if (driver_version >= 13010) {
+    // Resolve the newer symbol at runtime so the helper also loads on a CUDA 13.0 driver.
+    void* split = nullptr;
+    result = cuGetProcAddress("cuDevSmResourceSplit", &split, 13010, CU_GET_PROC_ADDRESS_DEFAULT, nullptr);
+    if (result != CUDA_SUCCESS) return result;
+    if (split != nullptr) {
+      return describe_explicit_partitions(reinterpret_cast<SplitGroups>(split), full, partition_count,
+                                          requested_sms, descriptors);
+    }
+  }
+#endif
+  return describe_legacy_partitions(full, partition_count, requested_sms, descriptors);
+}
 }  // namespace
 
 extern "C" CUresult gb200_create_green_streams(
@@ -29,28 +129,12 @@ extern "C" CUresult gb200_create_green_streams(
   result = cuDeviceGetDevResource(device, &full, CU_DEV_RESOURCE_TYPE_SM);
   if (result != CUDA_SUCCESS) return result;
 
-  CU_DEV_SM_RESOURCE_GROUP_PARAMS params[kMaxPartitions]{};
-  for (unsigned int i = 0; i < partition_count; ++i) {
-    params[i].smCount = requested_sms[i];
-    params[i].flags = kBackfill;
-    if (requested_sms[i] != 0 && requested_sms[i] < full.sm.smCoscheduledAlignment) {
-      // Retain cluster support when the requested partition is smaller than the device default.
-      params[i].coscheduledSmCount = requested_sms[i] >= 4 ? 4 : 2;
-      params[i].preferredCoscheduledSmCount = params[i].coscheduledSmCount;
-    }
-  }
-
-  // A final group with smCount=0 takes the remaining SMs. A single split
-  // keeps all partitions disjoint.
-  CUdevResource partitions[kMaxPartitions]{};
-  result = cuDevSmResourceSplit(partitions, partition_count, &full, nullptr, 0, params);
+  CUdevResourceDesc descriptors[kMaxPartitions]{};
+  result = describe_partitions(full, partition_count, requested_sms, descriptors);
   if (result != CUDA_SUCCESS) return result;
   unsigned int assigned_sms = 0;
   for (unsigned int i = 0; i < partition_count; ++i) {
-    CUdevResourceDesc descriptor;
-    result = cuDevResourceGenerateDesc(&descriptor, &partitions[i], 1);
-    if (result != CUDA_SUCCESS) return result;
-    result = cuGreenCtxCreate(&contexts[i], descriptor, device, CU_GREEN_CTX_DEFAULT_STREAM);
+    result = cuGreenCtxCreate(&contexts[i], descriptors[i], device, CU_GREEN_CTX_DEFAULT_STREAM);
     if (result != CUDA_SUCCESS) return result;
     CUdevResource actual{};
     result = cuGreenCtxGetDevResource(contexts[i], &actual, CU_DEV_RESOURCE_TYPE_SM);

@@ -43,8 +43,8 @@ def create_green_streams(
 
     version = ctypes.c_int()
     check(driver.cuDriverGetVersion(ctypes.byref(version)), "cuDriverGetVersion")
-    if version.value < 13010:
-        raise RuntimeError(f"--green-ag/--green-rs require a CUDA 13.1 or newer driver, got {version.value}")
+    if version.value < 13000:
+        raise RuntimeError(f"--green-ag/--green-rs require a CUDA 13.0 or newer driver, got {version.value}")
 
     helper = ctypes.CDLL(str(library))
     create, destroy = helper.gb200_create_green_streams, helper.gb200_destroy_green_streams

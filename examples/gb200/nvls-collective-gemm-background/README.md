@@ -56,7 +56,9 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
     --gemm --green-ag --green-rs 16 --cuda-graph
 ```
 
-启用时需要 CUDA 13.1 或更新版本的 toolkit、驱动及 C++ 编译器。启动器从 `CUDA_HOME`（默认 `/usr/local/cuda`）编译 CUDA Driver API helper。`--green-ag` 用于 SM kernel 版 AG。使用 `--copy-engine` 时可用 `--green-rs` 隔离 RS。
+启用时需要 CUDA 13.0 或更新版本的 toolkit、驱动及 C++ 编译器。启动器从 `CUDA_HOME`（默认 `/usr/local/cuda`）编译 CUDA Driver API helper。`--green-ag` 用于 SM kernel 版 AG。使用 `--copy-engine` 时可用 `--green-rs` 隔离 RS。
+
+CUDA 13.0 使用 `cuDevSmResourceSplitByCount` 从同一次切分获得等规格 SM 组，再按请求组合出 AG 和 RS 的分区。通信的 SM 数必须符合 GPU 的分组粒度，GB200 通常是 8 个 SM 的倍数。其余操作使用该次切分返回的剩余 SM，程序会核对实际分配数量。toolkit 和驱动都支持 CUDA 13.1 的 `cuDevSmResourceSplit` 时，helper 逐分区指定 SM 数。 [CUDA 13.0 Driver API](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html)
 
 通信结束后，SM 分区保持到 context 销毁。剩余分区上的 GEMM 仍使用原来的 SM。要在通信结束后使用那部分 SM，可等待通信完成事件，再向拥有相应分区的 green context stream 提交新的工作。 [CUDA Green Context 生命周期](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GREEN__CONTEXTS.html)
 
