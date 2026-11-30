@@ -1,13 +1,15 @@
 # Qwen 27B 单层低精度 TP overlap
 
-该矩阵默认从 Qwen3.5-27B text recipe 裁出一个 gated full-attention decoder layer，也可选择 Qwen3.8-27B。使用 mock 数据、随机初始化、`seq=4096`、`CP=PP=EP=1`，两组均开启 sequence parallelism 和 Transformer Engine TP overlap，使用 eager 执行。每个 case 跑 20 步，两个布局均为 MBS 1、每个 DP rank 每步一个 microbatch。
+该矩阵默认从 Qwen3.5-27B text recipe 裁出一个 gated full-attention decoder layer，也可选择 Qwen3.8-27B。使用 mock 数据、随机初始化、`seq=4096`、`CP=PP=EP=1`，两组均开启 sequence parallelism、Transformer Engine TP overlap 和 CUDA Graph。每个 case 跑 20 步，两个布局均为 MBS 1、每个 DP rank 每步一个 microbatch。
 
 | 入口 | 默认 GPU 数 | 默认 TP | 默认 DP | 默认 GBS |
 | --- | ---: | ---: | ---: | ---: |
 | [DDP + distributed optimizer](01_run_ddp_tp_precision.sh) | 4 | 4 | 1 | 1 |
 | [Megatron FSDP-3](02_run_fsdp-3_tp_precision.sh) | 16 | 4 | 4 | 4 |
 
-DDP 固定 4 卡，保留 optimizer step 内同步参数路径。FSDP-3 使用 `optim_grads_params`，forward 和 backward 按需聚合参数，optimizer 更新本地分片。
+DDP 固定 4 卡，保留 optimizer step 内同步参数路径，使用 Transformer Engine 捕获 attention 和 MLP。FSDP-3 使用 `optim_grads_params` 和 `full_iteration` CUDA Graph，forward 和 backward 按需聚合参数，optimizer 更新本地分片。
+
+两个入口默认依次尝试下表的五种精度。`--precision` 可选择其中几项。每个 case 启动前通过 `nvidia-smi --reset-gpu-clocks` 恢复自动频率。
 
 | `--precision` | Linear | Dot-product attention |
 | --- | --- | --- |
@@ -46,4 +48,4 @@ bash "$study/02_run_fsdp-3_tp_precision.sh" --gpus 8 --tp 2 --fsdp 4 --head-dim 
 
 ## 取数
 
-结果写入 `results/01-analyse/06-low-precision-tp/$RUN_DATE/`。每个 case 的 `nodeN/` 保留 `launch.json`、`config.yaml`、`command.txt`、`train.log` 和 `run_info.txt`。用默认 `--profile none` 的稳态训练日志比较完整 step 耗时及 TFLOP/s/GPU。加 `--profile nsys` 会在 node 0 捕获第 8 个训练 step，便于查看 decoder 的 attention、MLP 和 TP Userbuffers，以及数据并行的 AG/RS 与 optimizer。单层模型的完整 step 耗时也包含 embedding、LM head 和 loss。
+结果写入 `results/01-analyse/06-low-precision-tp/$RUN_DATE/`。每个 case 的 `nodeN/` 保留 `launch.json`、`config.yaml`、`command.txt`、`train.log` 和 `run_info.txt`。默认 `--profile nsys` 在 node 0 捕获第 8 个训练 step，展开 CUDA Graph 内的 kernel，保存原始 `.nsys-rep` 供本地分析。SQLite 导出和 Nsight 统计均关闭。显式使用 `--profile none` 可以采集无 profiler 的训练日志，CUDA Graph 仍开启。单层模型的完整 step 耗时也包含 embedding、LM head 和 loss。

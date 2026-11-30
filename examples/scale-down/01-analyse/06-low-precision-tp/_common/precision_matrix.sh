@@ -6,7 +6,7 @@ precision_matrix_usage() {
     printf 'Usage: %s [options]\n\n' "${0##*/}"
     cat <<'USAGE'
 Benchmark one gated full-attention decoder layer at sequence length 4096
-with sequence parallelism and TE TP communication overlap.
+with sequence parallelism, TE TP communication overlap, and CUDA graphs.
 
 USAGE
     if [[ "$1" == 3 ]]; then
@@ -32,9 +32,9 @@ USAGE
   --precision PRECISION[,PRECISION...]
                                  bf16, mxfp8, nvfp4, mxfp8-linear-fp8-dpa,
                                  nvfp4-linear-fp8-dpa (default: all five)
-  --profile none|nsys            Steady-state timing or a node-0 trace (default: none)
+  --profile none|nsys            Capture an .nsys-rep on node 0 (default: nsys)
   --results-root DIR             Store this run under DIR/$RUN_DATE
-  --unlock                       Use automatic GPU clocks instead of locking to TDP
+  --unlock                       Use automatic GPU clocks (default)
   --dry-run                      Print resolved commands without starting workers
   -h, --help                     Show this help
 USAGE
@@ -54,7 +54,7 @@ run_precision_matrix() {
     local run_date="${RUN_DATE:-$(date +%y%m%d-%H%M%S)}"
     local master_port="${MASTER_PORT:-29501}"
     local gpus="" tp="" dp="" gpus_per_node=4
-    local model=27b head_dim=256 profile=none
+    local model=27b head_dim=256 profile=nsys
     local -a precisions=(bf16 mxfp8 nvfp4 mxfp8-linear-fp8-dpa nvfp4-linear-fp8-dpa)
     local -a run_options=()
 
@@ -92,7 +92,8 @@ run_precision_matrix() {
                 esac
                 shift 2
                 ;;
-            --unlock|--dry-run) run_options+=("$1"); shift;;
+            --unlock) shift;;  # Automatic GPU clocks are the default.
+            --dry-run) run_options+=("$1"); shift;;
             -h|--help) precision_matrix_usage "${fsdp_level}"; return 0;;
             *) precision_matrix_die "Unknown option '$1'";;
         esac
@@ -150,9 +151,9 @@ run_precision_matrix() {
     local -a common=(
         --model "${model}" --gpus "${gpus}" --nproc-per-node "${gpus_per_node}" --nnodes "$((gpus / gpus_per_node))"
         --fsdp "${fsdp_level}" --tp "${tp}" --cp 1 --ep 1 --tp-comm-overlap
-        --seq 4096 --num-layers 1 --full --mtp-num-layers 0 --cuda-graph off
+        --seq 4096 --num-layers 1 --full --mtp-num-layers 0 --cuda-graph on
         --mbs 1 --gbs "${dp}" --train-iters 20 --label-dtype-and-dp
-        --profile "${profile}" --profile-start 7 --profile-end 8
+        --profile "${profile}" --profile-start 7 --profile-end 8 --nsys-report-only --unlock
         --results-root "${results_root}/${run_date}" --run-date "${run_date}" --stable-result-dir
         --run-name "head_dim_${head_dim}" --override "model.kv_channels=${head_dim}"
         --override logger.log_throughput=true
