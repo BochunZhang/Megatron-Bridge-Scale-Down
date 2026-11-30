@@ -245,6 +245,7 @@ PY
     env_file="${work}/torch-${TORCH_TAG#v}-build.env"
     runtime_reqs="${work}/torch-${TORCH_TAG#v}-runtime-requirements.txt"
     PYTORCH_BUILD_VERSION="$torch_version" "$bpy" - "$torch_src" "$cuda_short" "$runtime_reqs" "$host_arch" >"$env_file" <<'PY'
+import ast
 import importlib.util
 import shlex
 import sys
@@ -254,16 +255,26 @@ src, cuda, runtime_reqs = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 host_arch = sys.argv[4]
 
 
-def load(path):
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+spec = importlib.util.spec_from_file_location("build_env_setup", src / ".ci/manywheel/build_env_setup.py")
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+env = setup.cuda_build_env(cuda, host_arch)
 
-
-env = load(src / ".ci/manywheel/build_env_setup.py").cuda_build_env(cuda, host_arch)
-matrix = load(src / ".github/scripts/generate_binary_build_matrix.py")
-reqs = [req.strip() for req in matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[cuda].split("|")]
+# Importing the CI matrix also runs release checks that depend on optional_submodules.
+matrix_path = src / ".github/scripts/generate_binary_build_matrix.py"
+matrix = ast.parse(matrix_path.read_text(encoding="utf-8"), filename=str(matrix_path))
+for statement in matrix.body:
+    if isinstance(statement, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == "PYTORCH_EXTRA_INSTALL_REQUIREMENTS"
+        for target in statement.targets
+    ):
+        requirements = ast.literal_eval(statement.value).get(cuda)
+        break
+else:
+    requirements = None
+if requirements is None:
+    sys.exit(f"missing PYTORCH_EXTRA_INSTALL_REQUIREMENTS[{cuda}] in {matrix_path}")
+reqs = [req.strip() for req in requirements.split("|")]
 dropped = [req for req in reqs if req.startswith("nvidia-nccl-")]
 if not dropped:
     sys.exit(f"no nvidia-nccl-* in PYTORCH_EXTRA_INSTALL_REQUIREMENTS[{cuda}]; re-check the RPATH replacement")
@@ -565,7 +576,8 @@ else
 fi
 
 echo "=== torch features and torchvision"
-features="$("$target_py" - "$arch" 2>&1 <<'PY'
+check_torch_features() {
+    "$target_py" - "$arch" <<'PY'
 import sys
 
 import torch
@@ -612,7 +624,8 @@ if torch.cuda.is_available():
 else:
     emit(False, "no GPU visible for the CUDA nms run", otherwise="warn")
 PY
-)" || die "torch / torchvision feature checks failed"$'\n'"$features"
+}
+features="$(check_torch_features 2>&1)" || die "torch / torchvision feature checks failed"$'\n'"$features"
 # One "status|message" line per check.
 while IFS='|' read -r status message; do
     case "$status" in
