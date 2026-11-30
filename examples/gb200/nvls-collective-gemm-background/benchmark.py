@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run lockstep pairs of symmetric NCCL collectives with optional BF16 GEMMs."""
+"""Run selected symmetric NCCL collectives and BF16 GEMMs in lockstep."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import argparse
 import ctypes
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -28,7 +29,12 @@ sys.path[:0] = [str(_GB200_EXAMPLES / directory) for directory in ("hbm-conflict
 
 from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
 from mbench.gate import LaunchGate  # noqa: E402
-from nvls_collective_benchmark import COPY_ENGINE_NVLS_SYNC, nccl_debug_path, parse_tuning_line  # noqa: E402
+from nvls_collective_benchmark import (  # noqa: E402
+    COPY_ENGINE_NVLS_SYNC,
+    _calibrate_sleep_cycles_per_ms,
+    nccl_debug_path,
+    parse_tuning_line,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -135,6 +141,7 @@ def _enqueue_round(
     capture: bool,
     round_index: int | None,
     ce_shard_bytes: int | None = None,
+    delay_cycles: dict[str, int] | None = None,
 ) -> None:
     timing.origin.record(control)
     # In a capture the fork and join need internal dependency events.
@@ -144,6 +151,8 @@ def _enqueue_round(
         begin, end = timing.intervals[name]
         with torch.cuda.stream(stream):
             stream.wait_event(ready)
+            if delay_cycles and (cycles := delay_cycles.get(name, 0)) > 0:
+                torch.cuda._sleep(cycles)
             begin.record(stream)
             for index, launch in enumerate(launches):
                 operation = f"gemm/{index}" if name == "gemm" else name
@@ -163,7 +172,13 @@ def _enqueue_round(
     timing.done.record(control)
 
 
-def _capture_round(operations: list[_Operation], control: torch.cuda.Stream, *, cleanup: ExitStack) -> _CapturedRound:
+def _capture_round(
+    operations: list[_Operation],
+    control: torch.cuda.Stream,
+    *,
+    cleanup: ExitStack,
+    delay_cycles: dict[str, int] | None = None,
+) -> _CapturedRound:
     graph = torch.cuda.CUDAGraph()
     timing = _RoundTiming(operations, capture=True)
 
@@ -176,7 +191,7 @@ def _capture_round(operations: list[_Operation], control: torch.cuda.Stream, *, 
     # Keep tensors and timing events alive until the graph has been destroyed.
     cleanup.callback(reset_graph, operations, timing)
     with torch.cuda.graph(graph, stream=control):
-        _enqueue_round(operations, control, timing, capture=True, round_index=None)
+        _enqueue_round(operations, control, timing, capture=True, round_index=None, delay_cycles=delay_cycles)
     return graph, timing
 
 
@@ -188,16 +203,23 @@ def _run_round(
     round_index: int | None,
     captured: _CapturedRound | None = None,
     ce_shard_bytes: int | None = None,
+    delay_cycles: dict[str, int] | None = None,
 ) -> dict[str, float]:
     timing = _RoundTiming(operations, capture=False) if captured is None else captured[1]
 
     gate.arm(control)
     try:
-        # Queue both communications first. All three streams are released by
-        # the same event and the two NCCL streams have the higher priority.
+        # Queue communication before GEMM. The same event releases all streams,
+        # with NCCL on the higher-priority streams.
         if captured is None:
             _enqueue_round(
-                operations, control, timing, capture=False, round_index=round_index, ce_shard_bytes=ce_shard_bytes
+                operations,
+                control,
+                timing,
+                capture=False,
+                round_index=round_index,
+                ce_shard_bytes=ce_shard_bytes,
+                delay_cycles=delay_cycles,
             )
         else:
             graph, _ = captured
@@ -270,12 +292,14 @@ def _validate_ce_routing(shard_bytes: int) -> None:
         raise RuntimeError(f"Expected {expected} for CE AllGather in {path}, found {all_gather}")
 
 
-def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_bytes: int) -> dict[str, object]:
+def _collective_bandwidth(
+    timings_by_rank: list[list[dict[str, float]]], size_bytes: int, *, collectives: tuple[str, ...]
+) -> dict[str, object]:
     """Aggregate completion latency and effective payload rate across all ranks."""
     rounds = []
     for index, rank_timings in enumerate(zip(*timings_by_rank, strict=True)):
         result: dict[str, int | float] = {"round": index}
-        for op in ("ag", "rs"):
+        for op in collectives:
             key = f"{op}_completion_ms"
             result[key] = max(timing[key] for timing in rank_timings)
             result[f"{op}_algbw_gbps"] = size_bytes / (result[key] * 1e6)
@@ -288,7 +312,7 @@ def _collective_bandwidth(timings_by_rank: list[list[dict[str, float]]], size_by
         "time_basis": "Maximum rank-local CUDA event duration from round origin to collective completion",
         "rounds": rounds,
     }
-    for op in ("ag", "rs"):
+    for op in collectives:
         key = f"{op}_algbw_gbps"
         rates = [row[key] for row in rounds]
         summary[key] = {"median": median(rates), "min": min(rates), "max": max(rates)}
@@ -299,40 +323,63 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     rank = dist.get_rank()
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
+    collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
+    delays_us = {
+        name: us for name, us in (("ag", args.delay_ag), ("rs", args.delay_rs)) if name in collectives and us > 0
+    }
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
-    ag_transport = "ce-multicast" if args.copy_engine else "stmc"
     gemm_count = args.gemm_count if args.gemm else 0
     mode = "gemm" if args.gemm else "no-gemm"
+    if len(collectives) == 2:
+        workload = mode
+    elif collectives:
+        workload = f"{collectives[0]}-{mode}"
+    else:
+        workload = "gemm-only"
     execution = "graph" if args.cuda_graph else "eager"
     transport_tag = "ce-multicast-" if args.copy_engine else ""
+    payload_tag = f"-{args.size_mib}MiB" if collectives else ""
+    delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
-        f"{mode}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}-{args.size_mib}MiB-"
+        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}{payload_tag}{delay_tag}-"
         f"gemm{shape}-count{gemm_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
-    if size_bytes % (world * 2) != 0:
-        raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
-    _check_nccl_env(ce_shard_bytes)
-    if args.cuda_graph:
-        _require_graph_driver()
-
-    nccl = _loaded_nccl()
-    library = Path(nccl._name).resolve()
-    if args.nccl_lib is not None and library != args.nccl_lib.resolve():
-        raise RuntimeError(f"PyTorch loaded {library} instead of {args.nccl_lib}")
-    version = ctypes.c_int()
-    _check_nccl(nccl, nccl.ncclGetVersion(ctypes.byref(version)), "ncclGetVersion")
-    if version.value < 23203:
-        raise RuntimeError(f"NCCL 2.32.3 or newer is required, got version code {version.value}")
-    ag_signature = nccl.ncclAllGather.argtypes
-    nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
-
+    library = None
+    nccl_version = None
+    communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
-    ag, rs = (
-        _SymmetricCollective(nccl, device, name=name, size_bytes=size_bytes, priority=high_priority, cleanup=cleanup)
-        for name in ("ag", "rs")
-    )
-    operations: list[_Operation] = [("ag", ag.stream, (ag.launch,)), ("rs", rs.stream, (rs.launch,))]
+    if collectives:
+        if size_bytes % (world * 2) != 0:
+            raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
+        _check_nccl_env(ce_shard_bytes)
+        if args.cuda_graph:
+            _require_graph_driver()
+
+        nccl = _loaded_nccl()
+        library = Path(nccl._name).resolve()
+        if args.nccl_lib is not None and library != args.nccl_lib.resolve():
+            raise RuntimeError(f"PyTorch loaded {library} instead of {args.nccl_lib}")
+        version = ctypes.c_int()
+        _check_nccl(nccl, nccl.ncclGetVersion(ctypes.byref(version)), "ncclGetVersion")
+        nccl_version = version.value
+        if nccl_version < 23203:
+            raise RuntimeError(f"NCCL 2.32.3 or newer is required, got version code {nccl_version}")
+        if args.rs:
+            ag_signature = nccl.ncclAllGather.argtypes
+            nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
+        communicators = {
+            name: _SymmetricCollective(
+                nccl, device, name=name, size_bytes=size_bytes, priority=high_priority, cleanup=cleanup
+            )
+            for name in collectives
+        }
+    operations: list[_Operation] = [
+        (name, collective.stream, (collective.launch,)) for name, collective in communicators.items()
+    ]
+    if delays_us:
+        # NCCL's implicit launch ordering follows enqueue order across communicators.
+        operations.sort(key=lambda operation: delays_us.get(operation[0], 0.0))
 
     if args.gemm:
         m, n, k = args.gemm_shape
@@ -348,29 +395,36 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         operations.append(("gemm", gemm_stream, (gemm,) * gemm_count))
 
     # Connect each operation once before holding any CUDA stream behind the gate.
-    ag.launch()
-    ag.stream.synchronize()
-    rs.launch()
-    rs.stream.synchronize()
+    for collective in communicators.values():
+        collective.launch()
+        collective.stream.synchronize()
     if args.gemm:
         gemm_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(gemm_stream):
             gemm()
     torch.cuda.synchronize(device)
+    delay_cycles = {}
+    if delays_us:
+        cycles_per_us = _calibrate_sleep_cycles_per_ms() / 1000
+        for name, us in delays_us.items():
+            cycles = us * cycles_per_us
+            if cycles >= 1 << 63:
+                raise ValueError(f"{name.upper()} delay exceeds CUDA sleep's cycle range")
+            delay_cycles[name] = max(1, round(cycles))
     control = torch.cuda.Stream(device=device)
     gate = LaunchGate(timeout_s=30.0)
     cleanup.callback(gate.close)
     for _ in range(WARMUP_ROUNDS):
-        _run_round(operations, control, gate, round_index=None)
+        _run_round(operations, control, gate, round_index=None, delay_cycles=delay_cycles)
 
     captured = None
     if args.cuda_graph:
-        captured = _capture_round(operations, control, cleanup=cleanup)
+        captured = _capture_round(operations, control, cleanup=cleanup, delay_cycles=delay_cycles)
         for _ in range(WARMUP_ROUNDS):
             _run_round(operations, control, gate, round_index=None, captured=captured)
 
-    ag.output.zero_()
-    rs.output.zero_()
+    for collective in communicators.values():
+        collective.output.zero_()
     if args.gemm:
         sample = out[-4:, -4:]
         reference = (a[-4:].float() @ b[:, -4:].float()).to(out.dtype)
@@ -385,10 +439,21 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         if capture_owner:
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
-        with nvtx.range(f"nvls-gemm-case/{case_name}"):
+        with (
+            nvtx.range(f"nvls-gemm-case/{case_name}"),
+            nvtx.range(f"nvls-gemm-delay-us/{delays_us.get('ag', 0.0)}/{delays_us.get('rs', 0.0)}")
+            if delays_us
+            else nullcontext(),
+        ):
             timings = [
                 _run_round(
-                    operations, control, gate, round_index=index, captured=captured, ce_shard_bytes=ce_shard_bytes
+                    operations,
+                    control,
+                    gate,
+                    round_index=index,
+                    captured=captured,
+                    ce_shard_bytes=ce_shard_bytes,
+                    delay_cycles=delay_cycles,
                 )
                 for index in range(args.rounds)
             ]
@@ -398,8 +463,8 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
             torch.cuda.profiler.stop()
     dist.barrier()
 
-    ag.validate()
-    rs.validate()
+    for collective in communicators.values():
+        collective.validate()
     if rank == 0 and ce_shard_bytes is not None:
         _validate_ce_routing(ce_shard_bytes)
     if args.gemm:
@@ -407,8 +472,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     props = torch.cuda.get_device_properties(device)
     case_data = {
         "case_name": case_name,
+        "collectives": collectives,
         "copy_engine": args.copy_engine,
-        "ag_transport": ag_transport,
+        "ag_transport": ("ce-multicast" if args.copy_engine else "stmc") if args.ag else None,
         "cuda_graph": args.cuda_graph,
         "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
         "gemms_per_round": gemm_count,
@@ -423,27 +489,36 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         "world_size": world,
         "gpu_name": props.name,
         "gpu_uuid": str(props.uuid),
-        "nccl_library": str(library),
-        "nccl_version_code": version.value,
+        "nccl_library": str(library) if library is not None else None,
+        "nccl_version_code": nccl_version,
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
-        "payload_bytes_per_collective": size_bytes,
-        "communication_priority": high_priority,
+        "payload_bytes_per_collective": size_bytes if collectives else None,
+        "communication_priority": high_priority if collectives else None,
         "gemm_priority": low_priority if args.gemm else None,
         "rounds": timings,
     }
+    if delays_us:
+        case_data["delay_us"] = delays_us
+        data.update(delay_us=delays_us, delay_cycles=delay_cycles)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    timings_by_rank: list[list[dict[str, float]]] | None = [[] for _ in range(world)] if rank == 0 else None
-    dist.gather_object(timings, object_gather_list=timings_by_rank, dst=0)
-    if timings_by_rank is not None:
-        summary = _collective_bandwidth(timings_by_rank, size_bytes)
-        summary.update(case_data)
-        (args.output_dir / "collective_bandwidth.json").write_text(
-            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
-        )
-    logger.info("rank %d validated AG and RS after %d measured rounds", rank, args.rounds)
+    if collectives:
+        timings_by_rank: list[list[dict[str, float]]] | None = [[] for _ in range(world)] if rank == 0 else None
+        dist.gather_object(timings, object_gather_list=timings_by_rank, dst=0)
+        if timings_by_rank is not None:
+            summary = _collective_bandwidth(timings_by_rank, size_bytes, collectives=collectives)
+            summary.update(case_data)
+            (args.output_dir / "collective_bandwidth.json").write_text(
+                json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+            )
+    logger.info(
+        "rank %d validated %s after %d measured rounds",
+        rank,
+        ", ".join(op.upper() for op, _, _ in operations),
+        args.rounds,
+    )
 
 
 def _gemm_shape(value: str) -> tuple[int, int, int]:
@@ -456,6 +531,13 @@ def _gemm_shape(value: str) -> tuple[int, int, int]:
     return m, n, k
 
 
+def _delay_us(value: str) -> float:
+    delay = float(value)
+    if not math.isfinite(delay):
+        raise argparse.ArgumentTypeError("Expected a finite delay in microseconds")
+    return max(0.0, delay)
+
+
 def main() -> None:
     """Launch one measured case from torch.distributed.run."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -465,6 +547,19 @@ def main() -> None:
         "--gemm-count", type=int, default=DEFAULT_GEMM_COUNT, help="GEMMs per measured round (default: %(default)s)"
     )
     parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
+    parser.add_argument("--no-ag", dest="ag", action="store_false", help="Skip AllGather")
+    parser.add_argument("--no-rs", dest="rs", action="store_false", help="Skip ReduceScatter")
+    parser.add_argument(
+        "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
+    )
+    parser.add_argument(
+        "--delay-rs",
+        "--delay",
+        type=_delay_us,
+        default=0.0,
+        metavar="US",
+        help="Delay ReduceScatter after round start",
+    )
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
     parser.add_argument(
@@ -479,12 +574,16 @@ def main() -> None:
     parser.add_argument(
         "--frequency-hz", type=int, default=20000, help="Nsight GPU metric frequency for capture padding"
     )
-    parser.add_argument("--nccl-lib", type=Path, help="Verify that PyTorch has loaded this NCCL library")
+    parser.add_argument("--nccl-lib", type=Path, help="Verify the NCCL library loaded for collective runs")
     parser.add_argument("--output-dir", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--gemm", action="store_true")
     mode.add_argument("--no-gemm", dest="gemm", action="store_false")
     args = parser.parse_args()
+    if not (args.ag or args.rs or args.gemm):
+        parser.error("Enable AllGather, ReduceScatter, or GEMM")
+    if args.copy_engine and not args.ag:
+        parser.error("--copy-engine requires AllGather")
     if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
     if args.gemm_count <= 0:
@@ -499,7 +598,7 @@ def main() -> None:
         or world_size < GPUS_PER_HOST
         or world_size % GPUS_PER_HOST != 0
     ):
-        raise RuntimeError("Launch four ranks per host with all hosts in the same NVLink multicast domain")
+        raise RuntimeError("Launch four ranks per host")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("gloo")

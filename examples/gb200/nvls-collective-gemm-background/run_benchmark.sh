@@ -6,14 +6,19 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Profile concurrent symmetric AllGather and ReduceScatter, with and without BF16 GEMM.
-Run this launcher on every host in one NVLink multicast domain.
+Profile symmetric AllGather, ReduceScatter, and BF16 GEMM.
+Run this launcher on every host. Collective runs need one NVLink multicast domain.
 Each host uses four GPUs and resets their GPU clock locks before profiling.
 
   --gpu, --gpus N     Total GPU count, a multiple of four (default: 4)
   --node-rank N       Host index (default: NODE_RANK or RANK)
   --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
+  --no-ag            Skip AllGather
+  --no-rs            Skip ReduceScatter (combine with --no-ag for GEMM only)
+  --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
+  --delay-rs, --delay US
+                     Delay ReduceScatter on the GPU after the round starts (default: 0)
   --gemm              Run only with background GEMM
   --no-gemm           Run only without background GEMM
   --rounds N          Measured rounds per mode, positive integer (default: 10)
@@ -27,7 +32,7 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Override NSYS_BIN or NsightSystems-2026.6.1/bin/nsys
-  --nccl-lib PATH     Preload this libnccl.so.2 (or set NCCL_LIB)
+  --nccl-lib PATH     Preload libnccl.so.2 for collective runs (or set NCCL_LIB)
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
@@ -53,6 +58,10 @@ profile_ranks=all
 size_mib=1024
 sample_khz=20
 mode=
+run_ag=true
+run_rs=true
+delay_ag=0
+delay_rs=0
 cuda_graph=false
 copy_engine=false
 dry_run=false
@@ -61,6 +70,8 @@ while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; shift ;;
+        --no-ag) run_ag=false; shift ;;
+        --no-rs) run_rs=false; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
         --copy-engine) copy_engine=true; shift ;;
         --gemm|--no-gemm)
@@ -68,13 +79,15 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib)
+        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--delay-ag|--delay-rs|--delay)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
                 --node-rank) node_rank="$2" ;;
                 --master-addr) master_addr="$2" ;;
                 --master-port) master_port="$2" ;;
+                --delay-ag) delay_ag="$2" ;;
+                --delay-rs|--delay) delay_rs="$2" ;;
                 --rounds) rounds="$2" ;;
                 --profile-ranks) profile_ranks="$2" ;;
                 --gemm-shape) shape="$2" ;;
@@ -90,6 +103,35 @@ while (( $# )); do
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
+
+collectives=
+collective_args=()
+delay_tag=
+[[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
+[[ "$delay_rs" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-rs needs a number in microseconds"
+if $run_ag; then
+    collectives=ag
+    if [[ "$delay_ag" != -* && "$delay_ag" =~ [1-9] ]]; then
+        collective_args+=(--delay-ag "${delay_ag#+}")
+        delay_tag+="-ag-delay${delay_ag#+}us"
+    fi
+else
+    collective_args+=(--no-ag)
+fi
+if $run_rs; then
+    collectives="${collectives:+$collectives-}rs"
+    if [[ "$delay_rs" != -* && "$delay_rs" =~ [1-9] ]]; then
+        collective_args+=(--delay-rs "${delay_rs#+}")
+        delay_tag+="-rs-delay${delay_rs#+}us"
+    fi
+else
+    collective_args+=(--no-rs)
+fi
+$run_ag || ! $copy_engine || die "--copy-engine requires AllGather"
+if [[ -z "$collectives" ]]; then
+    [[ "$mode" != no-gemm ]] || die "enable AllGather, ReduceScatter, or GEMM"
+    mode=gemm
+fi
 
 [[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus % gpus_per_host == 0 )) \
     || die "--gpu/--gpus needs a total GPU count divisible by four"
@@ -111,7 +153,7 @@ fi
 [[ "$gemm_count" =~ ^[1-9][0-9]*$ ]] || die "--gemm-count must be a positive integer"
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--rounds must be a positive integer"
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ ]] || die "--size-mib must be a positive integer"
-(( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
+[[ -z "$collectives" ]] || (( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
     || die "--size-mib must split evenly into $total_gpus BF16 shards"
 [[ "$sample_khz" =~ ^[1-9][0-9]{0,2}$ ]] && (( sample_khz <= 200 )) || die "--sample-khz must be in 1..200"
 frequency_hz=$((sample_khz * 1000))
@@ -142,7 +184,7 @@ cuda_visible="$local_gpus"
 if ! $dry_run; then
     command -v nvidia-smi >/dev/null || die "nvidia-smi is required"
     command -v uv >/dev/null || die "uv is required"
-    [[ -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
+    [[ -z "$collectives" || -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
     if $captures_host; then
         command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
         [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
@@ -194,8 +236,9 @@ modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
 
 case_name() {
-    local count=0 graph_tag= ag_tag= capture_tag=
+    local count=0 graph_tag= ag_tag= capture_tag= workload=gemm-only
     [[ "$1" != gemm ]] || count="$gemm_count"
+    [[ -z "$collectives" ]] || workload="$collectives-${size_mib}MiB-$1"
     if $cuda_graph; then
         graph_tag=-cuda-graph
     fi
@@ -204,7 +247,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "ag-rs-${size_mib}MiB-$1-gemms${count}${graph_tag}${ag_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${delay_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -232,27 +275,34 @@ for mode in "${modes[@]}"; do
         env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_SYM_CTAS -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_CTA_POLICY
         -u NCCL_MIN_NCHANNELS -u NCCL_MAX_NCHANNELS -u NCCL_NCHANNELS
         "CUDA_DEVICE_ORDER=PCI_BUS_ID" "CUDA_VISIBLE_DEVICES=$cuda_visible" CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
-        "GLOO_SOCKET_IFNAME=$gloo_ifname" TORCH_NCCL_USE_COMM_NONBLOCKING=0
-        NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
-        "NCCL_SYM_CE_THRESHOLD=$ce_threshold" NCCL_LAUNCH_ORDER_IMPLICIT=1
-        NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
-        "NCCL_SYM_KERNEL=$sym_kernel"
-        NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING
-        "NCCL_DEBUG_FILE=$case_dir/nccl-%h-%p.log"
+        "GLOO_SOCKET_IFNAME=$gloo_ifname"
     )
     nccl_args=()
-    if [[ -n "$nccl_lib" ]]; then
-        worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
-        nccl_args=(--nccl-lib "$nccl_lib")
+    if [[ -n "$collectives" ]]; then
+        worker+=(
+            TORCH_NCCL_USE_COMM_NONBLOCKING=0
+            NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
+            "NCCL_SYM_CE_THRESHOLD=$ce_threshold" NCCL_LAUNCH_ORDER_IMPLICIT=1
+            NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
+            "NCCL_SYM_KERNEL=$sym_kernel"
+            NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING
+            "NCCL_DEBUG_FILE=$case_dir/nccl-%h-%p.log"
+        )
+        if [[ -n "$nccl_lib" ]]; then
+            worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
+            nccl_args=(--nccl-lib "$nccl_lib")
+        fi
     fi
     rendezvous=(--standalone)
     if (( nnodes > 1 )); then
         port="$master_port"
         [[ "$mode" != gemm ]] || port=$((master_port + 1))
         rendezvous=(--nnodes="$nnodes" --node_rank="$node_rank" --master_addr="$master_addr" --master_port="$port")
-        worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
+        if [[ -n "$collectives" ]]; then
+            worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
+        fi
     fi
-    if $cuda_graph; then
+    if $cuda_graph && [[ -n "$collectives" ]]; then
         worker+=(NCCL_GRAPH_MIXING_SUPPORT=1 NCCL_GRAPH_STREAM_ORDERING=1)
     fi
     if $copy_engine; then
@@ -273,6 +323,7 @@ for mode in "${modes[@]}"; do
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
         --gemm-count "$gemm_count" --rounds "$rounds"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
+        "${collective_args[@]+"${collective_args[@]}"}"
     )
     if $cuda_graph; then
         benchmark+=(--cuda-graph)

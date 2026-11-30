@@ -24,6 +24,7 @@ DEFAULT_ROUNDS = 10
 LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
 CE_LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/ag-ce/(\d+)")
 GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
+DELAY_KERNEL = re.compile(r"(?:^|::|\s)spin_kernel(?:\(.*\))?$")
 COLLECTIVES = {
     "ag": "ncclSymkDevKernel_AllGather_STMC",
     "rs": "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16",
@@ -185,7 +186,9 @@ def _eager_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches,
     return dict(kernels), shard
 
 
-def _graph_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches, int, int | None]:
+def _graph_kernels(
+    db: sqlite3.Connection, labels: list[str], *, delay_count: int = 0
+) -> tuple[Launches, int, int | None]:
     replays = {}
     counts = set()
     shards: set[int | None] = set()
@@ -222,7 +225,7 @@ def _graph_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches,
         # correlation ID. Node IDs stay fixed as the captured graph replays.
         parents = {(activity.pid, correlation) for activity, correlation, _, _ in launches}
         graph_ids = {graph for _, _, graph, _ in launches if graph}
-        if len(parents) != 1 or len(graph_ids) != 1:
+        if len(parents) != 1 or len(graph_ids) > 1:
             raise ValueError(
                 f"Expected one CUDA Graph launch with traced nodes for {label}, got {parents} and graphs {graph_ids}"
             )
@@ -232,12 +235,18 @@ def _graph_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches,
         if len(nodes) != len(kernel_names) or nodes.keys() & copy_nodes:
             raise ValueError(f"Duplicate CUDA Graph kernel nodes for {label}")
         pid, _ = next(iter(parents))
-        signature = (pid, graph_ids.pop(), nodes, copy_nodes)
+        # Copy-only graphs may have no graph ID in the export. The parent
+        # launch still correlates each payload copy with its replay range.
+        signature = (pid, next(iter(graph_ids), None), nodes, copy_nodes)
         if captures.setdefault(rank, signature) != signature:
             raise ValueError(f"CUDA Graph or traced node inventory changed for {label}")
+        delay_nodes = 0
         for kernel, _, _, _ in launches:
             if kernel.bytes:
                 kernels[rank, trial, "ag"].append(kernel)
+                continue
+            if delay_count and DELAY_KERNEL.search(kernel.name):
+                delay_nodes += 1
                 continue
             op = collective_ops.get(kernel.name)
             if op == "ag" and shard is not None:
@@ -247,27 +256,45 @@ def _graph_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches,
                     raise ValueError(f"Unexpected NCCL CUDA Graph kernel for {label}: {kernel.name}")
                 op = "gemm"
             kernels[rank, trial, op].append(kernel)
+        if delay_nodes != delay_count:
+            raise ValueError(f"Expected {delay_count} collective delay kernels in {label}, found {delay_nodes}")
         compute_nodes = len(kernels.get((rank, trial, "gemm"), ()))
         if compute_nodes < gemm_count or (not gemm_count and compute_nodes):
             raise ValueError(f"Declared {gemm_count} GEMMs in {label}, found {compute_nodes} compute kernel nodes")
     return dict(kernels), gemm_count, shard
 
 
-def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None]:
+def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, dict[str, float]]:
     labels = defaultdict(list)
     for (label,) in db.execute("""
         SELECT COALESCE(n.text, s.value) FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
         WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'nvls-gemm-graph/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%')
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%'
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-delay-us/%')
     """):
         labels[label.partition("/")[0]].append(label)
+    delay_labels = set(labels["nvls-gemm-delay-us"])
+    if len(delay_labels) > 1:
+        raise ValueError(f"Collective delays vary across captured ranks: {sorted(delay_labels)}")
+    delays_us = {}
+    if delay_labels:
+        delay_label = delay_labels.pop()
+        try:
+            _, ag, rs = delay_label.split("/")
+            delays = {"ag": float(ag), "rs": float(rs)}
+        except ValueError as error:
+            raise ValueError(f"Invalid collective delay range {delay_label}") from error
+        if any(not math.isfinite(value) or value < 0 for value in delays.values()):
+            raise ValueError(f"Invalid collective delay range {delay_label}")
+        delays_us = {op: value for op, value in delays.items() if value > 0}
     graph = labels["nvls-gemm-graph"]
     if graph:
         if labels["nvls-gemm"]:
             raise ValueError("Trace contains both eager and CUDA Graph launch ranges")
-        return _graph_kernels(db, graph)
+        kernels, gemm_count, shard = _graph_kernels(db, graph, delay_count=len(delays_us))
+        return kernels, gemm_count, shard, delays_us
     kernels, shard = _eager_kernels(db, labels["nvls-gemm"])
-    return kernels, None, shard
+    return kernels, None, shard, delays_us
 
 
 def _union(intervals: list[Interval]) -> list[Interval]:
@@ -280,9 +307,8 @@ def _union(intervals: list[Interval]) -> list[Interval]:
     return result
 
 
-def _intersection(window: Interval, spans: list[Interval]) -> list[Interval]:
-    start, end = window
-    return [(max(start, lo), min(end, hi)) for lo, hi in spans if lo < end and hi > start]
+def _intersection(windows: list[Interval], spans: list[Interval]) -> list[Interval]:
+    return [(max(start, lo), min(end, hi)) for start, end in windows for lo, hi in spans if lo < end and hi > start]
 
 
 def _duration(spans: list[Interval]) -> int:
@@ -296,15 +322,16 @@ def _rounds(
     rank_offset: int,
     round_count: int,
     payload: int,
+    collectives: tuple[str, ...],
     gemm_count: int,
     graph_replay: bool,
     ag_shard_bytes: int | None,
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
-    collectives = list(COLLECTIVES)
-    gemms = ["gemm"] if graph_replay and gemm_count else [f"gemm/{index}" for index in range(gemm_count)]
+    gemms = ("gemm",) if graph_replay and gemm_count else tuple(f"gemm/{index}" for index in range(gemm_count))
+    operations = collectives + gemms
     captured_ranks = range(rank_offset, rank_offset + ranks)
     trials = range(round_count)
-    expected = {(rank, trial, op) for rank in captured_ranks for trial in trials for op in collectives + gemms}
+    expected = {(rank, trial, op) for rank in captured_ranks for trial in trials for op in operations}
     if kernels.keys() != expected:
         raise ValueError(
             f"Missing launch ranges {sorted(expected - kernels.keys())[:6]}; "
@@ -312,6 +339,8 @@ def _rounds(
         )
     multicast_spans = {}
     if ag_shard_bytes is not None:
+        if "ag" not in collectives:
+            raise ValueError("Trace declares CE AllGather with --no-ag")
         if payload % ag_shard_bytes or payload // ag_shard_bytes < captured_ranks.stop:
             raise ValueError(f"CE AG shard size {ag_shard_bytes} does not fit {payload} bytes and captured ranks")
         for trial in trials:
@@ -324,10 +353,9 @@ def _rounds(
     overlap_errors = []
     starts = defaultdict(list)
     finishes = defaultdict(list)
+    metric_region = collectives[-1] if collectives else "gemm"
     for rank in captured_ranks:
-        identities = {
-            (k.pid, k.gpu) for trial in trials for op in collectives + gemms for k in kernels[rank, trial, op]
-        }
+        identities = {(k.pid, k.gpu) for trial in trials for op in operations for k in kernels[rank, trial, op]}
         if len(identities) != 1:
             raise ValueError(f"Rank {rank} did not stay in one process on one GPU: {identities}")
         pid, gpu = identities.pop()
@@ -335,8 +363,8 @@ def _rounds(
             raise ValueError(f"Multiple ranks share process {pid} or physical GPU {gpu}")
         workers.add((pid, gpu))
         for trial in trials:
-            for op, name in COLLECTIVES.items():
-                launches = kernels[rank, trial, op]
+            by_op = {op: kernels[rank, trial, op] for op in collectives}
+            for op, launches in by_op.items():
                 if op == "ag" and ag_shard_bytes is not None:
                     copied = sum(copy.bytes for copy in launches)
                     if any(copy.bytes <= 4 for copy in launches) or copied != ag_shard_bytes:
@@ -344,64 +372,70 @@ def _rounds(
                             f"Rank {rank}, round {trial}, expected {ag_shard_bytes} CE AG shard bytes, found {copied}"
                         )
                     continue
+                name = COLLECTIVES[op]
                 if len(launches) != 1 or launches[0].name != name:
                     raise ValueError(f"Rank {rank}, round {trial}, expected one {name}, found {launches}")
-            ag = kernels[rank, trial, "ag"]
-            ag_spans = _union([(activity.start, activity.end) for activity in ag])
-            ag_start, ag_end = ag_spans[0][0], ag_spans[-1][1]
-            rs = kernels[rank, trial, "rs"][0]
-            mm = [k for op in gemms for k in kernels[rank, trial, op]]
+            if gemms:
+                by_op["gemm"] = [k for op in gemms for k in kernels[rank, trial, op]]
             if not graph_replay:
-                ag_streams = {activity.stream for activity in ag}
-                mm_streams = {k.stream for k in mm}
-                comm_streams = ag_streams | {rs.stream}
-                if (
-                    len(ag_streams) != 1
-                    or len(comm_streams) != 2
-                    or (gemms and (len(mm_streams) != 1 or mm_streams & comm_streams))
-                ):
-                    raise ValueError(f"Rank {rank}, round {trial}, AG, RS and GEMM must use distinct streams")
-            starts[trial].append(min(k.start for k in (*ag, rs, *mm)))
-            finishes[trial].append(max(k.end for k in (*ag, rs, *mm)))
-            rs_span = (rs.start, rs.end)
+                streams = [{k.stream for k in launches} for launches in by_op.values()]
+                if any(len(ids) != 1 for ids in streams) or len(set().union(*streams)) != len(streams):
+                    raise ValueError(f"Rank {rank}, round {trial}, enabled operations must use distinct streams")
+            spans = {op: _union([(k.start, k.end) for k in launches]) for op, launches in by_op.items()}
+            starts[trial].append(min(span[0][0] for span in spans.values()))
+            finishes[trial].append(max(span[-1][1] for span in spans.values()))
+            ag_spans = spans.get("ag", [])
+            rs_spans = spans.get("rs", [])
+            mm_spans = spans.get("gemm", [])
             # Every captured CE multicast source writes to all ranks, including
             # during gaps in this rank's own copy activity.
-            ag_rs = _intersection(rs_span, multicast_spans.get(trial, ag_spans))
-            mm_spans = _union([(k.start, k.end) for k in mm])
-            triple = [interval for span in ag_rs for interval in _intersection(span, mm_spans)]
-            if not ag_rs or (gemms and not triple):
+            ag_activity = multicast_spans.get(trial, ag_spans)
+            ag_rs = _intersection(rs_spans, ag_activity)
+            rs_gemm = _intersection(rs_spans, mm_spans)
+            triple = _intersection(ag_rs, mm_spans)
+            windows[gpu, trial, metric_region] = ag_activity if metric_region == "ag" else spans[metric_region]
+            if len(collectives) == 2:
+                windows[gpu, trial, "ag_rs"] = ag_rs
+                if gemms:
+                    windows[gpu, trial, "ag_rs_gemm"] = triple
+                overlap = triple if gemms else ag_rs
+            elif collectives and gemms:
+                overlap = rs_gemm if metric_region == "rs" else _intersection(ag_activity, mm_spans)
+                windows[gpu, trial, f"{metric_region}_gemm"] = overlap
+            else:
+                overlap = None
+            if overlap is not None and not overlap:
                 overlap_errors.append(f"rank {rank}, round {trial}")
-            windows[gpu, trial, "rs"] = [rs_span]
-            windows[gpu, trial, "ag_rs"] = ag_rs
-            if gemms:
-                windows[gpu, trial, "ag_rs_gemm"] = triple
-            rs_ns = rs.end - rs.start
+            ag_start, ag_end = (ag_spans[0][0], ag_spans[-1][1]) if ag_spans else (None, None)
+            rs_ns = _duration(rs_spans)
             rows.append(
                 {
                     "rank": rank,
                     "gpu": gpu,
                     "round": trial,
-                    "ag_ctas": ag[0].ctas if ag_shard_bytes is None else None,
-                    "rs_ctas": rs.ctas,
+                    "ag_ctas": by_op["ag"][0].ctas if ag_spans and ag_shard_bytes is None else None,
+                    "rs_ctas": by_op["rs"][0].ctas if rs_spans else None,
                     "ag_start_ns": ag_start,
                     "ag_end_ns": ag_end,
                     "ag_shard_bytes": ag_shard_bytes,
                     "ag_payload_active_ns": _duration(ag_spans) if ag_shard_bytes is not None else None,
                     "ag_payload_span_logical_gb_per_s": (
-                        payload / (multicast_spans[trial][-1][1] - multicast_spans[trial][0][0])
-                        if ag_shard_bytes is not None
+                        payload / (ag_activity[-1][1] - ag_activity[0][0]) if ag_shard_bytes is not None else None
+                    ),
+                    "rs_start_ns": rs_spans[0][0] if rs_spans else None,
+                    "rs_end_ns": rs_spans[-1][1] if rs_spans else None,
+                    "gemm_start_ns": mm_spans[0][0] if mm_spans else None,
+                    "gemm_end_ns": mm_spans[-1][1] if mm_spans else None,
+                    "gemm_active_ns": _duration(mm_spans),
+                    "ag_logical_gb_per_s": (
+                        payload / (ag_end - ag_start)
+                        if ag_shard_bytes is None and ag_start is not None and ag_end is not None
                         else None
                     ),
-                    "rs_start_ns": rs.start,
-                    "rs_end_ns": rs.end,
-                    "gemm_start_ns": mm_spans[0][0] if mm else None,
-                    "gemm_end_ns": mm_spans[-1][1] if mm else None,
-                    "gemm_active_ns": _duration(mm_spans),
-                    "ag_logical_gb_per_s": payload / (ag_end - ag_start) if ag_shard_bytes is None else None,
-                    "rs_logical_gb_per_s": payload / rs_ns,
-                    "rs_overlap_ag_pct": _duration(ag_rs) / rs_ns * 100,
-                    "rs_overlap_gemm_pct": _duration(_intersection(rs_span, mm_spans)) / rs_ns * 100,
-                    "rs_overlap_ag_gemm_pct": _duration(triple) / rs_ns * 100,
+                    "rs_logical_gb_per_s": payload / rs_ns if rs_ns else None,
+                    "rs_overlap_ag_pct": _duration(ag_rs) / rs_ns * 100 if rs_ns and ag_spans else None,
+                    "rs_overlap_gemm_pct": _duration(rs_gemm) / rs_ns * 100 if rs_ns else None,
+                    "rs_overlap_ag_gemm_pct": _duration(triple) / rs_ns * 100 if rs_ns and ag_spans else None,
                 }
             )
     for trial in range(1, round_count):
@@ -538,6 +572,7 @@ def _summary(
     rank_offset: int,
     round_count: int,
     payload: int,
+    collectives: tuple[str, ...],
     mode: str,
     gemm_count: int,
     graph_replay: bool,
@@ -557,7 +592,9 @@ def _summary(
     for row in metrics:
         regions[row["region"]].append(row)
     bandwidth = {}
-    for op in ("rs",) if ag_shard_bytes is not None else COLLECTIVES:
+    for op in collectives:
+        if op == "ag" and ag_shard_bytes is not None:
+            continue
         values = per_round(op)
         bandwidth[op] = {"rounds": values, "median": median(values), "min": min(values), "max": max(values)}
     ce_ag = {}
@@ -578,14 +615,15 @@ def _summary(
         }
     return {
         "mode": mode,
-        "ag_transport": "ce-multicast" if ag_shard_bytes is not None else "stmc",
+        "collectives": collectives,
+        "ag_transport": ("ce-multicast" if ag_shard_bytes is not None else "stmc") if "ag" in collectives else None,
         "launch_mode": "cuda_graph" if graph_replay else "eager",
         "ranks": ranks,
         "rank_offset": rank_offset,
         "round_count": round_count,
         "gemms_per_round": gemm_count,
         "gpu_metrics_frequency_hz": frequency,
-        "logical_payload_bytes_per_rank": payload,
+        "logical_payload_bytes_per_rank": payload if collectives else None,
         "overlap_valid": not overlap_errors,
         "missing_overlap": overlap_errors,
         "bandwidth_scope": (
@@ -615,26 +653,36 @@ def main() -> int:
     """Read one Nsight SQLite export and write the per-round and aggregate reports."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sqlite", type=Path, required=True)
-    parser.add_argument("--size-mib", type=int, required=True)
+    parser.add_argument("--size-mib", type=int, help="Full AG output or RS input per rank, required for collectives")
     parser.add_argument("--ranks", type=int, required=True, help="Number of ranks captured in this trace")
     parser.add_argument("--rank-offset", type=int, default=0, help="First global rank captured in this trace")
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Expected measured rounds (default: 10)")
     parser.add_argument("--mode", choices=("gemm", "no-gemm"), required=True)
+    parser.add_argument("--no-ag", dest="ag", action="store_false", help="Expect no AllGather")
+    parser.add_argument("--no-rs", dest="rs", action="store_false", help="Expect no ReduceScatter")
     parser.add_argument("--gemm-count", type=int, help="Expected GEMMs per round in GEMM mode (infer if omitted)")
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if min(args.size_mib, args.frequency_hz, args.ranks, args.rounds) <= 0:
-        parser.error("Expected positive size, frequency, captured rank count, and round count")
+    collectives = tuple(op for op, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
+    if not collectives and args.mode == "no-gemm":
+        parser.error("Expect AllGather, ReduceScatter, or GEMM")
+    if (args.size_mib is None and collectives) or (args.size_mib is not None and args.size_mib <= 0):
+        parser.error("A positive --size-mib is required for collective traces")
+    if min(args.frequency_hz, args.ranks, args.rounds) <= 0:
+        parser.error("Expected positive frequency, captured rank count, and round count")
     if args.rank_offset < 0:
         parser.error("Expected nonnegative rank offset")
     if args.gemm_count is not None and args.gemm_count <= 0:
         parser.error("Expected positive GEMM count")
-    payload = args.size_mib << 20
+    payload = (args.size_mib or 0) << 20
+    metric_region = collectives[-1] if collectives else "gemm"
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            kernels, graph_count, ag_shard_bytes = _kernels(db)
+            kernels, graph_count, ag_shard_bytes, delays_us = _kernels(db)
+            if delays_us.keys() - set(collectives):
+                raise ValueError("Trace declares a delay for a disabled collective")
             graph_replay = graph_count is not None
             gemm_count = 0
             if graph_count is not None:
@@ -653,6 +701,7 @@ def main() -> int:
                 rank_offset=args.rank_offset,
                 round_count=args.rounds,
                 payload=payload,
+                collectives=collectives,
                 gemm_count=gemm_count,
                 graph_replay=graph_replay,
                 ag_shard_bytes=ag_shard_bytes,
@@ -667,6 +716,7 @@ def main() -> int:
             rank_offset=args.rank_offset,
             round_count=args.rounds,
             payload=payload,
+            collectives=collectives,
             mode=args.mode,
             gemm_count=gemm_count,
             graph_replay=graph_replay,
@@ -674,21 +724,28 @@ def main() -> int:
             frequency=args.frequency_hz,
             overlap_errors=overlap_errors,
         )
+        if delays_us:
+            summary["delay_us"] = delays_us
         (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        if overlap_errors:
+        if overlap_errors and not delays_us:
             raise ValueError(f"Missing requested GPU overlap for {len(overlap_errors)} launches: {overlap_errors[:6]}")
         for gpu in {row["gpu"] for row in rounds}:
-            if not any(row["gpu"] == gpu and row["region"] == "rs" and row["sampled_ns"] for row in metrics):
-                raise ValueError(f"GPU {gpu} has no valid HBM/NVLink samples during RS")
+            if not any(row["gpu"] == gpu and row["region"] == metric_region and row["sampled_ns"] for row in metrics):
+                raise ValueError(f"GPU {gpu} has no valid HBM/NVLink samples during {metric_region.upper()}")
     except (OSError, ValueError, sqlite3.Error) as error:
         LOGGER.error("Nsight analysis failed: %s", error)
         return 1
-    LOGGER.info(
-        "Median RS logical bandwidth across captured ranks %d–%d: %.2f GB/s",
-        args.rank_offset,
-        args.rank_offset + args.ranks - 1,
-        summary["collective_logical_gb_per_s"]["rs"]["median"],
-    )
+    bandwidth = summary["collective_logical_gb_per_s"].get(metric_region)
+    if bandwidth is not None:
+        LOGGER.info(
+            "Median %s logical bandwidth across captured ranks %d–%d: %.2f GB/s",
+            metric_region.upper(),
+            args.rank_offset,
+            args.rank_offset + args.ranks - 1,
+            bandwidth["median"],
+        )
+    else:
+        LOGGER.info("Wrote Nsight analysis to %s", args.output_dir)
     return 0
 
 
