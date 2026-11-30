@@ -47,6 +47,21 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 延时用本卡标定的 SM 时钟周期实现，实际启动间隔以 Nsight trace 为准。结果目录名和 JSON 中的 `delay_us` 记录设定值。CUDA event 的各操作 `*_ms` 从等待结束后计时，`*_completion_ms` 从本轮起跑计时，包含延时。离线分析会记录实测重叠，延时导致的零重叠可以正常出报告。
 
+### Green Context 通信隔离
+
+`--green-ag [SMS]` 和 `--green-rs [SMS]` 为对应通信划出独立的 SM 分区。只传开关时每卡划出 8 个 SM，也可显式指定数量。默认关闭，传 `0` 也可关闭。其余启用的操作各用独立的流，共享同一次切分得到的剩余 SM。HBM 和 NVLink 仍由各分区共享。 [CUDA Green Contexts](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/04-special-topics/green-contexts.html)
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
+    --gemm --green-ag --green-rs 16 --cuda-graph
+```
+
+启用时需要 CUDA 13.1 或更新版本的 toolkit、驱动及 C++ 编译器。启动器从 `CUDA_HOME`（默认 `/usr/local/cuda`）编译 CUDA Driver API helper。`--green-ag` 用于 SM kernel 版 AG。使用 `--copy-engine` 时可用 `--green-rs` 隔离 RS。
+
+通信结束后，SM 分区保持到 context 销毁。剩余分区上的 GEMM 仍使用原来的 SM。要在通信结束后使用那部分 SM，可等待通信完成事件，再向拥有相应分区的 green context stream 提交新的工作。 [CUDA Green Context 生命周期](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GREEN__CONTEXTS.html)
+
+各 rank 的计时 JSON 记录 `green_partition_sms` 的实际 SM 数。离线分析从 Nsight SQLite 校验各操作的 green context，`summary.json` 记录各 rank 的 `green_context_ids`。
+
 ### CUDA Graph
 
 ```bash

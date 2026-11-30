@@ -28,6 +28,7 @@ _GB200_EXAMPLES = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_GB200_EXAMPLES / directory) for directory in ("hbm-conflict", "benchmark", "nvls-collective")]
 
 from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
+from green_context import create_green_streams  # noqa: E402
 from mbench.gate import LaunchGate  # noqa: E402
 from nvls_collective_benchmark import (  # noqa: E402
     COPY_ENGINE_NVLS_SYNC,
@@ -42,6 +43,7 @@ SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
 CE_SYM_KERNEL = "reducescatter:ReduceScatter_LDMC"
 DEFAULT_ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
+DEFAULT_GREEN_SMS = 8
 WARMUP_ROUNDS = 3
 GPUS_PER_HOST = 4
 _NCCL_BFLOAT16 = 9
@@ -59,6 +61,7 @@ class _SymmetricCollective:
         size_bytes: int,
         priority: int,
         cleanup: ExitStack,
+        stream: torch.cuda.Stream | None = None,
     ) -> None:
         options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
         options.config.blocking = 1
@@ -70,7 +73,7 @@ class _SymmetricCollective:
             raise RuntimeError(f"PyTorch did not initialize the {name} communicator")
         self._nccl = nccl
         self._name = name
-        self.stream = torch.cuda.Stream(device=device, priority=priority)
+        self.stream = stream if stream is not None else torch.cuda.Stream(device=device, priority=priority)
 
         self._rank = dist.get_rank()
         self._world = dist.get_world_size()
@@ -325,6 +328,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     world = dist.get_world_size()
     collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
     enabled_ops = (*collectives, "gemm") if args.gemm else collectives
+    green_sms = {
+        name: sms for name, sms in (("ag", args.green_ag), ("rs", args.green_rs)) if name in collectives and sms
+    }
     requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
     delays_us = {name: us for name, us in requested_delays if name in enabled_ops and us > 0}
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
@@ -340,15 +346,27 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     transport_tag = "ce-multicast-" if args.copy_engine else ""
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
+    green_tag = "".join(f"-green-{name}{sms}sm" for name, sms in green_sms.items())
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
-        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}{payload_tag}{delay_tag}-"
+        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}{payload_tag}{delay_tag}{green_tag}-"
         f"gemm{shape}-count{gemm_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
     library = None
     nccl_version = None
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
+    green_streams, green_partition_sms = {}, {}
+    green_label = None
+    if green_sms:
+        green_streams, green_partition_sms = create_green_streams(
+            device,
+            library=args.green_lib,
+            reserved_sms=green_sms,
+            priorities={name: low_priority if name == "gemm" else high_priority for name in enabled_ops},
+            cleanup=cleanup,
+        )
+        green_label = f"nvls-gemm-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
     if collectives:
         if size_bytes % (world * 2) != 0:
             raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
@@ -370,7 +388,13 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
             nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
         communicators = {
             name: _SymmetricCollective(
-                nccl, device, name=name, size_bytes=size_bytes, priority=high_priority, cleanup=cleanup
+                nccl,
+                device,
+                name=name,
+                size_bytes=size_bytes,
+                priority=high_priority,
+                cleanup=cleanup,
+                stream=green_streams.get(name),
             )
             for name in collectives
         }
@@ -387,7 +411,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=generator)
         b = torch.randn((k, n), dtype=torch.bfloat16, device=device, generator=generator)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-        gemm_stream = torch.cuda.Stream(device=device, priority=low_priority)
+        gemm_stream = green_streams.get("gemm")
+        if gemm_stream is None:
+            gemm_stream = torch.cuda.Stream(device=device, priority=low_priority)
 
         def gemm() -> None:
             torch.mm(a, b, out=out)
@@ -445,6 +471,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         with (
             nvtx.range(f"nvls-gemm-case/{case_name}"),
             nvtx.range(delay_label) if delay_label is not None else nullcontext(),
+            nvtx.range(green_label) if green_label is not None else nullcontext(),
         ):
             timings = [
                 _run_round(
@@ -502,6 +529,9 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     if delays_us:
         case_data["delay_us"] = delays_us
         data.update(delay_us=delays_us, delay_cycles=delay_cycles)
+    if green_sms:
+        case_data["green_sms"] = green_sms
+        data.update(green_sms=green_sms, green_partition_sms=green_partition_sms)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -551,6 +581,25 @@ def main() -> None:
     parser.add_argument("--no-ag", dest="ag", action="store_false", help="Skip AllGather")
     parser.add_argument("--no-rs", dest="rs", action="store_false", help="Skip ReduceScatter")
     parser.add_argument(
+        "--green-ag",
+        type=int,
+        nargs="?",
+        const=DEFAULT_GREEN_SMS,
+        default=0,
+        metavar="SMS",
+        help=f"Put AllGather in a separate green context (bare flag uses {DEFAULT_GREEN_SMS} SMs)",
+    )
+    parser.add_argument(
+        "--green-rs",
+        type=int,
+        nargs="?",
+        const=DEFAULT_GREEN_SMS,
+        default=0,
+        metavar="SMS",
+        help=f"Put ReduceScatter in a separate green context (bare flag uses {DEFAULT_GREEN_SMS} SMs)",
+    )
+    parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
+    parser.add_argument(
         "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
     )
     parser.add_argument(
@@ -588,6 +637,12 @@ def main() -> None:
         parser.error("Enable AllGather, ReduceScatter, or GEMM")
     if args.copy_engine and not args.ag:
         parser.error("--copy-engine requires AllGather")
+    if min(args.green_ag, args.green_rs) < 0:
+        parser.error("Green context SM counts must be nonnegative")
+    if args.copy_engine and args.green_ag:
+        parser.error("--green-ag needs the AllGather CUDA kernel path")
+    if ((args.ag and args.green_ag) or (args.rs and args.green_rs)) and args.green_lib is None:
+        parser.error("Run the launcher to build --green-lib for green contexts")
     if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
     if args.gemm_count <= 0:

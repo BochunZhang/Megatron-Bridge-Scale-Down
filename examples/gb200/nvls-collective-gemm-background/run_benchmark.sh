@@ -16,6 +16,8 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --no-ag            Skip AllGather
   --no-rs            Skip ReduceScatter (combine with --no-ag for GEMM only)
+  --green-ag [SMS]   Give AllGather its own green context (default when present: 8 SMs)
+  --green-rs [SMS]   Give ReduceScatter its own green context (default when present: 8 SMs)
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
@@ -61,6 +63,8 @@ sample_khz=20
 mode=
 run_ag=true
 run_rs=true
+green_ag=0
+green_rs=0
 delay_ag=0
 delay_rs=0
 delay_gemm=0
@@ -76,6 +80,21 @@ while (( $# )); do
         --no-rs) run_rs=false; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
         --copy-engine) copy_engine=true; shift ;;
+        --green-ag|--green-rs)
+            green_option="$1"
+            green_count=8
+            if [[ -n "${2:-}" && "$2" != --* && "$2" != -h ]]; then
+                green_count="$2"
+                shift
+            fi
+            [[ "$green_count" =~ ^(0|[1-9][0-9]*)$ ]] || die "$green_option needs a nonnegative SM count"
+            if [[ "$green_option" == --green-ag ]]; then
+                green_ag="$green_count"
+            else
+                green_rs="$green_count"
+            fi
+            shift
+            ;;
         --gemm|--no-gemm)
             [[ -z "$mode" || "$mode" == "${1#--}" ]] || die "--gemm and --no-gemm are mutually exclusive"
             mode="${1#--}"
@@ -111,6 +130,7 @@ collectives=
 collective_args=()
 delay_tag=
 gemm_delay_tag=
+green_tag=
 [[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
 [[ "$delay_rs" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-rs needs a number in microseconds"
 [[ "$delay_gemm" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-gemm needs a number in microseconds"
@@ -119,6 +139,11 @@ if [[ "$delay_gemm" != -* && "$delay_gemm" =~ [1-9] ]]; then
 fi
 if $run_ag; then
     collectives=ag
+    if [[ "$green_ag" != 0 ]]; then
+        ! $copy_engine || die "--green-ag needs the AllGather CUDA kernel path"
+        collective_args+=(--green-ag "$green_ag")
+        green_tag+="-green-ag${green_ag}sm"
+    fi
     if [[ "$delay_ag" != -* && "$delay_ag" =~ [1-9] ]]; then
         collective_args+=(--delay-ag "${delay_ag#+}")
         delay_tag+="-ag-delay${delay_ag#+}us"
@@ -128,6 +153,10 @@ else
 fi
 if $run_rs; then
     collectives="${collectives:+$collectives-}rs"
+    if [[ "$green_rs" != 0 ]]; then
+        collective_args+=(--green-rs "$green_rs")
+        green_tag+="-green-rs${green_rs}sm"
+    fi
     if [[ "$delay_rs" != -* && "$delay_rs" =~ [1-9] ]]; then
         collective_args+=(--delay-rs "${delay_rs#+}")
         delay_tag+="-rs-delay${delay_rs#+}us"
@@ -258,7 +287,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -336,6 +365,15 @@ for mode in "${modes[@]}"; do
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
         "${collective_args[@]+"${collective_args[@]}"}"
     )
+    if [[ -n "$green_tag" ]]; then
+        cuda_home="${CUDA_HOME:-/usr/local/cuda}"
+        green_lib="$case_dir/green_context.so"
+        green_build=(
+            "${CXX:-c++}" -std=c++17 -O2 -shared -fPIC "-I$cuda_home/include" "$script_dir/green_context.cc"
+            "-L$cuda_home/lib64/stubs" -lcuda -o "$green_lib"
+        )
+        benchmark+=(--green-lib "$green_lib")
+    fi
     if [[ "$mode" == gemm && -n "$gemm_delay_tag" ]]; then
         benchmark+=(--delay-gemm "${delay_gemm#+}")
     fi
@@ -365,12 +403,18 @@ for mode in "${modes[@]}"; do
         command=("${torchrun[@]}" "${benchmark[@]}" --case-name "$report_name" --profile-scope off)
     fi
     if $dry_run; then
+        if [[ -n "$green_tag" ]]; then
+            show_command "${green_build[@]}"
+        fi
         show_command "${reset_clocks[@]}"
         show_command "${command[@]}"
         continue
     fi
     mkdir -p -- "$(dirname -- "$case_dir")"
     mkdir -- "$case_dir" || die "cannot create $case_dir"
+    if [[ -n "$green_tag" ]]; then
+        "${green_build[@]}"
+    fi
     if $captures_host; then
         printf '%s\n' "$nsys_version" >"$case_dir/nsys-version.txt"
     fi

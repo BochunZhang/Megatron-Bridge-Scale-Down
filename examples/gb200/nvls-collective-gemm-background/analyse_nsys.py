@@ -24,6 +24,7 @@ DEFAULT_ROUNDS = 10
 LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
 CE_LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/ag-ce/(\d+)")
 GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
+GREEN_LABEL = re.compile(r"nvls-gemm-green/(\d+)/(\d+)")
 DELAY_KERNEL = re.compile(r"(?:^|::|\s)spin_kernel(?:\(.*\))?$")
 COLLECTIVES = {
     "ag": "ncclSymkDevKernel_AllGather_STMC",
@@ -53,6 +54,7 @@ class Activity(NamedTuple):
     name: str
     ctas: int
     bytes: int
+    green_context: int = 0
 
 
 def _activity_records(db: sqlite3.Connection, *, graph_replay: bool, copies: bool = False) -> list[tuple]:
@@ -80,8 +82,10 @@ def _activity_records(db: sqlite3.Connection, *, graph_replay: bool, copies: boo
             values = "s.value AS name, k.gridX * k.gridY * k.gridZ AS ctas, 0 AS bytes"
             joins = "JOIN StringIds s ON s.id = k.shortName"
             conditions = ""
+        green_context = "COALESCE(k.greenContextId, 0)" if not copies and "greenContextId" in columns else "0"
         activity_rows.append(
-            f"SELECT k.start, k.end, k.globalPid, k.deviceId, k.streamId, {values}, k.correlationId{graph_fields} "
+            f"SELECT k.start, k.end, k.globalPid, k.deviceId, k.streamId, {values}, {green_context} AS greenContextId, "
+            f"k.correlationId{graph_fields} "
             f"FROM {table} k {joins} {conditions}"
         )
     if not activity_rows:
@@ -116,7 +120,7 @@ def _activity_records(db: sqlite3.Connection, *, graph_replay: bool, copies: boo
         )
         SELECT DISTINCT l.label, k.start, k.end, (k.globalPid >> 24) & 16777215,
                CASE WHEN m.matches = 1 THEN m.gpu WHEN m.matches IS NULL THEN p.gpuId END,
-               k.streamId, k.name, k.ctas, k.bytes, k.correlationId{graph_columns}
+               k.streamId, k.name, k.ctas, k.bytes, k.greenContextId, k.correlationId{graph_columns}
         FROM launches l
         JOIN api a ON l.globalTid = a.globalTid AND a.start >= l.start AND a.start < l.end
         JOIN activities k
@@ -264,13 +268,14 @@ def _graph_kernels(
     return dict(kernels), gemm_count, shard
 
 
-def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, dict[str, float]]:
+def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, dict[str, float], dict[str, int]]:
     labels = defaultdict(list)
     for (label,) in db.execute("""
         SELECT COALESCE(n.text, s.value) FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
         WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'nvls-gemm-graph/%'
                                      OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-delay-us/%')
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-delay-us/%'
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-green/%')
     """):
         labels[label.partition("/")[0]].append(label)
     delay_labels = set(labels["nvls-gemm-delay-us"])
@@ -289,14 +294,39 @@ def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, 
         if any(not math.isfinite(value) or value < 0 for value in delays.values()):
             raise ValueError(f"Invalid operation delay range {delay_label}")
         delays_us = {op: value for op, value in delays.items() if value > 0}
+    green_labels = set(labels["nvls-gemm-green"])
+    green_sms = {}
+    if green_labels:
+        if len(green_labels) != 1 or (match := GREEN_LABEL.fullmatch(next(iter(green_labels)))) is None:
+            raise ValueError(f"Invalid or inconsistent green context ranges: {sorted(green_labels)}")
+        green_sms = {op: sms for op, sms in zip(("ag", "rs"), map(int, match.groups()), strict=True) if sms > 0}
     graph = labels["nvls-gemm-graph"]
     if graph:
         if labels["nvls-gemm"]:
             raise ValueError("Trace contains both eager and CUDA Graph launch ranges")
         kernels, gemm_count, shard = _graph_kernels(db, graph, delay_count=len(delays_us))
-        return kernels, gemm_count, shard, delays_us
+        return kernels, gemm_count, shard, delays_us, green_sms
     kernels, shard = _eager_kernels(db, labels["nvls-gemm"])
-    return kernels, None, shard, delays_us
+    return kernels, None, shard, delays_us, green_sms
+
+
+def _green_context_ids(kernels: Launches, green_sms: dict[str, int]) -> dict[int, dict[str, int]]:
+    by_rank: dict[int, dict[str, int]] = defaultdict(dict)
+    for (rank, trial, name), activities in kernels.items():
+        op = name.partition("/")[0]
+        partition = op if op in green_sms else "remaining"
+        ids = {activity.green_context for activity in activities if not activity.bytes}
+        if not ids:
+            continue  # Copy-engine activities do not use SMs.
+        if len(ids) != 1 or 0 in ids:
+            raise ValueError(f"Rank {rank}, round {trial}, expected one green context for {name}, found {ids}")
+        context = ids.pop()
+        if by_rank[rank].setdefault(partition, context) != context:
+            raise ValueError(f"Rank {rank}, round {trial}, green context changed within the {partition} partition")
+    for rank, partitions in by_rank.items():
+        if len(set(partitions.values())) != len(partitions):
+            raise ValueError(f"Rank {rank} reused a green context across disjoint partitions: {partitions}")
+    return dict(by_rank)
 
 
 def _union(intervals: list[Interval]) -> list[Interval]:
@@ -380,7 +410,7 @@ def _rounds(
             if gemms:
                 by_op["gemm"] = [k for op in gemms for k in kernels[rank, trial, op]]
             if not graph_replay:
-                streams = [{k.stream for k in launches} for launches in by_op.values()]
+                streams = [{(k.green_context, k.stream) for k in launches} for launches in by_op.values()]
                 if any(len(ids) != 1 for ids in streams) or len(set().union(*streams)) != len(streams):
                     raise ValueError(f"Rank {rank}, round {trial}, enabled operations must use distinct streams")
             spans = {op: _union([(k.start, k.end) for k in launches]) for op, launches in by_op.items()}
@@ -683,9 +713,11 @@ def main() -> int:
     metric_region = collectives[-1] if collectives else "gemm"
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            kernels, graph_count, ag_shard_bytes, delays_us = _kernels(db)
+            kernels, graph_count, ag_shard_bytes, delays_us, green_sms = _kernels(db)
             if delays_us.keys() - set(enabled_ops):
                 raise ValueError("Trace declares a delay for a disabled operation")
+            if green_sms.keys() - set(collectives) or ("ag" in green_sms and ag_shard_bytes is not None):
+                raise ValueError("Trace declares an SM partition for a disabled communication kernel")
             graph_replay = graph_count is not None
             gemm_count = 0
             if graph_count is not None:
@@ -709,6 +741,7 @@ def main() -> int:
                 graph_replay=graph_replay,
                 ag_shard_bytes=ag_shard_bytes,
             )
+            green_context_ids = _green_context_ids(kernels, green_sms) if green_sms else {}
             _write_csv(args.output_dir / "rounds.csv", rounds)
             metrics = _metric_rows(db, windows, args.frequency_hz)
         _write_csv(args.output_dir / "gpu_metrics.csv", metrics)
@@ -729,6 +762,8 @@ def main() -> int:
         )
         if delays_us:
             summary["delay_us"] = delays_us
+        if green_sms:
+            summary.update(green_sms=green_sms, green_context_ids=green_context_ids)
         (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if overlap_errors and not delays_us:
             raise ValueError(f"Missing requested GPU overlap for {len(overlap_errors)} launches: {overlap_errors[:6]}")
