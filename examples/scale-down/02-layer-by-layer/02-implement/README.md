@@ -141,31 +141,47 @@ layer's input during backward. The default depths give 16 replays per GPU per
 step for case 27 and 184 for case 28. At 10 steps, `summary.csv` must
 report 112 and 1,288 replays, respectively.
 
-Run case 27 on a four-GPU tray. Use fresh output directories for repeated runs.
+Case 27 defaults to one host with four GPUs. Use `--nnodes N` to set the
+host count and `--gpu-ids IDS` to select the GPUs on each host. The number
+of list entries sets the GPUs per host. For example, `--nnodes 2 --gpu-ids 1,3`
+uses four GPUs across two hosts. GPU IDs are zero-based ordinals in PCI bus
+order when no device mask is set. When the job already has a
+`CUDA_VISIBLE_DEVICES` mask, the ordinals index that list. For example, use
+`--gpu-ids 0` if the scheduler has exposed only one GPU. The launcher
+records the resulting mask in `launch.json`.
+
+Use fresh output directories when repeating a configuration with different GPUs.
+The global batch is the selected GPU count times `--microbatches` times
+`--micro-batch-size`. The memory and overlap estimates above use the default
+topologies.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
 bash "$case_dir/run_tests.sh" --case 27 --microbatches 8
 bash "$case_dir/run_tests.sh" --case 27
+bash "$case_dir/run_tests.sh" --case 27 --gpu-ids 1
 bash "$case_dir/run_tests.sh" --case 27 --layers 9 --gpu-optimizer-layers 2
 bash "$case_dir/run_tests.sh" --case 27 --profile nsys
 ```
 
-Run case 28 once on **each of 16 hosts** with a unique `NODE_RANK`, the same
-`MASTER_ADDR` for host 0, and the same master port. Each host exposes GPU 0
-in PCI bus order and uses `/tmp` for its NVMe file. The allocation should
-mount each host's own disk there. The launcher saves the host's filesystem
-and free-space evidence to `host_info.txt`. Apply the same sample and depth
-options on all hosts. Start a new configuration after all hosts finish the
-previous one.
+Case 28 defaults to **16 hosts and one GPU per host**. Set `--nnodes` to
+change its total GPU count. Start the command on every participating host
+with a unique `NODE_RANK` from 0 to `nnodes - 1`, the same `MASTER_ADDR`
+for host 0, and the same `MASTER_PORT` (default 29500). Multi-host case 27
+uses the same rendezvous settings. Case 28 defaults to GPU ordinal 0 and
+uses `/tmp` for the selected GPU's NVMe file. Mount each host's own disk
+there. The launcher saves filesystem and free-space evidence to
+`host_info.txt`. Use the same GPU count, batch and depth on all hosts, and
+wait for all hosts to finish between runs.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
-bash "$case_dir/run_tests.sh" --case 28
-bash "$case_dir/run_tests.sh" --case 28 --microbatches 32
-bash "$case_dir/run_tests.sh" --case 28 --microbatches 64
-bash "$case_dir/run_tests.sh" --case 28 --microbatches 128
-bash "$case_dir/run_tests.sh" --case 28 --sample-multiplier 16 --train-iters 5
+topology=(--nnodes 16 --gpu-ids 1)
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}"
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 32
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 64
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 128
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 --train-iters 5
 ```
 
 The priority copy queue lets ready activation H2D pass weight prefetch and

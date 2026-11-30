@@ -257,6 +257,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--nnodes", type=_positive, default=1, help="number of compute trays")
     parser.add_argument("--gpu-per-node", type=_positive, help="available GPUs per compute tray")
     parser.add_argument("--use-gpu-per-node", type=_positive, help="GPUs to use on each compute tray")
+    parser.add_argument("--gpu-ids", help="comma-separated ordinals within the current CUDA device visibility")
     parser.add_argument("--node-rank", type=int, help="zero-based tray rank")
     parser.add_argument("--master-addr", help="rendezvous host in a multi-node case")
     parser.add_argument("--master-port", type=_positive, default=29500)
@@ -298,9 +299,29 @@ def _arguments() -> argparse.Namespace:
         parser.error("--single-case-layout requires exactly one depth and --results-dir")
     if args.prepare_case and not args.single_case_layout:
         parser.error("--prepare-case requires --single-case-layout")
-    if args.gpu_per_node is None:
+    if args.gpu_ids is not None:
+        if not args.single_case_layout or args.gpu_per_node is not None or args.use_gpu_per_node is not None:
+            parser.error("--gpu-ids requires --single-case-layout and selects the GPUs directly")
+        if not re.fullmatch(r"[0-9]+(,[0-9]+)*", args.gpu_ids):
+            parser.error("--gpu-ids must be a comma-separated list of GPU ordinals")
+        ordinals = [int(value) for value in args.gpu_ids.split(",")]
+        if len(set(ordinals)) != len(ordinals):
+            parser.error("--gpu-ids must contain distinct ordinals")
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible is None:
+            devices = [str(ordinal) for ordinal in ordinals]
+        else:
+            available = [device.strip() for device in visible.split(",")]
+            if max(ordinals) >= len(available):
+                parser.error("A requested GPU ordinal is outside CUDA_VISIBLE_DEVICES")
+            devices = [available[ordinal] for ordinal in ordinals]
+            if any(device in {"", "-1"} for device in devices) or len(set(devices)) != len(devices):
+                parser.error("The selected CUDA_VISIBLE_DEVICES entries must be distinct visible GPUs")
+        args.nproc_per_node = len(devices)
+        args.cuda_visible_devices = ",".join(devices)
+    elif args.gpu_per_node is None:
         if args.nnodes > 1 or args.use_gpu_per_node is not None:
-            parser.error("a custom GPU topology requires --gpu-per-node")
+            parser.error("a custom GPU topology requires --gpu-per-node or --gpu-ids")
         args.nproc_per_node = _DEFAULT_GPUS_PER_NODE
         args.cuda_visible_devices = None
     else:
@@ -363,7 +384,9 @@ def _profile_report(args: argparse.Namespace, layers: int, results: Path) -> Pat
         )
     seq = f"{args.seq_length // 1024}k" if args.seq_length % 1024 == 0 else str(args.seq_length)
     gbs = args.micro_batch_size * args.microbatches * args.world_size
-    topology = f"-gpus_{args.world_size}-nodes_{args.nnodes}" if args.gpu_per_node is not None else ""
+    topology = f"-gpus_{args.world_size}-nodes_{args.nnodes}" if (
+        args.gpu_per_node is not None or getattr(args, "cuda_visible_devices", None) is not None
+    ) else ""
     overlap = "-opt_overlap" if args.overlap_cpu_optimizer else ""
     activation_aio = "-act_aio_deepspeed" if args.activation_nvme_backend == "deepspeed" else ""
     graph_tag = f"level{args.cuda_graph_level}" if args.cuda_graph_level else "off"
@@ -409,11 +432,12 @@ def _command(
         ]
     else:
         torchrun_topology.append("--standalone")
-    gpu_env = (
-        ["CUDA_DEVICE_ORDER=PCI_BUS_ID", f"CUDA_VISIBLE_DEVICES={args.cuda_visible_devices}"]
-        if args.cuda_visible_devices is not None
-        else []
-    )
+    gpu_env = []
+    if args.cuda_visible_devices is not None:
+        # With an inherited mask, keep the addressing order used by its owner.
+        if args.gpu_ids is None or "CUDA_VISIBLE_DEVICES" not in os.environ:
+            gpu_env.append("CUDA_DEVICE_ORDER=PCI_BUS_ID")
+        gpu_env.append(f"CUDA_VISIBLE_DEVICES={args.cuda_visible_devices}")
     worker_env = []
     if args.optimizer_backend is not None:
         worker_env = ["env", f"OMP_NUM_THREADS={args.cpu_threads}", "OMP_DYNAMIC=FALSE", "OMP_PROC_BIND=FALSE"]
@@ -479,7 +503,7 @@ def _command(
                 f"profiling.profile_step_end={args.profile_end}",
             )
         )
-        if args.gpu_per_node is not None:
+        if args.cuda_visible_devices is not None:
             # The recipe defaults to ranks 0-3. Every tray needs a capture at larger world sizes.
             command.append("profiling.profile_ranks=[]")
         if args.optimizer_backend == "grace_adam" or getattr(args, "implementation_case", False):
@@ -690,6 +714,7 @@ def _write_launch(
         "train_iters": args.steps,
         "gpu_count": args.world_size,
         "gpu_per_node": args.gpu_per_node,
+        "gpu_ids": args.gpu_ids,
         "nnodes": args.nnodes,
         "node_rank": args.node_rank or 0,
         "nproc_per_node": args.nproc_per_node,
@@ -831,6 +856,8 @@ def _prepare_case(
         "layers": layers,
         "nnodes": args.nnodes,
         "gpu_per_node": args.gpu_per_node,
+        "cuda_visible_devices": args.cuda_visible_devices,
+        "override": args.override,
         "world_size": args.world_size,
         "node_rank": args.node_rank,
         "steps": args.steps,
@@ -903,7 +930,7 @@ def main() -> int:
         _LOG.error("NVMe directory does not exist: %s", nvme_dir)
         return 2
     host_info = None
-    if args.gpu_per_node is not None:
+    if args.cuda_visible_devices is not None:
         host_info = _host_info(nvme_dir)
         _LOG.info("%s", host_info.rstrip())
     try:

@@ -27,7 +27,7 @@ nvme_dir="${NVME_PATH:-}"
 with_rdma=false rdma_rendezvous="" host_bytes=200000000000 hbm_bytes=auto
 dry_run=false print_result_dir=false full_size=false deterministic=false
 verify_copy=false verify_cast="" chunk_bytes=4194304
-nnodes=1 node_rank="" master_addr="" master_port=""
+nnodes=1 gpu_ids="" node_rank="" master_addr="" master_port=""
 gpu_optimizer_layers=1 gpu_optimizer_embedding=true recompute_group_size=1 sample_multiplier=1
 user_options=false
 args=()
@@ -87,14 +87,13 @@ while (( $# )); do
                     verify_cast="$2";;
             esac
             shift 2;;
-        --nnodes|--node-rank|--master-addr|--master-port|--gpu-optimizer-layers|\
+        --nnodes|--gpu-ids|--node-rank|--master-addr|--master-port|--gpu-optimizer-layers|\
         --recompute-group-size|--sample-multiplier|--copy-chunk-bytes)
             [[ "${requirement}" == benchmark ]] || fail "$1 requires an offload benchmark."
             [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
             case "$1" in
-                --nnodes)
-                    [[ "${user_options}" == false ]] || fail "$1 is fixed by the benchmark."
-                    nnodes="$2";;
+                --nnodes) nnodes="$2";;
+                --gpu-ids) gpu_ids="$2";;
                 --node-rank) node_rank="$2";;
                 --master-addr) master_addr="$2";;
                 --master-port) master_port="$2";;
@@ -125,8 +124,9 @@ while (( $# )); do
                     '--cpu-threads, --train-iters, --profile, --output-dir and --megatron-lm.' \
                     'CUDA Graph defaults to level 2. Use --cuda-graph-level 0 for eager.' \
                     'Level 3 requires one layer per checkpoint.' \
-                    'The NVMe case also accepts --recompute-group-size, --sample-multiplier,' \
-                    '--node-rank, --master-addr and --master-port.'
+                    'Topology: --nnodes N, --gpu-ids IDS (comma-separated CUDA ordinals),' \
+                    '--node-rank, --master-addr and --master-port.' \
+                    'The NVMe benchmark uses one GPU per host and accepts --sample-multiplier.'
                 exit 0
             fi
             printf 'Run %s with 8 layers, 4096 tokens, and 10 optimizer steps by default.\n' "${case_name}"
@@ -148,6 +148,13 @@ if [[ "${requirement}" == benchmark ]]; then
     for value in "${nnodes}" "${recompute_group_size}" "${sample_multiplier}" "${chunk_bytes}" "${cpu_threads}"; do
         [[ "${value}" =~ ^[1-9][0-9]*$ ]] || fail "Benchmark group, sample, copy and thread counts must be positive."
     done
+    [[ "${gpu_ids}" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "--gpu-ids must be a comma-separated list of GPU ordinals."
+    IFS=, read -r -a selected_gpus <<< "${gpu_ids}"
+    if [[ "${activation_tier}" == nvme ]] && (( ${#selected_gpus[@]} != 1 )); then
+        fail "The NVMe benchmark uses one GPU per host. Set --nnodes to change the total GPU count."
+    fi
+    world_size=$((nnodes * ${#selected_gpus[@]}))
+    args+=(--nnodes "${nnodes}" --gpu-ids "${gpu_ids}")
     [[ "${gpu_optimizer_layers}" =~ ^(0|[1-9][0-9]*)$ ]] && (( gpu_optimizer_layers <= layers )) ||
         fail "--gpu-optimizer-layers must be between zero and the decoder depth."
     (( chunk_bytes >= 4 )) || fail "Copy chunks must fit an FP32 element."
@@ -171,9 +178,7 @@ if [[ "${requirement}" == benchmark ]]; then
         [[ "${node_rank}" =~ ^(0|[1-9][0-9]*)$ ]] && (( node_rank < nnodes )) ||
             fail "Set --node-rank or NODE_RANK between 0 and $((nnodes - 1))."
         [[ -n "${master_addr}" ]] || fail "Set --master-addr or MASTER_ADDR to the address of node 0."
-        world_size="${nnodes}"
-        args+=(--nnodes "${nnodes}" --gpu-per-node 4 --use-gpu-per-node 1
-            --node-rank "${node_rank}" --master-addr "${master_addr}" --master-port "${master_port}")
+        args+=(--node-rank "${node_rank}" --master-addr "${master_addr}" --master-port "${master_port}")
     elif [[ -n "${node_rank}${master_addr}${master_port}" ]]; then
         fail "Rendezvous options require multiple nodes."
     fi

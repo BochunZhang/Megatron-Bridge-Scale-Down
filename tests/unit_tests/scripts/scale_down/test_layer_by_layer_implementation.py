@@ -46,6 +46,7 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
 def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case, options, expected):
     output = tmp_path / "benchmark outputs"
     env = {**os.environ, "PYTHON": sys.executable}
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     result = subprocess.run(
         [
             "bash",
@@ -77,6 +78,69 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
     assert "layer_by_layer.tiny=true" not in command
     assert "profiling.use_nsys_profiler=true" not in command
     assert not output.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "gpu_ids", "visible", "expected_mask", "gpus_per_node", "batch"),
+    [
+        ("27", "1,3", None, "1,3", 2, 96),
+        ("28", "1", None, "1", 1, 48),
+        ("28", "1", "2,5", "5", 1, 48),
+    ],
+)
+def test_offload_benchmarks_select_devices_per_host(
+    tmp_path, case, gpu_ids, visible, expected_mask, gpus_per_node, batch
+):
+    env = {**os.environ, "PYTHON": sys.executable}
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if visible is not None:
+        env["CUDA_VISIBLE_DEVICES"] = visible
+    result = subprocess.run(
+        [
+            "bash",
+            str(IMPLEMENTATION / "run_tests.sh"),
+            "--case",
+            case,
+            "--output-dir",
+            str(tmp_path),
+            "--nnodes",
+            "3",
+            "--node-rank",
+            "2",
+            "--master-addr",
+            "leader.example",
+            "--gpu-ids",
+            gpu_ids,
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    command = set(shlex.split(result.stderr))
+    assert {
+        "--nnodes=3",
+        "--node-rank=2",
+        f"--nproc-per-node={gpus_per_node}",
+        f"CUDA_VISIBLE_DEVICES={expected_mask}",
+        f"train.global_batch_size={batch}",
+    } <= command
+    assert ("CUDA_DEVICE_ORDER=PCI_BUS_ID" in command) == (visible is None)
+    assert f"-gpus_{3 * gpus_per_node}-" in result.stdout
+    assert result.stdout.rstrip().endswith("/node2")
+
+
+@pytest.mark.unit
+def test_nvme_offload_benchmark_requires_one_selected_gpu_per_host():
+    result = subprocess.run(
+        ["bash", str(IMPLEMENTATION / "28-nvme-offload-throughput.sh"), "--gpu-ids", "0,1", "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "one GPU per host" in result.stderr
 
 
 @pytest.mark.unit
@@ -413,6 +477,7 @@ sys.stdout.write(os.environ["LBL_TEST_TRAIN_LOG"])
     env.pop("MEGATRON_LM_DIR", None)
     env.pop("PYTHON", None)
     env.pop("PYTHONPATH", None)
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     results = tmp_path / "results"
     proc = subprocess.run(
         [
