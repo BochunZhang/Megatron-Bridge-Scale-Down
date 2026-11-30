@@ -1,0 +1,46 @@
+# Qwen 27B 单层低精度 TP overlap
+
+该矩阵默认从 Qwen3.5-27B text recipe 裁出一个 gated full-attention decoder layer，也可选择 Qwen3.8-27B。使用 mock 数据、随机初始化、`seq=4096`、`TP=4`、`CP=PP=EP=1`，两组均开启 sequence parallelism 和 Transformer Engine TP overlap，使用 eager 执行。每个 case 跑 20 步，两个布局均为 MBS 1、每个 DP rank 每步一个 microbatch。
+
+| GPU 数 | 数据并行 | DP 大小 | GBS |
+| ---: | --- | ---: | ---: |
+| 4 | Megatron DDP + distributed optimizer | 1 | 1 |
+| 16 | Megatron FSDP-3（`optim_grads_params`） | 4 | 4 |
+
+4 卡保留 DDP 的 optimizer step 内同步参数路径，DP 组只有一个 rank。16 卡沿用原生 FSDP-3，forward 和 backward 按需聚合参数，optimizer 更新本地分片。
+
+| `--precision` | Linear | Dot-product attention |
+| --- | --- | --- |
+| `bf16` | BF16 | BF16 |
+| `mxfp8` | MXFP8 | BF16 |
+| `nvfp4` | NVFP4 | BF16 |
+| `mxfp8-linear-fp8-dpa` | MXFP8 | cuDNN FP8 forward 和 backward |
+| `nvfp4-linear-fp8-dpa` | NVFP4 | cuDNN FP8 forward 和 backward |
+
+两项 FP8 DPA 使用 TE 的 `Float8CurrentScaling` attention 路径，保留各自的 Linear recipe。数据并行的参数通信使用 BF16。 [Transformer Engine DPA 实现](https://github.com/NVIDIA/TransformerEngine/blob/v2.21/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py)
+
+默认 `--head-dim 256` 对应原模型形状。历史 GB200 测试在 `D=256` 的 FP8 DPA 后端选择失败，`D=128` 已在 TP overlap 关闭的对照中运行。可用 `--head-dim 128` 为同一轮所有精度缩小 QKV 和输出投影的 head dimension，结果目录记录该维度。 [已有 TFLOP/s 实验](../05-tflops/README.md)
+
+TE 2.21 的 Userbuffers activation all-gather 支持 FP8 和 MXFP8，NVFP4 未实现。矩阵为两项 NVFP4 仍请求 TP overlap。有后端错误时，启动器保留失败日志并尝试后续精度，最终返回非零状态。 [Transformer Engine Userbuffers 实现](https://github.com/NVIDIA/TransformerEngine/blob/v2.21/transformer_engine/pytorch/module/base.py#L621-L756)
+
+## 启动
+
+从 Bridge 根目录执行，沿用 [FSDP 启动器](../04-fsdp3-comm/README.md) 的 GB200 环境。`${MEGATRON_LM_DIR}` 可指定 Megatron-LM 源码，存在相邻的 `megatron-lm` checkout 时默认使用它。
+
+```bash
+study=examples/scale-down/01-analyse/06-low-precision-tp/run_matrix.sh
+bash "$study" --gpus 4 --dry-run
+bash "$study" --gpus 4 --head-dim 128
+bash "$study" --gpus 4 --model qwen38-27b --head-dim 128 \
+    --precision bf16,mxfp8,mxfp8-linear-fp8-dpa
+```
+
+16 卡分布在四个 4 卡节点时，各节点执行同一命令。各节点设置相同的 `MASTER_ADDR`（rank 0 的地址）、`MASTER_PORT` 和 `RUN_DATE`（`YYMMDD-HHMMSS`），并分别设置 `NODE_RANK=0` 到 `3`。矩阵从 `MASTER_PORT` 开始为五个精度使用连续五个端口。TP 组在节点内，FSDP 组跨节点。
+
+```bash
+bash "$study" --gpus 16 --nproc-per-node 4 --head-dim 128
+```
+
+## 取数
+
+结果写入 `results/01-analyse/06-low-precision-tp/$RUN_DATE/`。每个 case 的 `nodeN/` 保留 `launch.json`、`config.yaml`、`command.txt`、`train.log` 和 `run_info.txt`。用默认 `--profile none` 的稳态训练日志比较完整 step 耗时及 TFLOP/s/GPU。加 `--profile nsys` 会在 node 0 捕获第 8 个训练 step，便于查看 decoder 的 attention、MLP 和 TP Userbuffers，以及数据并行的 AG/RS 与 optimizer。单层模型的完整 step 耗时也包含 embedding、LM head 和 loss。
