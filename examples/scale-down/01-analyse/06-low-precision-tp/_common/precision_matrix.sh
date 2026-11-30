@@ -5,8 +5,8 @@
 precision_matrix_usage() {
     printf 'Usage: %s [options]\n\n' "${0##*/}"
     cat <<'USAGE'
-Benchmark one gated full-attention decoder layer at sequence length 4096
-with sequence parallelism, TE TP communication overlap, and CUDA graphs.
+Benchmark eight gated full-attention decoder layers at sequence length 4096
+with the model recipe's layer dimensions, sequence parallelism, and CUDA graphs.
 
 USAGE
     if [[ "$1" == 3 ]]; then
@@ -19,8 +19,8 @@ USAGE
 The total GPU count equals TP times the FSDP-3 group size. With two values
 given, the third is inferred. A lone --fsdp uses TP=4 to set the GPU count.
 For multi-node runs, set the same MASTER_ADDR, MASTER_PORT and RUN_DATE on
-all nodes and set NODE_RANK on each node. The five cases use consecutive ports
-starting at MASTER_PORT (default: 29501).
+all nodes and set NODE_RANK on each node. The default ten cases use consecutive
+ports starting at MASTER_PORT (default: 29501).
 
 USAGE
     else
@@ -28,10 +28,10 @@ USAGE
     fi
     cat <<'USAGE'
   --model qwen35-27b|qwen38-27b   Text-only mock-data recipe (default: qwen35-27b)
-  --head-dim 128|256              Attention head dimension for all cases (default: 256)
   --precision PRECISION[,PRECISION...]
                                  bf16, mxfp8, nvfp4, mxfp8-linear-fp8-dpa,
                                  nvfp4-linear-fp8-dpa (default: all five)
+                                 Run each precision with TP overlap on and off.
   --profile none|nsys            Capture an .nsys-rep on node 0 (default: nsys)
   --results-root DIR             Store this run under DIR/$RUN_DATE
   --unlock                       Use automatic GPU clocks (default)
@@ -54,7 +54,7 @@ run_precision_matrix() {
     local run_date="${RUN_DATE:-$(date +%y%m%d-%H%M%S)}"
     local master_port="${MASTER_PORT:-29501}"
     local gpus="" tp="" dp="" gpus_per_node=4
-    local model=27b head_dim=256 profile=nsys
+    local model=27b profile=nsys
     local -a precisions=(bf16 mxfp8 nvfp4 mxfp8-linear-fp8-dpa nvfp4-linear-fp8-dpa)
     local -a run_options=()
 
@@ -71,7 +71,7 @@ run_precision_matrix() {
                 esac
                 shift 2
                 ;;
-            --model|--head-dim|--precision|--profile|--results-root)
+            --model|--precision|--profile|--results-root)
                 [[ -n "${2:-}" && "$2" != -* ]] || precision_matrix_die "$1 requires a value"
                 case "$1" in
                     --model)
@@ -81,7 +81,6 @@ run_precision_matrix() {
                             *) precision_matrix_die "--model accepts qwen35-27b or qwen38-27b";;
                         esac
                         ;;
-                    --head-dim) head_dim="$2";;
                     --precision)
                         [[ "$2" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] ||
                             precision_matrix_die "--precision requires comma-separated names"
@@ -123,10 +122,9 @@ run_precision_matrix() {
         (( gpus_per_node % tp == 0 )) || precision_matrix_die "--nproc-per-node must be a multiple of --tp"
     fi
 
-    [[ "${head_dim}" == 128 || "${head_dim}" == 256 ]] || precision_matrix_die "--head-dim accepts 128 or 256"
     [[ "${profile}" == none || "${profile}" == nsys ]] || precision_matrix_die "--profile accepts none or nsys"
-    [[ "${master_port}" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port <= 65531 )) ||
-        precision_matrix_die "MASTER_PORT must be between 1 and 65531"
+    [[ "${master_port}" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port <= 65526 )) ||
+        precision_matrix_die "MASTER_PORT must be between 1 and 65526"
 
     local precision offset port
     local -a ports=()
@@ -139,7 +137,7 @@ run_precision_matrix() {
             nvfp4-linear-fp8-dpa) offset=4;;
             *) precision_matrix_die "Unknown precision '${precision}'";;
         esac
-        port=$((master_port + offset))
+        port=$((master_port + 2 * offset))
         [[ " ${ports[*]:-} " != *" ${port} "* ]] || precision_matrix_die "Duplicate precision '${precision}'"
         ports+=("${port}")
     done
@@ -150,25 +148,34 @@ run_precision_matrix() {
 
     local -a common=(
         --model "${model}" --gpus "${gpus}" --nproc-per-node "${gpus_per_node}" --nnodes "$((gpus / gpus_per_node))"
-        --fsdp "${fsdp_level}" --tp "${tp}" --cp 1 --ep 1 --tp-comm-overlap
-        --seq 4096 --num-layers 1 --full --mtp-num-layers 0 --cuda-graph on
+        --fsdp "${fsdp_level}" --tp "${tp}" --cp 1 --ep 1
+        --seq 4096 --num-layers 8 --full --mtp-num-layers 0 --cuda-graph on
         --mbs 1 --gbs "${dp}" --train-iters 20 --label-dtype-and-dp
         --profile "${profile}" --profile-start 7 --profile-end 8 --nsys-report-only --unlock
         --results-root "${results_root}/${run_date}" --run-date "${run_date}" --stable-result-dir
-        --run-name "head_dim_${head_dim}" --override "model.kv_channels=${head_dim}"
         --override logger.log_throughput=true
     )
 
-    local i
-    local -a failed=()
+    local i overlap case_number=0
+    local case_count=$((${#precisions[@]} * 2))
+    local -a failed=() tp_options
     for i in "${!precisions[@]}"; do
         precision="${precisions[i]}"
-        printf '[%d/%d] %s, %s GPUs, TP=%s, DP=%s, %s, head_dim=%s\n' \
-            "$((i + 1))" "${#precisions[@]}" "${model}" "${gpus}" "${tp}" "${dp}" "${precision}" "${head_dim}"
-        if ! bash "${runner}" "${common[@]}" --precision "${precision}" --master-port "${ports[i]}" \
-            ${run_options[@]+"${run_options[@]}"}; then
-            failed+=("${precision}")
-        fi
+        for overlap in on off; do
+            port="${ports[i]}"
+            tp_options=(--tp-comm-overlap)
+            if [[ "${overlap}" == off ]]; then
+                port=$((port + 1))
+                tp_options=(--run-name tp-no-overlap --override comm_overlap.tp_comm_overlap=false)
+            fi
+            case_number=$((case_number + 1))
+            printf '[%d/%d] %s, %s GPUs, TP=%s, DP=%s, %s, TP overlap=%s\n' \
+                "${case_number}" "${case_count}" "${model}" "${gpus}" "${tp}" "${dp}" "${precision}" "${overlap}"
+            if ! bash "${runner}" "${common[@]}" --precision "${precision}" --master-port "${port}" \
+                "${tp_options[@]}" ${run_options[@]+"${run_options[@]}"}; then
+                failed+=("${precision} (TP overlap=${overlap})")
+            fi
+        done
     done
 
     if (( ${#failed[@]} > 0 )); then
