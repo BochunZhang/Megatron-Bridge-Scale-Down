@@ -214,6 +214,32 @@ if ! $check_only; then
         fi
     }
     clone "$TORCH_REPO" "$TORCH_TAG" "$torch_src"
+
+    # A matching tag can still have a sparse or incomplete tools/ worktree.
+    tools_files="$(git -C "$torch_src" ls-tree -r --name-only "$TORCH_TAG" -- tools/)"
+    [[ -n "$tools_files" ]] || die "PyTorch ${TORCH_TAG} in ${torch_src} has no tools/ tree"
+    missing_tools=()
+    while IFS= read -r file; do
+        path="${torch_src}/${file}"
+        if [[ -e "$path" || -L "$path" ]]; then
+            continue
+        fi
+        # Git restore can replace an existing symlink or file that blocks a parent directory.
+        parent="${path%/*}"
+        while [[ "$parent" != "$torch_src" ]]; do
+            if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
+                die "${parent} blocks restoring ${file} from ${TORCH_TAG}"
+            fi
+            parent="${parent%/*}"
+        done
+        missing_tools+=("$file")
+    done <<<"$tools_files"
+    if [[ -n "${missing_tools[*]:-}" ]]; then
+        echo "=== Restoring ${#missing_tools[@]} missing PyTorch tools/ files from ${TORCH_TAG}"
+        git -C "$torch_src" restore --source="$TORCH_TAG" --worktree \
+            --ignore-skip-worktree-bits -- "${missing_tools[@]}"
+    fi
+
     clone "$VISION_REPO" "$VISION_TAG" "$vision_src"
 
     ############################################################################
