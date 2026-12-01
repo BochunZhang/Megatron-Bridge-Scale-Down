@@ -62,7 +62,10 @@ repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/${script_name%.sh}"
 common_args=(--gpus "$gpus" --nnodes 1 --node-rank 0 --size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
 build_dir=build
-[[ "$platform" != Hopper ]] || build_dir=build-sm_90
+if [[ "$platform" == Hopper ]]; then
+    build_dir=build-sm_90
+    common_args+=(--skip-clock-reset)
+fi
 nccl_lib="${NCCL_LIB:-}"
 nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
 dry_run=false

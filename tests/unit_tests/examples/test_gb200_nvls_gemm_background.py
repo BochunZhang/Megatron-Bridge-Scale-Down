@@ -240,6 +240,7 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [f"{i:02d}" for i in range(1, 14)]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(launches) if gpus == 4 else 0)
     expected_cases = [
         {"--no-gemm"},
         {"--gemm", "--no-ag", "--no-rs"},
@@ -281,16 +282,18 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("platform,gpus,build", [("gb200", 4, "build"), ("h20", 8, "build-sm_90")])
+@pytest.mark.parametrize("platform,gpus,build", [("gb200", 4, "build"), ("hopper", 8, "build-sm_90")])
 @pytest.mark.parametrize("suite", ["tma", "ce"])
 def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path, platform, gpus, build, suite):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     for name in ("NCCL_LIB", "LD_PRELOAD"):
         monkeypatch.delenv(name, raising=False)
-    script = EXAMPLE / f"run_{platform}_{gpus}gpu_{suite}_influnce_on_large_flow.sh"
+    script_suffix = "_influnce_on_large_flow" if platform == "gb200" else ""
+    script = EXAMPLE / f"run_{platform}_{gpus}gpu_{suite}{script_suffix}.sh"
     result = subprocess.run([str(script), "--dry-run"], cwd=tmp_path, check=True, capture_output=True, text=True)
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(launches) if platform == "gb200" else 0)
     expected = [{"--gemm", "--no-ag", "--no-rs"}]
     if suite == "tma":
         expected += [
@@ -314,7 +317,7 @@ def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path
             {"--no-rs", "--gemm", "--copy-engine"},
         ]
     flags = {"--gemm", "--no-gemm", "--no-ag", "--no-rs", "--tma-rs", "--tma-ag", "--copy-engine", "--cuda-graph"}
-    metrics = "gh100" if platform == "h20" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
+    metrics = "gh100" if platform == "hopper" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
     for number, (launch, case_flags) in enumerate(zip(launches, expected, strict=True), start=1):
         assert flags.intersection(launch) == case_flags
         assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch

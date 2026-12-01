@@ -43,6 +43,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
                      (default: results/gb200/nvls-collective-gemm-background in the repo)
   --case-id NN        Two-digit prefix for the case directory and report name
+  --skip-clock-reset  Profile with the GPUs' current clock settings
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
@@ -80,12 +81,14 @@ cuda_graph=false
 copy_engine=false
 tma_ag=false
 tma_rs=false
+skip_clock_reset=false
 dry_run=false
 
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; shift ;;
+        --skip-clock-reset) skip_clock_reset=true; shift ;;
         --no-ag) run_ag=false; shift ;;
         --no-rs) run_rs=false; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
@@ -465,7 +468,9 @@ for mode in "${modes[@]}"; do
         if [[ -n "$green_tag" ]]; then
             show_command "${green_build[@]}"
         fi
-        show_command "${reset_clocks[@]}"
+        if ! $skip_clock_reset; then
+            show_command "${reset_clocks[@]}"
+        fi
         show_command "${command[@]}"
         continue
     fi
@@ -479,7 +484,9 @@ for mode in "${modes[@]}"; do
     fi
     printf '%q ' "${command[@]}" >"$case_dir/command.txt"
     printf '\n' >>"$case_dir/command.txt"
-    "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $local_gpus"
+    if ! $skip_clock_reset; then
+        "${reset_clocks[@]}" 2>&1 | tee "$case_dir/clock-reset.log" || die "clock reset failed on GPUs $local_gpus"
+    fi
     echo "=== $case_dir"
     "${command[@]}" 2>&1 | tee "$case_dir/run.log"
     for report in "${expected_reports[@]+"${expected_reports[@]}"}"; do
