@@ -14,20 +14,23 @@ def create_green_streams(
     device: torch.device,
     *,
     library: Path,
-    reserved_sms: dict[str, int],
+    reserved_sms: dict[str, int | None],
+    default_sms: int,
     priorities: dict[str, int],
     cleanup: ExitStack,
 ) -> tuple[dict[str, torch.cuda.ExternalStream], dict[str, int]]:
     """Create one stream per operation and return the actual SM count of each partition.
 
-    Each operation in reserved_sms gets its own partition. Other operations
-    share the remaining partition, with separate streams and priorities.
+    Each entry in reserved_sms gets its own partition, including idle reserves
+    without a stream. An explicit count must fit exactly. None requests at least
+    default_sms, rounded for the device and driver. Other operations share the
+    remaining SMs on separate streams.
     """
     partitions = dict(reserved_sms)
     if priorities.keys() - reserved_sms.keys():
         partitions["remaining"] = 0
     total_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    remaining_sms = total_sms - sum(reserved_sms.values())
+    remaining_sms = total_sms - sum(default_sms if sms is None else sms for sms in reserved_sms.values())
     if remaining_sms < 0 or (remaining_sms == 0 and "remaining" in partitions):
         raise ValueError(f"SM partitions {partitions} do not fit on a GPU with {total_sms} SMs")
 
@@ -50,11 +53,12 @@ def create_green_streams(
     create, destroy = helper.gb200_create_green_streams, helper.gb200_destroy_green_streams
     count_type = ctypes.c_uint
     counts = ctypes.POINTER(count_type)
+    requests = ctypes.c_int
     handles = ctypes.POINTER(ctypes.c_void_p)
     create.argtypes = [
         ctypes.c_int,
         count_type,
-        counts,
+        ctypes.POINTER(requests),
         count_type,
         counts,
         ctypes.POINTER(ctypes.c_int),
@@ -70,6 +74,8 @@ def create_green_streams(
     actual_sms = (count_type * partition_count)()
     partition_indices = {name: idx for idx, name in enumerate(partitions)}
     stream_indices = [partition_indices[name if name in reserved_sms else "remaining"] for name in priorities]
+    # The helper interprets a negative count as a minimum for automatic sizing.
+    requested_sms = [sms if sms is not None else -default_sms for sms in partitions.values()]
 
     # Register cleanup before creation so a failed allocation also frees its partial result.
     cleanup.callback(
@@ -79,7 +85,7 @@ def create_green_streams(
         create(
             device.index,
             partition_count,
-            (count_type * partition_count)(*partitions.values()),
+            (requests * partition_count)(*requested_sms),
             stream_count,
             (count_type * stream_count)(*stream_indices),
             (ctypes.c_int * stream_count)(*priorities.values()),
@@ -87,7 +93,7 @@ def create_green_streams(
             streams,
             actual_sms,
         ),
-        f"Create disjoint green context SM partitions {partitions}",
+        f"Create green context SM partitions {partitions} on {total_sms} SMs (automatic minimum {default_sms})",
     )
     return (
         {

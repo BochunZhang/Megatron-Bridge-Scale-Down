@@ -8,16 +8,18 @@ usage() {
     cat <<'USAGE'
 Profile symmetric AllGather, ReduceScatter, and BF16 GEMM.
 Run this launcher on every host. Collective runs need one NVLink multicast domain.
-Each host uses four GPUs and resets their GPU clock locks before profiling.
+The launcher checks GPU availability on all hosts before resetting clocks or profiling.
 
-  --gpu, --gpus N     Total GPU count, a multiple of four (default: 4)
+  --gpu, --gpus N     Total GPU count across all hosts (default: 4)
+  --nnodes N         Host count (default: NNODES or ceil(total GPUs / 4))
   --node-rank N       Host index (default: NODE_RANK or RANK)
   --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --no-ag            Skip AllGather
   --no-rs            Skip ReduceScatter (combine with --no-ag for GEMM only)
-  --green-ag [SMS]   Give AllGather its own green context (default when present: 8 SMs)
-  --green-rs [SMS]   Give ReduceScatter its own green context (default when present: 8 SMs)
+  --green-ag [SMS]   Reserve SMs for AllGather (bare flag: size from NCCL's CTA limit)
+  --green-rs [SMS]   Reserve SMs for ReduceScatter (bare flag: size from NCCL's CTA limit)
+                     GEMM runs keep these reservations even with --no-ag or --no-rs
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
@@ -36,6 +38,8 @@ Each host uses four GPUs and resets their GPU clock locks before profiling.
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Override NSYS_BIN or NsightSystems-2026.6.1/bin/nsys
   --nccl-lib PATH     Preload libnccl.so.2 for collective runs (or set NCCL_LIB)
+  --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
+                     (default: results/gb200/nvls-collective-gemm-background in the repo)
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
@@ -45,9 +49,9 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
+results_root="$repo_root/results/gb200/nvls-collective-gemm-background"
 total_gpus=4
-gpus_per_host=4
-local_gpus=0,1,2,3
+nnodes="${NNODES:-}"
 node_rank="${NODE_RANK:-${RANK:-}}"
 master_addr="${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}"
 master_port="${MASTER_PORT:-29500}"
@@ -82,12 +86,12 @@ while (( $# )); do
         --copy-engine) copy_engine=true; shift ;;
         --green-ag|--green-rs)
             green_option="$1"
-            green_count=8
+            green_count=auto
             if [[ -n "${2:-}" && "$2" != --* && "$2" != -h ]]; then
                 green_count="$2"
+                [[ "$green_count" =~ ^(0|[1-9][0-9]*)$ ]] || die "$green_option needs a nonnegative SM count"
                 shift
             fi
-            [[ "$green_count" =~ ^(0|[1-9][0-9]*)$ ]] || die "$green_option needs a nonnegative SM count"
             if [[ "$green_option" == --green-ag ]]; then
                 green_ag="$green_count"
             else
@@ -100,10 +104,11 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--delay-ag|--delay-rs|--delay|--delay-gemm)
+        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--delay-ag|--delay-rs|--delay|--delay-gemm)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
+                --nnodes) nnodes="$2" ;;
                 --node-rank) node_rank="$2" ;;
                 --master-addr) master_addr="$2" ;;
                 --master-port) master_port="$2" ;;
@@ -119,6 +124,7 @@ while (( $# )); do
                 --metrics-set) metrics_set="$2" ;;
                 --nsys) nsys="$2" ;;
                 --nccl-lib) nccl_lib="$2" ;;
+                --log-dir) results_root="$2" ;;
             esac
             shift 2
             ;;
@@ -130,7 +136,6 @@ collectives=
 collective_args=()
 delay_tag=
 gemm_delay_tag=
-green_tag=
 [[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
 [[ "$delay_rs" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-rs needs a number in microseconds"
 [[ "$delay_gemm" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-gemm needs a number in microseconds"
@@ -139,11 +144,6 @@ if [[ "$delay_gemm" != -* && "$delay_gemm" =~ [1-9] ]]; then
 fi
 if $run_ag; then
     collectives=ag
-    if [[ "$green_ag" != 0 ]]; then
-        ! $copy_engine || die "--green-ag needs the AllGather CUDA kernel path"
-        collective_args+=(--green-ag "$green_ag")
-        green_tag+="-green-ag${green_ag}sm"
-    fi
     if [[ "$delay_ag" != -* && "$delay_ag" =~ [1-9] ]]; then
         collective_args+=(--delay-ag "${delay_ag#+}")
         delay_tag+="-ag-delay${delay_ag#+}us"
@@ -153,10 +153,6 @@ else
 fi
 if $run_rs; then
     collectives="${collectives:+$collectives-}rs"
-    if [[ "$green_rs" != 0 ]]; then
-        collective_args+=(--green-rs "$green_rs")
-        green_tag+="-green-rs${green_rs}sm"
-    fi
     if [[ "$delay_rs" != -* && "$delay_rs" =~ [1-9] ]]; then
         collective_args+=(--delay-rs "${delay_rs#+}")
         delay_tag+="-rs-delay${delay_rs#+}us"
@@ -165,14 +161,18 @@ else
     collective_args+=(--no-rs)
 fi
 $run_ag || ! $copy_engine || die "--copy-engine requires AllGather"
+! $copy_engine || [[ "$green_ag" == 0 ]] || die "--green-ag needs the AllGather CUDA kernel path"
 if [[ -z "$collectives" ]]; then
     [[ "$mode" != no-gemm ]] || die "enable AllGather, ReduceScatter, or GEMM"
     mode=gemm
 fi
 
-[[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus % gpus_per_host == 0 )) \
-    || die "--gpu/--gpus needs a total GPU count divisible by four"
-nnodes=$((total_gpus / gpus_per_host))
+[[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] || die "--gpus needs a positive total GPU count"
+nnodes="${nnodes:-$(((total_gpus + 3) / 4))}"
+[[ "$nnodes" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus % nnodes == 0 )) \
+    || die "--gpus ($total_gpus) must divide evenly across the requested hosts ($nnodes)"
+gpus_per_host=$((total_gpus / nnodes))
+[[ -z "$collectives" ]] || (( total_gpus >= 3 )) || die "NCCL multicast collectives require at least three GPUs"
 if (( nnodes == 1 )); then
     node_rank="${node_rank:-0}"
 else
@@ -185,6 +185,7 @@ if (( nnodes > 1 )); then
         || die "multi-host runs need a reachable --master-addr, MASTER_ADDR or DLC_MASTER_ADDR"
     [[ "$master_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port >= 2 && master_port <= 65534 )) \
         || die "multi-host runs need a base master port in 2..65534"
+    preflight_port=$((master_port - 1))
 fi
 [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
 [[ "$gemm_count" =~ ^[1-9][0-9]*$ ]] || die "--gemm-count must be a positive integer"
@@ -197,6 +198,7 @@ frequency_hz=$((sample_khz * 1000))
 [[ -z "$nccl_lib" || "$nccl_lib" == /* ]] || nccl_lib="$PWD/$nccl_lib"
 [[ "$nsys" != */* || "$nsys" == /* ]] || nsys="$PWD/$nsys"
 [[ "$metrics_set" != file:* || "${metrics_set#file:}" == /* ]] || metrics_set="file:$PWD/${metrics_set#file:}"
+[[ "$results_root" == /* ]] || results_root="$PWD/$results_root"
 
 local_profile_ranks=()
 captures_host=true
@@ -217,27 +219,6 @@ if [[ "$profile_ranks" != all ]]; then
     done
 fi
 
-cuda_visible="$local_gpus"
-if ! $dry_run; then
-    command -v nvidia-smi >/dev/null || die "nvidia-smi is required"
-    command -v uv >/dev/null || die "uv is required"
-    [[ -z "$collectives" || -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
-    if $captures_host; then
-        command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
-        [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
-        nsys_version="$("$nsys" --version)"
-    fi
-    # Match CUDA workers to the physical GPUs selected for clock reset and profiling.
-    uuids=()
-    IFS=, read -r -a gpu_list <<<"$local_gpus"
-    for gpu in "${gpu_list[@]}"; do
-        uuid="$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)" || die "cannot identify GPU $gpu"
-        [[ "$uuid" =~ ^GPU-[0-9a-fA-F-]+$ ]] || die "invalid UUID for GPU $gpu: $uuid"
-        uuids+=("$uuid")
-    done
-    cuda_visible="$(IFS=,; echo "${uuids[*]}")"
-fi
-
 show_command() {
     printf '%q ' "$@"
     printf '\n'
@@ -256,21 +237,51 @@ if (( nnodes > 1 )); then
         fi
     fi
     [[ "$gloo_ifname" != lo ]] || die "multi-host Gloo needs a non-loopback interface"
-    # shellcheck source=../../../scripts/scale-down/common/run_timestamp_and_logs.sh
-    source "$repo_root/scripts/scale-down/common/run_timestamp_and_logs.sh"
-    export NNODES="$nnodes" NODE_RANK="$node_rank" MASTER_ADDR="$master_addr"
-    export MASTER_PORT="$((master_port - 1))" GLOO_SOCKET_IFNAME="$gloo_ifname"
-    UV_PROJECT_ENVIRONMENT="${VIRTUAL_ENV:-${UV_PROJECT_ENVIRONMENT:-$repo_root/.venv}}" \
-        resolve_run_time "$dry_run" >/dev/null
-    [[ "$RUN_TIME" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "RUN_TIME must be yyyymmdd-hhmmss"
-    timestamp="${RUN_TIME:2}"
 else
     gloo_ifname="${gloo_ifname:-lo}"
-    timestamp="$(date +%y%m%d-%H%M%S)"
 fi
-results_root="$repo_root/results/gb200/nvls-collective-gemm-background"
+if $dry_run; then
+    gpu_list=()
+    for (( gpu = 0; gpu < gpus_per_host; ++gpu )); do
+        gpu_list+=("$gpu")
+    done
+    local_gpus="$(IFS=,; echo "${gpu_list[*]}")"
+    cuda_visible="$local_gpus"
+    run_time="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
+else
+    command -v uv >/dev/null || die "uv is required"
+    # One process per host checks the allocation and agrees on the result timestamp.
+    preflight="$(
+        MASTER_ADDR="$master_addr" MASTER_PORT="${preflight_port:-}" GLOO_SOCKET_IFNAME="$gloo_ifname" \
+            uv run --active --no-sync python "$script_dir/check_devices.py" \
+            --gpus "$total_gpus" --nnodes "$nnodes" --node-rank "$node_rank"
+    )" || die "GPU preflight failed"
+    # Gloo can also write connection diagnostics to stdout.
+    read -r run_time local_gpus cuda_visible <<<"$(sed -n 's/^GPU_PREFLIGHT //p' <<<"$preflight")"
+    [[ -n "$local_gpus" && -n "$cuda_visible" ]] || die "GPU preflight returned no device selection"
+    [[ -z "$collectives" || -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
+    if $captures_host; then
+        command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
+        [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
+        nsys_version="$("$nsys" --version)"
+    fi
+fi
+[[ "$run_time" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "RUN_TIME must be yyyymmdd-hhmmss"
+timestamp="${run_time:2}"
 modes=(no-gemm gemm)
 [[ -z "$mode" ]] || modes=("$mode")
+
+add_green_partition() {
+    local op="$1" sms="$2"
+    [[ "$sms" != 0 ]] || return 0
+    green_args+=("--green-$op")
+    if [[ "$sms" == auto ]]; then
+        green_tag+="-green-$op-auto"
+    else
+        green_args+=("$sms")
+        green_tag+="-green-$op${sms}sm"
+    fi
+}
 
 case_name() {
     local count=0 graph_tag= ag_tag= capture_tag= workload=gemm-only operation_delay_tag="$delay_tag"
@@ -307,6 +318,14 @@ fi
 
 capture_failed=false
 for mode in "${modes[@]}"; do
+    green_args=()
+    green_tag=
+    if $run_ag || [[ "$mode" == gemm ]]; then
+        add_green_partition ag "$green_ag"
+    fi
+    if $run_rs || [[ "$mode" == gemm ]]; then
+        add_green_partition rs "$green_rs"
+    fi
     case_tag="$(case_name "$mode")"
     case_dir="$(case_directory "$case_tag")"
     report_name="$case_tag-node$node_rank"
@@ -361,9 +380,9 @@ for mode in "${modes[@]}"; do
     )
     benchmark=(
         "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
-        --gemm-count "$gemm_count" --rounds "$rounds"
+        --gpus "$total_gpus" --gemm-count "$gemm_count" --rounds "$rounds"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
-        "${collective_args[@]+"${collective_args[@]}"}"
+        "${collective_args[@]+"${collective_args[@]}"}" "${green_args[@]+"${green_args[@]}"}"
     )
     if [[ -n "$green_tag" ]]; then
         cuda_home="${CUDA_HOME:-/usr/local/cuda}"
@@ -393,7 +412,7 @@ for mode in "${modes[@]}"; do
         expected_reports+=("$report_stem.nsys-rep")
     elif $captures_host; then
         command=(
-            "${torchrun[@]}" --no-python bash "$script_dir/profile_rank.sh" "$profile_ranks" "$nsys" "$report_stem"
+            "${torchrun[@]}" --no-python bash "$script_dir/profile_rank.sh" "$profile_ranks" "$nsys" "$report_stem" "$local_gpus"
             "${profile_args[@]}" -- "${benchmark[@]}"
         )
         for rank in "${local_profile_ranks[@]}"; do

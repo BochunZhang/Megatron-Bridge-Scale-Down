@@ -6,7 +6,8 @@ set -euo pipefail
 
 # torchrun --no-python worker. Keep unselected ranks in the same job.
 selected_ranks="$1" nsys="$2" report_stem="$3"
-shift 3
+IFS=, read -r -a gpu_indices <<<"$4"
+shift 4
 profile_args=()
 while (( $# )) && [[ "$1" != -- ]]; do
     profile_args+=("$1")
@@ -20,8 +21,7 @@ shift
 
 case_name="${report_stem##*/}"
 if [[ ",$selected_ranks," == *",$RANK,"* ]]; then
-    # The launcher orders CUDA_VISIBLE_DEVICES by nvidia-smi index 0..3.
-    exec "$nsys" profile "${profile_args[@]}" --gpu-metrics-devices="$LOCAL_RANK" \
+    exec "$nsys" profile "${profile_args[@]}" --gpu-metrics-devices="${gpu_indices[LOCAL_RANK]}" \
         --output="$report_stem-rank$RANK" "${PYTHON_EXEC:-python}" "$@" \
         --profile-scope rank --case-name "$case_name-rank$RANK"
 fi

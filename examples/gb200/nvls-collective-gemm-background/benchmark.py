@@ -43,9 +43,7 @@ SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
 CE_SYM_KERNEL = "reducescatter:ReduceScatter_LDMC"
 DEFAULT_ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
-DEFAULT_GREEN_SMS = 8
 WARMUP_ROUNDS = 3
-GPUS_PER_HOST = 4
 _NCCL_BFLOAT16 = 9
 _NCCL_SUM = 0
 _Operation = tuple[str, torch.cuda.Stream, tuple[Callable[[], None], ...]]
@@ -322,15 +320,29 @@ def _collective_bandwidth(
     return summary
 
 
-def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) -> None:
+def _default_green_sms(world_size: int, *, min_compute_capability: tuple[int, int]) -> int:
+    # NCCL v2.32.3-1 maxBlocksLsa() uses the minimum compute capability of the
+    # communicator for AllGather_STMC and ReduceScatter_LDMC. Budget one SM per CTA.
+    cta_budget = 16 if min_compute_capability < (10, 0) else 32
+    return (cta_budget + world_size - 1) // world_size
+
+
+def _green_requests(args: argparse.Namespace) -> dict[str, int | None]:
+    requests = (("ag", args.ag, args.green_ag), ("rs", args.rs, args.green_rs))
+    # GEMM can use the same SM budget with the communication streams idle.
+    return {name: sms for name, enabled, sms in requests if (enabled or args.gemm) and sms != 0}
+
+
+def _run(
+    args: argparse.Namespace, device: torch.device, *, min_compute_capability: tuple[int, int], cleanup: ExitStack
+) -> None:
     rank = dist.get_rank()
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
+    local_world = int(os.environ["LOCAL_WORLD_SIZE"])
     collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
     enabled_ops = (*collectives, "gemm") if args.gemm else collectives
-    green_sms = {
-        name: sms for name, sms in (("ag", args.green_ag), ("rs", args.green_rs)) if name in collectives and sms
-    }
+    green_requests = _green_requests(args)
     requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
     delays_us = {name: us for name, us in requested_delays if name in enabled_ops and us > 0}
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
@@ -346,26 +358,31 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     transport_tag = "ce-multicast-" if args.copy_engine else ""
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
-    green_tag = "".join(f"-green-{name}{sms}sm" for name, sms in green_sms.items())
+    green_tag = "".join(
+        f"-green-{name}-auto" if sms is None else f"-green-{name}{sms}sm" for name, sms in green_requests.items()
+    )
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
-        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // GPUS_PER_HOST}{payload_tag}{delay_tag}{green_tag}-"
+        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}{payload_tag}{delay_tag}{green_tag}-"
         f"gemm{shape}-count{gemm_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
     library = None
     nccl_version = None
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
-    green_streams, green_partition_sms = {}, {}
+    green_streams, green_sms, green_partition_sms = {}, {}, {}
     green_label = None
-    if green_sms:
+    if green_requests:
+        default_sm_minimum = _default_green_sms(world, min_compute_capability=min_compute_capability)
         green_streams, green_partition_sms = create_green_streams(
             device,
             library=args.green_lib,
-            reserved_sms=green_sms,
+            reserved_sms=green_requests,
+            default_sms=default_sm_minimum,
             priorities={name: low_priority if name == "gemm" else high_priority for name in enabled_ops},
             cleanup=cleanup,
         )
+        green_sms = {name: green_partition_sms[name] for name in green_requests}
         green_label = f"nvls-gemm-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
     if collectives:
         if size_bytes % (world * 2) != 0:
@@ -508,6 +525,7 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         "gemms_per_round": gemm_count,
         "round_count": args.rounds,
         "sample_frequency_hz": args.frequency_hz,
+        "min_compute_capability": min_compute_capability,
     }
     data = {
         **case_data,
@@ -515,8 +533,11 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
         "local_rank": device.index,
         "profile_scope": args.profile_scope,
         "world_size": world,
+        "local_world_size": local_world,
         "gpu_name": props.name,
         "gpu_uuid": str(props.uuid),
+        "gpu_compute_capability": (props.major, props.minor),
+        "gpu_sm_count": props.multi_processor_count,
         "nccl_library": str(library) if library is not None else None,
         "nccl_version_code": nccl_version,
         "torch_version": torch.__version__,
@@ -529,9 +550,11 @@ def _run(args: argparse.Namespace, device: torch.device, *, cleanup: ExitStack) 
     if delays_us:
         case_data["delay_us"] = delays_us
         data.update(delay_us=delays_us, delay_cycles=delay_cycles)
-    if green_sms:
-        case_data["green_sms"] = green_sms
-        data.update(green_sms=green_sms, green_partition_sms=green_partition_sms)
+    if green_requests:
+        case_data.update(green_sms=green_sms, green_default_min_sms=default_sm_minimum)
+        data.update(
+            green_sms=green_sms, green_default_min_sms=default_sm_minimum, green_partition_sms=green_partition_sms
+        )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -569,9 +592,37 @@ def _delay_us(value: str) -> float:
     return max(0.0, delay)
 
 
+def _check_distributed_devices(total_gpus: int | None) -> tuple[torch.device, tuple[int, int]]:
+    world = dist.get_world_size()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    local_world = int(os.environ["LOCAL_WORLD_SIZE"])
+    visible = torch.cuda.device_count()
+    error = None
+    capability = None
+    if total_gpus is not None and total_gpus != world:
+        error = f"--gpus={total_gpus} but torchrun launched {world} ranks"
+    elif not 0 <= local_rank < local_world <= visible:
+        error = f"local rank {local_rank}, {local_world} local ranks, {visible} CUDA-visible GPUs"
+    else:
+        try:
+            properties = torch.cuda.get_device_properties(local_rank)
+            capability = (properties.major, properties.minor)
+        except (AssertionError, RuntimeError) as exc:
+            error = f"cannot query CUDA device {local_rank}: {exc}"
+    report = (capability, error)
+    reports = [report] * world
+    dist.all_gather_object(reports, report)
+    details = [f"rank {rank}: {failure}" for rank, (_, failure) in enumerate(reports) if failure is not None]
+    if details:
+        raise RuntimeError("Invalid distributed GPU allocation\n" + "\n".join(details))
+    min_compute_capability = min(capability for capability, _ in reports if capability is not None)
+    return torch.device("cuda", local_rank), min_compute_capability
+
+
 def main() -> None:
     """Launch one measured case from torch.distributed.run."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gpus", type=int, help="Verify the total number of ranks launched by torchrun")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--gemm-shape", type=_gemm_shape, default=(4096, 8192, 7168), metavar="M,N,K")
     parser.add_argument(
@@ -584,19 +635,19 @@ def main() -> None:
         "--green-ag",
         type=int,
         nargs="?",
-        const=DEFAULT_GREEN_SMS,
+        const=None,
         default=0,
         metavar="SMS",
-        help=f"Put AllGather in a separate green context (bare flag uses {DEFAULT_GREEN_SMS} SMs)",
+        help="Reserve SMs for AllGather, including with --no-ag in GEMM mode (bare flag: auto)",
     )
     parser.add_argument(
         "--green-rs",
         type=int,
         nargs="?",
-        const=DEFAULT_GREEN_SMS,
+        const=None,
         default=0,
         metavar="SMS",
-        help=f"Put ReduceScatter in a separate green context (bare flag uses {DEFAULT_GREEN_SMS} SMs)",
+        help="Reserve SMs for ReduceScatter, including with --no-rs in GEMM mode (bare flag: auto)",
     )
     parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
     parser.add_argument(
@@ -637,12 +688,14 @@ def main() -> None:
         parser.error("Enable AllGather, ReduceScatter, or GEMM")
     if args.copy_engine and not args.ag:
         parser.error("--copy-engine requires AllGather")
-    if min(args.green_ag, args.green_rs) < 0:
+    if any(sms is not None and sms < 0 for sms in (args.green_ag, args.green_rs)):
         parser.error("Green context SM counts must be nonnegative")
-    if args.copy_engine and args.green_ag:
+    if args.copy_engine and args.green_ag != 0:
         parser.error("--green-ag needs the AllGather CUDA kernel path")
-    if ((args.ag and args.green_ag) or (args.rs and args.green_rs)) and args.green_lib is None:
+    if _green_requests(args) and args.green_lib is None:
         parser.error("Run the launcher to build --green-lib for green contexts")
+    if args.gpus is not None and args.gpus <= 0:
+        parser.error("--gpus must be positive")
     if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
     if args.gemm_count <= 0:
@@ -651,19 +704,14 @@ def main() -> None:
         parser.error("--rounds must be positive")
 
     logging.basicConfig(level=logging.INFO)
-    world_size = int(os.environ["WORLD_SIZE"])
-    if (
-        int(os.environ["LOCAL_WORLD_SIZE"]) != GPUS_PER_HOST
-        or world_size < GPUS_PER_HOST
-        or world_size % GPUS_PER_HOST != 0
-    ):
-        raise RuntimeError("Launch four ranks per host")
-    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-    torch.cuda.set_device(device)
     dist.init_process_group("gloo")
     try:
+        device, min_compute_capability = _check_distributed_devices(args.gpus)
+        if (args.ag or args.rs) and dist.get_world_size() < 3:
+            raise RuntimeError("NCCL multicast collectives require at least three GPUs")
+        torch.cuda.set_device(device)
         with ExitStack() as cleanup:
-            _run(args, device, cleanup=cleanup)
+            _run(args, device, min_compute_capability=min_compute_capability, cleanup=cleanup)
     finally:
         dist.destroy_process_group()
 

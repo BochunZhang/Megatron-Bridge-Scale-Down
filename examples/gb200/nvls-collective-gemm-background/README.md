@@ -1,12 +1,12 @@
-# GB200 上 AG 和 RS 与背景 GEMM 的重叠
+# AG 和 RS 与背景 GEMM 的重叠
 
-每台 GB200 host 固定使用 4 张 GPU，每卡一个 rank。通信实验要求所有 GPU 在同一 NVLink multicast 域，多机通信要求 MNNVL 和 IMEX 可用。AllGather 和 ReduceScatter 使用各自的 NCCL communicator、对称内存 window 和高优先级 CUDA stream。默认 kernel 为 `AllGather_STMC` 和 `ReduceScatter_LDMC`。 [NCCL MNNVL 设置](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-mnnvl-enable)
+每卡运行一个 rank，默认总共使用 4 张 GPU。通信组至少需要 3 张 GPU，且所有参与 GPU 必须在同一个 NVLink multicast 域，多机通信要求 MNNVL 和 IMEX 可用。AllGather 和 ReduceScatter 使用各自的 NCCL communicator、对称内存 window 和高优先级 CUDA stream。默认 kernel 为 `AllGather_STMC` 和 `ReduceScatter_LDMC`。 [NCCL MNNVL 设置](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-mnnvl-enable)
 
 每组预热后默认测 10 轮，`--rounds` 可设为任意正整数。每轮将启用的通信各执行一次，并将可选的 BF16 GEMM 排入独立的流。各流从同一个 CUDA event 放行。有 GEMM 组默认每轮执行 20 次 GEMM，可用 `--gemm-count` 调整。通信先入队，GEMM 在普通优先级流运行。各 rank 等待本轮全部工作结束后才进入下一轮。CUDA stream priority 影响 CTA 调度，实际通信和计算的重叠由 trace 校验。 [CUDA stream priority](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__STREAM.html) · [NCCL 多 communicator 并发](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html#using-multiple-nccl-communicators-concurrently)
 
 ## 运行
 
-在仓库根目录使用已激活的 GB200 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户要能采集 GPU 性能计数器，并能执行 `nvidia-smi --reset-gpu-clocks`。启动器在每组开始前对所选 GPU 显式解锁并保存命令输出。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
+在仓库根目录使用已激活的 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户要能采集 GPU 性能计数器，并能执行 `nvidia-smi --reset-gpu-clocks`。启动器在每组开始前对所选 GPU 显式解锁并保存命令输出。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 4
@@ -20,7 +20,18 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
     --nccl-lib nccl/nccl-2.32.3/build/lib/libnccl.so.2
 ```
 
-`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁和采集命令。`--metrics-set` 可替换默认 GB200 GPU 指标配置。
+`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁和采集命令。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
+
+### 4 卡 GB200 大流量实验
+
+`run_gb200_4gpu_gemm_influnce_on_large_flow.sh` 在单台主机上按顺序运行 12 组。默认每卡通信量为 1024 MiB，所有组共享一个时间戳。各组默认写入 `results/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow/<case>/`。`--log-dir DIR` 可指定各组目录的父目录，`--dry-run` 可预览全部命令。
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
+    --log-dir ./logs/gb200-large-flow --dry-run
+```
+
+第 11 组在独立的 Green Context 中运行 AG 和 RS，第 12 组让相同的分区空闲。两组的 GEMM 都在剩余 SM 上执行，可在相同 SM 配额下比较有无通信的 GEMM 耗时。
 
 ### 选择通信操作
 
@@ -49,7 +60,11 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 ### Green Context 通信隔离
 
-`--green-ag [SMS]` 和 `--green-rs [SMS]` 为对应通信划出独立的 SM 分区。只传开关时每卡划出 8 个 SM，也可显式指定数量。默认关闭，传 `0` 也可关闭。其余启用的操作各用独立的流，共享同一次切分得到的剩余 SM。HBM 和 NVLink 仍由各分区共享。 [CUDA Green Contexts](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/04-special-topics/green-contexts.html)
+`--green-ag [SMS]` 和 `--green-rs [SMS]` 为对应通信划出独立的 SM 分区。只传开关时，各 rank 读取本卡的 CUDA compute capability 并通过 Gloo 求通信组的最小值。按 NCCL 2.32.3，`AllGather_STMC` 和 `ReduceScatter_LDMC` 的 CTA 上限在最小 compute capability 低于 10.0 时为 `ceil(16 / 总 GPU 数)`，达到 10.0 时为 `ceil(32 / 总 GPU 数)`。自动分配按此上限预留 SM，再按各卡可用的 CUDA 分区粒度向上取整。 [NCCL 2.32.3 CTA 上限](https://raw.githubusercontent.com/NVIDIA/nccl/v2.32.3-1/src/tuning/sym_model/lsa.cc) · [CUDA Green Contexts](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/04-special-topics/green-contexts.html)
+
+显式传入 SM 数时按指定数量分配，传 `0` 或省略开关时关闭对应分区。启用隔离后，GEMM 使用每卡总 SM 数减去 AG 和 RS 专用 SM 数后的分区。其他没有专用分区的操作也使用剩余分区，各自使用独立的流。HBM 和 NVLink 由各分区共享。
+
+需要同配额的纯 GEMM 对照时，使用 `--gemm --no-ag --no-rs --green-ag --green-rs`。两个通信分区仍按相同的 GPU 数和设备信息分配，GEMM 在剩余分区执行。
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
@@ -58,16 +73,16 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 启用时需要 CUDA 13.0 或更新版本的 toolkit、驱动及 C++ 编译器。启动器从 `CUDA_HOME`（默认 `/usr/local/cuda`）编译 CUDA Driver API helper。`--green-ag` 用于 SM kernel 版 AG。使用 `--copy-engine` 时可用 `--green-rs` 隔离 RS。
 
-CUDA 13.0 使用 `cuDevSmResourceSplitByCount` 从同一次切分获得等规格 SM 组，再按请求组合出 AG 和 RS 的分区。通信的 SM 数必须符合 GPU 的分组粒度，GB200 通常是 8 个 SM 的倍数。其余操作使用该次切分返回的剩余 SM，程序会核对实际分配数量。toolkit 和驱动都支持 CUDA 13.1 的 `cuDevSmResourceSplit` 时，helper 逐分区指定 SM 数。 [CUDA 13.0 Driver API](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html)
+CUDA 13.0 使用 `cuDevSmResourceSplitByCount` 从同一次切分获得等规格 SM 组。自动值按设备报告的分组粒度向上取整，Hopper 和 Blackwell 通常为 8 个 SM。显式值必须符合该粒度。toolkit 和驱动都支持 CUDA 13.1 的 `cuDevSmResourceSplit` 时，自动值按 2 SM 向上取整。以 4 卡为例，每个自动通信分区在 H20 或 H800 上使用 4 SM，在 GB200 上使用 8 SM。程序会核对实际分区大小与剩余 SM 数。 [CUDA 13.0 Driver API](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html) · [CUDA 13.1 Driver API](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html)
 
 通信结束后，SM 分区保持到 context 销毁。剩余分区上的 GEMM 仍使用原来的 SM。要在通信结束后使用那部分 SM，可等待通信完成事件，再向拥有相应分区的 green context stream 提交新的工作。 [CUDA Green Context 生命周期](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GREEN__CONTEXTS.html)
 
-各 rank 的计时 JSON 记录 `green_partition_sms` 的实际 SM 数。离线分析从 Nsight SQLite 校验各操作的 green context，`summary.json` 记录各 rank 的 `green_context_ids`。
+各 rank 的计时 JSON 记录本卡 compute capability 和总 SM 数、通信组最小 compute capability、取整前的自动值 `green_default_min_sms`，以及实际分配的 `green_partition_sms`。离线分析从 Nsight SQLite 校验各操作的 green context，`summary.json` 记录各 rank 的 `green_context_ids`。
 
 ### CUDA Graph
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --cuda-graph
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 --cuda-graph
 ```
 
 加 `--cuda-graph` 后，每个 rank 在预热后捕获一轮中启用的操作，再按 `--rounds` 回放。每次回放结束后，各 rank 仍同步再进入下一轮。当前 NCCL 2.32.3 路径需要 CUDA driver API 12.9 或更新版本，以支持图内多个 communicator 的重叠。 [NCCL CUDA Graph 用法](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html)
@@ -77,23 +92,25 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --
 ### Copy-engine AllGather
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 --copy-engine
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 --copy-engine
 ```
 
 `--copy-engine` 让 AG 使用 NCCL 的 multicast copy-engine 路径，每卡把自己的 BF16 shard 拷贝到 multicast window。启用 RS 时仍使用 `ReduceScatter_LDMC`。有 GEMM 和无 GEMM 两组都使用相同的 AG 路径。可搭配 `--cuda-graph`，NCCL 2.32.3 在图捕获时用 `cudaMemcpyAsync` 提交 AG 数据拷贝。结果目录和报告名带 `-copy-engine`。 [仓库的 NVLS 对照配置](../nvls-collective/README.md)
 
 离线分析会核对每个 rank 的 AG 数据拷贝量等于一个 shard，并合并该 host 采到的源 rank 数据拷贝区间，计算和 RS、GEMM 的重叠。全局 `collective_bandwidth.json` 的 AG 完成时间仍包含 NCCL 同步。Nsight trace 中的 AG 数据拷贝时长单独记入本机结果。
 
-### 多 host
+### GPU 数量和多 host
 
-`--gpu` 和 `--gpus` 都指定总卡数。例如 `--gpu 16` 是 4 个 host。每台 host 各运行一次相同的命令，使用相同的 master 地址、端口和实验参数，并将 `--node-rank` 分别设为 0、1、2、3。
+`--gpus N` 指定总卡数，`--gpu` 是别名。默认按每台最多 4 卡推算 host 数，可用 `--nnodes` 或 `NNODES` 指定 host 数。总卡数需能均分。例如 `--gpus 16` 默认是 4 台各 4 卡，`--gpus 8 --nnodes 4` 是 4 台各 2 卡。只有 1 或 2 张卡时，可加 `--no-ag --no-rs` 运行纯 GEMM。
+
+各 host 在启动 Nsight 和重设时钟前通过 Gloo 汇总 CUDA 可见 GPU。启动器从每台 host 的可见设备中按 `nvidia-smi` 索引选卡，卡数不足或选中同一 GPU 两次时报告错误。每台 host 各运行一次相同的命令，使用相同的 master 地址、端口和实验参数。下面 16 卡配置的 `--node-rank` 分别设为 0、1、2、3。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 \
     --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port 29500
 ```
 
-启动器也读取调度器提供的 `NODE_RANK` 或 `RANK`，以及 `MASTER_ADDR` 或 `DLC_MASTER_ADDR`。`MASTER_PORT` 可设置基准端口。前一个端口用来交换统一的时间戳，无 GEMM 组和有 GEMM 组使用基准端口及其下一个端口。需要时可设置 `GLOO_SOCKET_IFNAME` 和 `NCCL_SOCKET_IFNAME`。通信量必须能均分为总卡数个 BF16 shard，例如 12 卡可用 `--size-mib 1023`。
+启动器也读取调度器提供的 `NODE_RANK` 或 `RANK`，以及 `MASTER_ADDR` 或 `DLC_MASTER_ADDR`。`MASTER_PORT` 可设置基准端口。前一个端口用于 GPU 检查和统一时间戳，无 GEMM 组和有 GEMM 组使用基准端口及其下一个端口。需要时可设置 `GLOO_SOCKET_IFNAME` 和 `NCCL_SOCKET_IFNAME`。通信量必须能均分为总卡数个 BF16 shard，例如 3、6 或 12 卡可用 `--size-mib 1023`。
 
 ### 按 rank 采集
 
@@ -102,14 +119,14 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
 以下命令在 16 卡作业中只采 host 1 上的全局 rank 5，并在有 GEMM 组测量 3 轮。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 \
     --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port 29500 \
     --profile-ranks 5 --rounds 3 --gemm
 ```
 
 ## 结果
 
-每组在 `results/gb200/nvls-collective-gemm-background/` 下创建独立目录。目录名前缀为 `ag-rs-`、`ag-`、`rs-` 或 `gemm-only-`，并记录通信量（如有）、GEMM 次数与形状、采样率（kHz）、GPU 数和 `yymmdd-hhmmss` 时间戳。`.nsys-rep` 文件名还带 host 编号，例如 `ag-rs-1024MiB-gemm-gemms20-mnk4096x8192x7168-20kHz-gpu16-261129-190505-node0.nsys-rep`。打开报告后，各 rank 的 NVTX 时间线上都能看到覆盖采集轮次的 `nvls-gemm-case/<报告名>` 标注。
+直接运行 `run_benchmark.sh` 时，每组默认在 `results/gb200/nvls-collective-gemm-background/` 下创建独立目录。`--log-dir DIR` 可将各组的日志、计时 JSON 和 Nsight 报告保存到指定根目录。相对路径以启动时的工作目录为基准。目录名前缀为 `ag-rs-`、`ag-`、`rs-` 或 `gemm-only-`，并记录通信量（如有）、GEMM 次数与形状、采样率（kHz）、GPU 数和 `yymmdd-hhmmss` 时间戳。`.nsys-rep` 文件名还带 host 编号，例如 `ag-rs-1024MiB-gemm-gemms20-mnk4096x8192x7168-20kHz-gpu16-261129-190505-node0.nsys-rep`。打开报告后，各 rank 的 NVTX 时间线上都能看到覆盖采集轮次的 `nvls-gemm-case/<报告名>` 标注。
 
 - 通信组生成 `collective_bandwidth.json`，汇总启用的通信带宽。每轮取所有 rank 从本地起跑 event 到该 collective 完成的最长时长，用每卡完整 RS 输入或 AG 输出的字节数除以该时长，单位为十进制 GB/s。
 - 服务器保存原始 `.nsys-rep`、各 rank 的 CUDA event 计时、NCCL 日志和启动参数。使用显式 `--profile-ranks` 列表时，每个选中 rank 都有自己的 `<目录名>-nodeN-rankR.nsys-rep`。多机结果按 `node0/`、`node1/` 等落盘，全局带宽文件在 `node0/`。
@@ -120,11 +137,12 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpu 16 \
 
 在 GPU 服务器上完成采集后，将整组结果下载至本机仓库的 `results/gb200/nvls-collective-gemm-background/`，保留原始报告和计时。SQLite 导出和分析在本机 Docker 中执行，无需 GPU。下面的镜像包含 Nsight Systems CLI 2026.6.1 和 Python。其他采集版本应使用兼容的 CLI。 [Nsight Dockerfile](../../../skills/ncu-report-analysis/assets/Dockerfile)
 
-在本机仓库根目录运行，替换目录名和 host 编号。单机时将 `node_dir` 设为 `"$case_dir"`，并保留 `node=0`。
+在本机仓库根目录运行，替换目录名、host 编号和每台主机的 rank 数。单机时将 `node_dir` 设为 `"$case_dir"`，并保留 `node=0`。
 
 ```bash
 case_dir=results/gb200/nvls-collective-gemm-background/ag-rs-1024MiB-gemm-gemms20-mnk4096x8192x7168-20kHz-gpu16-261129-190505
 node=0
+local_ranks=4
 node_dir="$case_dir/node$node"
 report="$node_dir/${case_dir##*/}-node$node.nsys-rep"
 image="${NSYS_DOCKER_IMAGE:-nsight-tools:cuda13.0-ncu2026.4-nsys2026.6}"
@@ -135,7 +153,8 @@ docker run --rm -v "$(pwd):/work" -w /work "$image" \
 docker run --rm -v "$(pwd):/work" -w /work "$image" \
     python3 examples/gb200/nvls-collective-gemm-background/analyse_nsys.py \
     --sqlite "$node_dir/trace.sqlite" --output-dir "$node_dir" \
-    --ranks 4 --rank-offset "$((node * 4))" --mode gemm --size-mib 1024 --frequency-hz 20000 --rounds 10
+    --ranks "$local_ranks" --rank-offset "$((node * local_ranks))" \
+    --mode gemm --size-mib 1024 --frequency-hz 20000 --rounds 10
 ```
 
 分析上面只采 rank 5 的报告时，将 `report` 指向 `node1/` 下以 `-node1-rank5.nsys-rep` 结尾的文件，并传 `--ranks 1 --rank-offset 5 --rounds 3`。同一 host 有多份报告时，为每份报告使用独立的 SQLite 文件和分析输出目录。

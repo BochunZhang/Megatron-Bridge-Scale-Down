@@ -716,8 +716,10 @@ def main() -> int:
             kernels, graph_count, ag_shard_bytes, delays_us, green_sms = _kernels(db)
             if delays_us.keys() - set(enabled_ops):
                 raise ValueError("Trace declares a delay for a disabled operation")
-            if green_sms.keys() - set(collectives) or ("ag" in green_sms and ag_shard_bytes is not None):
-                raise ValueError("Trace declares an SM partition for a disabled communication kernel")
+            if (args.mode == "no-gemm" and green_sms.keys() - set(collectives)) or (
+                "ag" in green_sms and ag_shard_bytes is not None
+            ):
+                raise ValueError("Trace declares an SM partition incompatible with the workload")
             graph_replay = graph_count is not None
             gemm_count = 0
             if graph_count is not None:
