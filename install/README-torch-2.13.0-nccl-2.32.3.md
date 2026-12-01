@@ -138,6 +138,7 @@ NCCL 构建到 `nccl/nccl-2.32.3/build-sm_90`，PyTorch 默认链接此处的 `l
 | `--cuda-home DIR` | CUDA toolkit，默认 `CUDA_HOME` 或 `/usr/local/cuda` |
 | `--work-dir DIR` | 构建根目录，默认 `.tmp`。aarch64 的 `sm_100` 构建直接使用根目录，其余组合使用 `<arch>-<host>` 子目录 |
 | `--jobs N` | 编译并发数 `MAX_JOBS`，默认按官方取 `min(nproc - 2, 12)` |
+| `--aliyun-mirror` | 脚本的 `uv pip install` 使用阿里云 PyPI 镜像，清除代理变量，连接和请求超时均为 15 秒，HTTP 重试 0 次，并开启详细日志 |
 | `--skip-torch-build` | 复用 wheel 目录里已编好的 torch wheel：装进 `--python`，再重编 torchvision |
 | `--no-install` | 只编 torch wheel，不安装（torchvision 需要 torch 先装进 `--python`，所以这时不编） |
 | `--check-only` | 不编译不安装，只对 `--python` 跑检查 |

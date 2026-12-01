@@ -42,7 +42,8 @@
 #
 # Usage:
 #   ./install/install-torch-2.13.0-nccl-2.32.3.sh [--arch sm_100|sm_90] [--python PY] [--nccl-home DIR]
-#       [--cuda-home DIR] [--work-dir DIR] [--jobs N] [--skip-torch-build] [--no-install] [--check-only]
+#       [--cuda-home DIR] [--work-dir DIR] [--jobs N] [--aliyun-mirror]
+#       [--skip-torch-build] [--no-install] [--check-only]
 #
 #   --arch ARCH      GPU target, sm_100 (default) or sm_90
 #   --python PY      Env to install into, build torchvision with and check (default: $VIRTUAL_ENV/bin/python)
@@ -50,6 +51,7 @@
 #   --cuda-home DIR  CUDA 13.0 or 13.2 toolkit (default: CUDA_HOME or /usr/local/cuda)
 #   --work-dir DIR   Build root (default: <megatron-bridge>/.tmp). Targets other than aarch64/sm_100 use an ARCH-HOST subdir
 #   --jobs N         MAX_JOBS (default: the official min(nproc - 2, 12))
+#   --aliyun-mirror  Use Aliyun PyPI with proxy variables unset, 15 s HTTP timeouts, zero retries, and verbose output
 #   --skip-torch-build  Reuse the torch wheel already in the wheel dir; rebuild only torchvision
 #   --no-install     Stop after the torch wheel (torchvision needs that torch installed in --python)
 #   --check-only     Skip clone, build and install; only run the checks against --python
@@ -75,6 +77,7 @@ nccl_home=""
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 work_dir="${repo_root}/.tmp"
 jobs=""
+aliyun_mirror=false
 install=true
 check_only=false
 skip_torch_build=false
@@ -95,6 +98,7 @@ while [[ $# -gt 0 ]]; do
         --cuda-home) cuda_home="$2"; shift 2 ;;
         --work-dir) work_dir="$2"; shift 2 ;;
         --jobs) jobs="$2"; shift 2 ;;
+        --aliyun-mirror) aliyun_mirror=true; shift ;;
         --skip-torch-build) skip_torch_build=true; shift ;;
         --no-install) install=false; shift ;;
         --check-only) check_only=true; shift ;;
@@ -109,6 +113,20 @@ case "$arch" in
     *) die "invalid --arch '${arch}' (expected sm_100 or sm_90)" ;;
 esac
 nccl_home="${nccl_home:-${repo_root}/nccl/nccl-${NCCL_VERSION}/${nccl_build}}"
+
+uv_install=(uv pip install)
+if $aliyun_mirror; then
+    uv_install=(
+        env
+        -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY
+        -u http_proxy -u https_proxy -u all_proxy
+        -u PIP_PROXY -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL
+        -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL
+        PIP_CONFIG_FILE=/dev/null
+        UV_HTTP_TIMEOUT=15 UV_HTTP_CONNECT_TIMEOUT=15 UV_HTTP_RETRIES=0
+        uv pip install --default-index https://mirrors.aliyun.com/pypi/simple/ -v
+    )
+fi
 
 failures=0
 ok() { echo "  [ok]   $*"; }
@@ -307,8 +325,8 @@ PY
 
     echo "=== Build venv ${build_venv}"
     [[ -x "$bpy" ]] || "$target_py" -m venv "$build_venv"
-    uv pip install --python "$bpy" -U -r "${torch_src}/requirements-build.txt"
-    uv pip install --python "$bpy" -r "${torch_src}/requirements.txt"
+    "${uv_install[@]}" --python "$bpy" -U -r "${torch_src}/requirements-build.txt"
+    "${uv_install[@]}" --python "$bpy" -r "${torch_src}/requirements.txt"
     numpy_pin="$("$bpy" - "$torch_src" <<'PY'
 import importlib.util
 import sys
@@ -319,7 +337,7 @@ spec.loader.exec_module(deps)
 print(deps.numpy_pin())
 PY
 )"
-    uv pip install --python "$bpy" "numpy==${numpy_pin}" build wheel patchelf
+    "${uv_install[@]}" --python "$bpy" "numpy==${numpy_pin}" build wheel patchelf
 
     ############################################################################
     # 3. Official build env, read from the v2.13.0 tree
@@ -380,7 +398,7 @@ PY
     # 4. Libraries the manywheel image provides: the pinned CUDA wheels, NVPL, ACL
 
     echo "=== Pinned runtime wheels (also the cuDNN / cuSPARSELt / NVSHMEM the build compiles against)"
-    uv pip install --python "$bpy" -r "$runtime_reqs"
+    "${uv_install[@]}" --python "$bpy" -r "$runtime_reqs"
     site="$("$bpy" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
     # FindCUDNN / FindCUSPARSELT look for the unversioned libcudnn.so / libcusparseLt.so, which the
     # wheels do not ship (build_env_setup.py creates the same links in /usr/local/cuda/lib64).
@@ -420,7 +438,7 @@ PY
             acl="${deps}/acl"
             if [[ ! -f "${acl}/build/libarm_compute.so" ]]; then
                 echo "=== ACL into ${acl} (.ci/docker/common/install_acl.sh)"
-                uv pip install --python "$bpy" scons==4.7.0  # Dockerfile_cuda_aarch64
+                "${uv_install[@]}" --python "$bpy" scons==4.7.0  # Dockerfile_cuda_aarch64
                 rm -rf "${deps}/acl-src"
                 mkdir -p "${deps}/acl-src"
                 sed -e "s#^ACL_INSTALL_DIR=.*#ACL_INSTALL_DIR=\"${acl}\"#" -e 's/sudo //g' \
@@ -546,9 +564,15 @@ PY
         echo "=== --no-install: torch wheel ${torch_whl}"
         echo "  torchvision is built against the torch in --python, so it is not built here. Install with"
         echo "  UV_NO_CONFIG=1 uv pip uninstall --python ${target_py} torch torchvision nvidia-nccl-cu13"
-        echo "  UV_NO_CONFIG=1 uv pip install --python ${target_py} ${torch_whl}"
-        printf '  then: %q --arch %q --python %q --nccl-home %q --cuda-home %q --work-dir %q --skip-torch-build\n' \
-            "$0" "$arch" "$target_py" "$nccl_home" "$cuda_home" "$work_dir"
+        printf '  UV_NO_CONFIG=1'
+        printf ' %q' "${uv_install[@]}" --python "$target_py" "$torch_whl"
+        printf '\n  Then run'
+        printf ' %q' "$0" --arch "$arch" --python "$target_py" --nccl-home "$nccl_home" \
+            --cuda-home "$cuda_home" --work-dir "$work_dir" --skip-torch-build
+        if $aliyun_mirror; then
+            printf ' --aliyun-mirror'
+        fi
+        printf '\n'
         exit 0
     fi
     echo "=== Installing torch into ${target_py}"
@@ -557,7 +581,7 @@ PY
     }
     nvshmem_before="$(nvshmem_version)"
     uv pip uninstall --python "$target_py" torch torchvision nvidia-nccl-cu13 || true  # any may be absent
-    uv pip install --python "$target_py" "$torch_whl"
+    "${uv_install[@]}" --python "$target_py" "$torch_whl"
     nvshmem_after="$(nvshmem_version)"
     if [[ "$nvshmem_before" != none && "$nvshmem_before" != "$nvshmem_after" ]]; then
         note "nvidia-nvshmem-cu13 ${nvshmem_before} -> ${nvshmem_after} (torch pins it); reinstall ${nvshmem_before} if DeepEP needs it"
@@ -570,10 +594,10 @@ PY
 
     echo "=== Building torchvision ${VISION_TAG#v} with ${target_py} (log: ${work}/torchvision-build.log)"
     # Build frontends and tools only; anything already installed keeps its version (no --upgrade).
-    uv pip install --python "$target_py" build wheel packaging ninja pyyaml
+    "${uv_install[@]}" --python "$target_py" build wheel packaging ninja pyyaml
     if ! "$target_py" -c 'import setuptools' 2>/dev/null; then
         # A fresh 3.12 venv has no setuptools; < 80 like megatron-bridge's own build-system.
-        uv pip install --python "$target_py" "setuptools<80"
+        "${uv_install[@]}" --python "$target_py" "setuptools<80"
     fi
     "$target_py" -c 'import setuptools; print(f"setuptools {setuptools.__version__}")'
     # torchvision setup.py: PNG via libpng-config; JPEG / WebP headers via TORCHVISION_INCLUDE, CONDA_PREFIX,
@@ -606,7 +630,7 @@ PY
     echo "wheels:"
     ls -l "$wheel_dir"
     echo "=== Installing torchvision into ${target_py}"
-    uv pip install --python "$target_py" "$vision_whl"
+    "${uv_install[@]}" --python "$target_py" "$vision_whl"
 fi
 
 ################################################################################
