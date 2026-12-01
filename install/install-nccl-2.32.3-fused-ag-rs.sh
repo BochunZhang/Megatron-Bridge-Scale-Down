@@ -22,6 +22,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 patch="${script_dir}/patches/nccl-2.32.3-fused-ag-rs.patch"
 dest="${repo_root}/nccl/nccl-2.32.3-fused-ag-rs"
+arch=sm_100
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
 check_only=false
@@ -34,25 +35,28 @@ die() {
 
 usage() {
     cat <<'EOF'
-Build the experimental NCCL v2.32.3-1 fused AG/RS library for GB200 (sm_100).
+Build the experimental NCCL v2.32.3-1 fused AG/RS library.
 
+  --arch ARCH       GPU target, sm_100 (default) or sm_90
   --dest DIR        NCCL checkout (default: nccl/nccl-2.32.3-fused-ag-rs under Bridge)
-  --cuda-home DIR   CUDA toolkit >= 12.8 (default: CUDA_HOME or /usr/local/cuda)
+  --cuda-home DIR   CUDA toolkit with nvcc and cuobjdump (default: CUDA_HOME or /usr/local/cuda)
   --jobs N          Parallel make jobs (default: CPU affinity count)
   --check-only      Reuse the existing patched checkout and library
   --smoke-test N    Build and run the correctness test on 2 or 4 NVLink GPUs
 
+The outputs are under build/ for sm_100 and build-sm_90/ for sm_90.
 The build exports ncclDevFusedAllGatherReduceScatterWithConfig via nccl_device.h.
-The installer reports sm_100 resources for all four variants. The smoke test
-checks each variant at 4 and 8 CTAs.
+The installer reports resources for all four variants on the selected target.
+The smoke test checks each variant at 4 and 8 CTAs.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dest|--cuda-home|--jobs|--smoke-test)
+        --arch|--dest|--cuda-home|--jobs|--smoke-test)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
+                --arch) arch="$2" ;;
                 --dest) dest="$2" ;;
                 --cuda-home) cuda_home="$2" ;;
                 --jobs) jobs="$2" ;;
@@ -66,6 +70,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$arch" in
+    sm_100) build_name=build ;;
+    sm_90) build_name=build-sm_90 ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
+esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer"
 [[ -z "$smoke_ranks" || "$smoke_ranks" == 2 || "$smoke_ranks" == 4 ]] || die "--smoke-test accepts 2 or 4"
 [[ -f "$patch" ]] || die "patch not found: ${patch}"
@@ -92,13 +101,13 @@ else
     git -C "$dest" apply "$patch"
 fi
 
-build_dir="${dest}/build"
+build_dir="${dest}/${build_name}"
 lib="${build_dir}/lib/libnccl.so"
-build_log="${dest}/build-fused-ag-rs.log"
+build_log="${dest}/${build_name}-fused-ag-rs.log"
 if ! $check_only; then
-    echo "=== Building NCCL ${tag} for sm_100"
+    echo "=== Building NCCL ${tag} for ${arch}"
     if ! make -C "$dest" -j"$jobs" src.build CUDA_HOME="$cuda_home" BUILDDIR="$build_dir" \
-        NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100" >"$build_log" 2>&1; then
+        NVCC_GENCODE="-gencode=arch=compute_${arch#sm_},code=${arch}" >"$build_log" 2>&1; then
         tail -n 40 "$build_log" >&2
         die "build failed; full log in ${build_log}"
     fi
@@ -110,14 +119,14 @@ grep -qw "$symbol" <<<"$exports" || die "${symbol} is missing from ${lib}"
 
 for variant in AgFirst RsFirst WarpSplit WarpSplitPause; do
     kernel="${kernel_base}${variant}"
-    if ! resources="$("${cuda_home}/bin/cuobjdump" --dump-resource-usage --gpu-architecture sm_100 \
+    if ! resources="$("${cuda_home}/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$arch" \
         --function "$kernel" "$lib" 2>&1)"; then
         echo "$resources" >&2
         die "cuobjdump failed for ${kernel}"
     fi
     resource_line="$(awk -v kernel="$kernel" '$1 == "Function" { want = $2 == kernel ":"; next }
         want && /REG:/ { print; exit }' <<<"$resources")"
-    [[ -n "$resource_line" ]] || die "could not read sm_100 resources for ${kernel}"
+    [[ -n "$resource_line" ]] || die "could not read ${arch} resources for ${kernel}"
     echo "=== ${kernel} (256 threads/CTA)"
     echo "$resource_line"
     if [[ -f "$build_log" ]]; then
@@ -132,7 +141,7 @@ echo "Library: ${lib}"
 if [[ -n "$smoke_ranks" ]]; then
     smoke_src="${dest}/docs/examples/06_device_api/07_fused_ag_rs/c/main.cu"
     smoke_bin="${build_dir}/fused-ag-rs-smoke"
-    "${cuda_home}/bin/nvcc" -std=c++17 -arch=sm_100 -I"${build_dir}/include" "$smoke_src" \
+    "${cuda_home}/bin/nvcc" -std=c++17 "-arch=${arch}" -I"${build_dir}/include" "$smoke_src" \
         -L"${build_dir}/lib" -Xlinker -rpath -Xlinker "${build_dir}/lib" -lnccl -o "$smoke_bin"
     LD_LIBRARY_PATH="${build_dir}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "$smoke_bin" "$smoke_ranks"
 fi

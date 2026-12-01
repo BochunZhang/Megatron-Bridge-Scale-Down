@@ -18,6 +18,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 patch="${script_dir}/patches/nccl-2.32.3-adaptive-pause.patch"
 dest="${repo_root}/nccl/nccl-2.32.3-adaptive-pause"
+arch=sm_100
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
 check_only=false
@@ -29,14 +30,16 @@ die() {
 
 usage() {
     cat <<'USAGE'
-Build NCCL 2.32.3-adaptive-pause for GB200 (sm_100).
+Build NCCL 2.32.3-adaptive-pause from v2.32.3-1.
 
+  --arch ARCH       GPU target, sm_100 (default) or sm_90
   --dest DIR        NCCL checkout (default: nccl/nccl-2.32.3-adaptive-pause)
-  --cuda-home DIR   CUDA toolkit >= 12.8 (default: CUDA_HOME or /usr/local/cuda)
+  --cuda-home DIR   CUDA toolkit (default: CUDA_HOME or /usr/local/cuda)
   --jobs N          Parallel make jobs (default: CPU affinity count)
   --check-only      Check the patched checkout and existing library
   -h, --help        Show this help
 
+The outputs are under build/ for sm_100 and build-sm_90/ for sm_90.
 AllGather_STMC and AllGather_TmaSTMC use a higher pause while a local
 ReduceScatter_LDMC CTA is active. See install/README-nccl-2.32.3-adaptive-pause.md.
 USAGE
@@ -44,9 +47,10 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dest|--cuda-home|--jobs)
+        --arch|--dest|--cuda-home|--jobs)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
+                --arch) arch="$2" ;;
                 --dest) dest="$2" ;;
                 --cuda-home) cuda_home="$2" ;;
                 --jobs) jobs="$2" ;;
@@ -59,6 +63,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$arch" in
+    sm_100) build_name=build ;;
+    sm_90) build_name=build-sm_90 ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
+esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer"
 [[ -f "$patch" ]] || die "patch not found: ${patch}"
 [[ -x "${cuda_home}/bin/nvcc" ]] || die "nvcc not found under ${cuda_home}; pass --cuda-home"
@@ -83,12 +92,13 @@ else
     git -C "$dest" apply "$patch"
 fi
 
-args=(--dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
+args=(--arch "$arch" --dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
 $check_only && args+=(--check-only)
 "${script_dir}/install-nccl-2.32.3.sh" "${args[@]}"
 
-lib="${dest}/build/lib/libnccl.so.2"
-grep -qF '#define NCCL_SUFFIX "-adaptive-pause"' "${dest}/build/include/nccl.h" || die "nccl.h has the wrong suffix"
+build_dir="${dest}/${build_name}"
+lib="${build_dir}/lib/libnccl.so.2"
+grep -qF '#define NCCL_SUFFIX "-adaptive-pause"' "${build_dir}/include/nccl.h" || die "nccl.h has the wrong suffix"
 grep -aqF 'NCCL version 2.32.3-adaptive-pause+cuda' "$lib" || die "library has the wrong NCCL version banner"
 for knob in PAUSE_CYCLES RS_PAUSE_CYCLES PAUSE_POLL_CHUNKS; do
     grep -aqF "NCCL_SYM_AG_STMC_${knob}" "$lib" || die "NCCL_SYM_AG_STMC_${knob} is missing from ${lib}"

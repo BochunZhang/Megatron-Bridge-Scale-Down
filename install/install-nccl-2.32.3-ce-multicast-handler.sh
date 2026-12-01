@@ -17,16 +17,19 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Build NCCL 2.32.3-ce-mc-self-import for GB200 from v2.32.3-1.
+Build NCCL 2.32.3-ce-mc-self-import from v2.32.3-1.
 Set NCCL_CE_MC_SELF_IMPORT=1 on every rank to enable FABRIC multicast
 handle self-import on team rank 0.
 
 Usage: install-nccl-2.32.3-ce-multicast-handler.sh [options]
+  --arch ARCH      GPU target, sm_100 (default) or sm_90
   --dest DIR       NCCL checkout (default: nccl/nccl-2.32.3-ce-mc-self-import under the repo)
-  --cuda-home DIR  CUDA toolkit >= 12.8 (default: CUDA_HOME or /usr/local/cuda)
+  --cuda-home DIR  CUDA toolkit (default: CUDA_HOME or /usr/local/cuda)
   --jobs N         Parallel build jobs (default: CPU affinity count)
   --check-only     Verify the patch and an existing build
   -h, --help       Show this help
+
+The outputs are under build/ for sm_100 and build-sm_90/ for sm_90.
 USAGE
 }
 
@@ -42,6 +45,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 patch="${script_dir}/patches/nccl-2.32.3-ce-multicast-self-import.patch"
 dest="${repo_root}/nccl/nccl-2.32.3${suffix}"
+arch=sm_100
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
 check_only=false
@@ -50,9 +54,10 @@ while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --check-only) check_only=true; shift ;;
-        --dest|--cuda-home|--jobs)
+        --arch|--dest|--cuda-home|--jobs)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
+                --arch) arch="$2" ;;
                 --dest) dest="$2" ;;
                 --cuda-home) cuda_home="$2" ;;
                 --jobs) jobs="$2" ;;
@@ -62,6 +67,11 @@ while (( $# )); do
     esac
 done
 
+case "$arch" in
+    sm_100) build_name=build ;;
+    sm_90) build_name=build-sm_90 ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
+esac
 [[ -f "$patch" ]] || die "${patch} not found"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer"
 [[ "$dest" = /* ]] || dest="${PWD}/${dest}"
@@ -87,13 +97,13 @@ else
     echo "=== Applied ${patch##*/}"
 fi
 
-args=(--dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
+args=(--arch "$arch" --dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
 if $check_only; then
     args+=(--check-only)
 fi
 "${script_dir}/install-nccl-2.32.3.sh" "${args[@]}"
 
-build_dir="${dest}/build"
+build_dir="${dest}/${build_name}"
 lib="${build_dir}/lib/libnccl.so.2"
 [[ -f "$lib" ]] || die "${lib} not found; rebuild without --check-only"
 grep -Fqx "#define NCCL_SUFFIX \"${suffix}\"" "${build_dir}/include/nccl.h" \

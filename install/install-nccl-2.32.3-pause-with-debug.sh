@@ -36,15 +36,16 @@
 #   1. Clone tag v2.32.3-1 into <megatron-bridge>/nccl/nccl-2.32.3-pause-with-debug. An existing checkout is
 #      reused only if it is at that tag.
 #   2. Apply the patch (skipped when it is already applied).
-#   3. Build and check with install-nccl-2.32.3.sh --dest <that tree>: make -j<jobs> src.build for
-#      sm_100 into <tree>/build, then the same kernel / symbol / environment checks.
+#   3. Build and check with install-nccl-2.32.3.sh: make -j<jobs> src.build into <tree>/build for
+#      sm_100 or <tree>/build-sm_90 for sm_90, then check the resulting library.
 #
 # The AllGather test preloads it into the torch of install-torch-2.13.0-nccl-2.32.3.sh
 # (examples/gb200/nvls-collective/run_ag_st_debug.sh).
 #
 # Usage:
-#   ./install/install-nccl-2.32.3-pause-with-debug.sh [--dest DIR] [--cuda-home DIR] [--jobs N] [--check-only]
+#   ./install/install-nccl-2.32.3-pause-with-debug.sh [--arch sm_100|sm_90] [--dest DIR] [--cuda-home DIR] [--jobs N] [--check-only]
 #
+#   --arch ARCH     GPU target, sm_100 (default) or sm_90
 #   --dest DIR      Source tree (default: <megatron-bridge>/nccl/nccl-2.32.3-pause-with-debug)
 #   --cuda-home DIR CUDA toolkit, >= 12.8 for sm_100 (default: CUDA_HOME or /usr/local/cuda)
 #   --jobs N        make -j (default: every CPU in the affinity mask)
@@ -62,6 +63,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 patch="${script_dir}/patches/nccl-2.32.3-pause-with-debug.patch"
 dest="${repo_root}/nccl/nccl-2.32.3-pause-with-debug"
+arch=sm_100
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 # GNU nproc returns OMP_NUM_THREADS when it is set, and training environments usually export
 # OMP_NUM_THREADS=1; drop it (and OMP_THREAD_LIMIT) so only the CPU affinity mask counts.
@@ -75,15 +77,24 @@ die() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)
+            [[ -n "${2:-}" && "$2" != --* ]] || die "--arch needs a value"
+            arch="$2"
+            shift 2 ;;
         --dest) dest="$2"; shift 2 ;;
         --cuda-home) cuda_home="$2"; shift 2 ;;
         --jobs) jobs="$2"; shift 2 ;;
         --check-only) check_only=true; shift ;;
-        -h|--help) sed -n '16,52p' "$0"; exit 0 ;;
+        -h|--help) sed -n '16,/^$/p' "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 
+case "$arch" in
+    sm_100) build_name=build ;;
+    sm_90) build_name=build-sm_90 ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
+esac
 [[ -f "$patch" ]] || die "${patch} not found"
 (( jobs >= 1 )) || die "--jobs must be >= 1, got ${jobs}"
 
@@ -127,12 +138,12 @@ fi
 ################################################################################
 # 3. Build (make -j${jobs}) and checks, shared with the stock 2.32.3 build
 
-args=(--dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
+args=(--arch "$arch" --dest "$dest" --cuda-home "$cuda_home" --jobs "$jobs")
 $check_only && args+=(--check-only)
 "${script_dir}/install-nccl-2.32.3.sh" "${args[@]}"
 
 echo "=== Version suffix ${NCCL_SUFFIX}"
-build_dir="${dest}/build"
+build_dir="${dest}/${build_name}"
 grep -q "^#define NCCL_SUFFIX \"${NCCL_SUFFIX}\"" "${build_dir}/include/nccl.h" \
     || die "${build_dir}/include/nccl.h does not define NCCL_SUFFIX \"${NCCL_SUFFIX}\"; rebuild without --check-only"
 # The banner is a string literal (init.cc VERSION_STRING), so the library itself tells the builds apart.

@@ -1,7 +1,8 @@
 # NCCL 2.32.3 adaptive pause
 
-安装脚本基于 NCCL `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`），面向 GB200 的
-`sm_100` 编译。产物的版本横幅为 `NCCL version 2.32.3-adaptive-pause+cuda…`，版本号为 23203，soname 为
+安装脚本基于 NCCL `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`），默认按 GB200 的
+`sm_100` 编译到 `build/`。Hopper 用 `--arch sm_90`，产物位于 `build-sm_90/`。版本横幅为
+`NCCL version 2.32.3-adaptive-pause+cuda…`，版本号为 23203，soname 为
 `libnccl.so.2`。见[安装脚本](install-nccl-2.32.3-adaptive-pause.sh)和[补丁](patches/nccl-2.32.3-adaptive-pause.patch)。
 
 CUDA 模块在每个 context 中有一份初始为 0 的 32 位显存计数器。同一 context 的不同 communicator 共用该地址。
