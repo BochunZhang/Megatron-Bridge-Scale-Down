@@ -22,14 +22,18 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 `--no-gemm` 单跑通信对照。`--dry-run` 查看对应的解锁和采集命令。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
 
-### 4 卡 GB200 大流量实验
+### 4 卡 GB200 和 8 卡 Hopper 大流量实验
 
-`run_gb200_4gpu_gemm_influnce_on_large_flow.sh` 在单台主机上按顺序运行 12 组。默认每卡通信量为 1024 MiB，所有组共享一个时间戳。各组默认写入 `results/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow/<case>/`。`--log-dir DIR` 可指定各组目录的父目录，`--dry-run` 可预览全部命令。
+两个脚本各在单台主机上按相同顺序运行 12 组。每卡的 AG 输出和 RS 输入默认均为 1024 MiB。同一次运行的各组共享一个时间戳。Hopper 默认使用 Nsight 的 `gh100` 指标集，可用 `--metrics-set` 覆盖。
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
     --log-dir ./logs/gb200-large-flow --dry-run
+bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu.sh \
+    --log-dir ./logs/hopper-large-flow --dry-run
 ```
+
+各组默认写入 `results/gb200/nvls-collective-gemm-background/<脚本名>/<编号>-<用例>/`，其中脚本名省略 `.sh`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`12` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览全部命令，去掉 `--dry-run` 开始采集。
 
 第 11 组在独立的 Green Context 中运行 AG 和 RS，第 12 组让相同的分区空闲。两组的 GEMM 都在剩余 SM 上执行，可在相同 SM 配额下比较有无通信的 GEMM 耗时。
 
@@ -139,12 +143,12 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 \
 
 - 通信组生成 `collective_bandwidth.json`，汇总启用的通信带宽。每轮取所有 rank 从本地起跑 event 到该 collective 完成的最长时长，用每卡完整 RS 输入或 AG 输出的字节数除以该时长，单位为十进制 GB/s。
 - 服务器保存原始 `.nsys-rep`、各 rank 的 CUDA event 计时、NCCL 日志和启动参数。使用显式 `--profile-ranks` 列表时，每个选中 rank 都有自己的 `<目录名>-nodeN-rankR.nsys-rep`。多机结果按 `node0/`、`node1/` 等落盘，全局带宽文件在 `node0/`。
-- 默认指标集在报告的 GPU Metrics 下显示 `NVLink RX User Data` 和 `NVLink TX User Data`。每个方向的 request 和 response 都有 `Bytes`、`GB/s` 和 `Throughput %`。
+- GB200 指标集在报告的 GPU Metrics 下显示 `NVLink RX User Data` 和 `NVLink TX User Data`。每个方向的 request 和 response 都有 `Bytes`、`GB/s` 和 `Throughput %`。
 - `DRAM` 轨道分别显示读、写的 `Sectors`、`GB/s` 和 `Throughput %`。每个 sector 按 32 字节换算吞吐。
 
 ## 下载后在本机分析
 
-在 GPU 服务器上完成采集后，将整组结果下载至本机仓库的 `results/gb200/nvls-collective-gemm-background/`，保留原始报告和计时。SQLite 导出和分析在本机 Docker 中执行，无需 GPU。下面的镜像包含 Nsight Systems CLI 2026.6.1 和 Python。其他采集版本应使用兼容的 CLI。 [Nsight Dockerfile](../../../skills/ncu-report-analysis/assets/Dockerfile)
+在 GPU 服务器上完成采集后，将整组结果下载至本机仓库的 `results/gb200/nvls-collective-gemm-background/`，保留原始报告和计时。下方 SQLite 分析要求 GB200 的带宽元数据。Hopper 可通过原始 Nsight 报告和计时 JSON 对照。SQLite 导出和分析在本机 Docker 中执行，无需 GPU。下面的镜像包含 Nsight Systems CLI 2026.6.1 和 Python。其他采集版本应使用兼容的 CLI。 [Nsight Dockerfile](../../../skills/ncu-report-analysis/assets/Dockerfile)
 
 在本机仓库根目录运行，替换目录名、host 编号和每台主机的 rank 数。单机时将 `node_dir` 设为 `"$case_dir"`，并保留 `node=0`。
 

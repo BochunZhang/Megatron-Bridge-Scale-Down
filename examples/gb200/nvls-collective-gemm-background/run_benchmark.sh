@@ -40,6 +40,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --nccl-lib PATH     Preload libnccl.so.2 for collective runs (or set NCCL_LIB)
   --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
                      (default: results/gb200/nvls-collective-gemm-background in the repo)
+  --case-id NN        Two-digit prefix for the case directory and report name
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
@@ -64,6 +65,7 @@ rounds=10
 profile_ranks=all
 size_mib=1024
 sample_khz=20
+case_id=
 mode=
 run_ag=true
 run_rs=true
@@ -104,7 +106,7 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--delay-ag|--delay-rs|--delay|--delay-gemm)
+        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|--delay-gemm)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
@@ -125,6 +127,10 @@ while (( $# )); do
                 --nsys) nsys="$2" ;;
                 --nccl-lib) nccl_lib="$2" ;;
                 --log-dir) results_root="$2" ;;
+                --case-id)
+                    [[ "$2" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
+                    case_id="$2"
+                    ;;
             esac
             shift 2
             ;;
@@ -298,7 +304,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {

@@ -69,17 +69,31 @@ def test_dry_run_splits_gpus_across_hosts_and_forwards_green_requests(monkeypatc
     assert launch[wrapper + 1] == "4"
     assert launch[wrapper + 4] == "0,1,2"
     assert launch[launch.index("--gpus") + 1] == "6"
+    case_dir = Path(launch[launch.index("--output-dir") + 1])
+    assert case_dir.parent.name.startswith("ag-rs-")
     green = launch.index("--green-ag")
     assert launch[green : green + 3] == ["--green-ag", "--green-rs", "16"]
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("script_name", "gpus", "metrics_set"),
+    [
+        pytest.param(
+            "run_gb200_4gpu_gemm_influnce_on_large_flow.sh",
+            4,
+            f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}",
+            id="gb200-4gpu",
+        ),
+        pytest.param("run_hopper_8gpu.sh", 8, "gh100", id="hopper-8gpu"),
+    ],
+)
 @pytest.mark.parametrize("log_dir", [None, "bench logs"], ids=["default-root", "custom-root"])
-def test_large_flow_suite_runs_twelve_cases_under_log_root(monkeypatch, tmp_path, log_dir):
+def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_name, gpus, metrics_set, log_dir):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     monkeypatch.setenv("NNODES", "2")
     monkeypatch.setenv("NODE_RANK", "1")
-    suite = EXAMPLE / "run_gb200_4gpu_gemm_influnce_on_large_flow.sh"
+    suite = EXAMPLE / script_name
     command = ["bash", str(suite), "--dry-run"]
     if log_dir is None:
         log_root = EXAMPLE.parents[2] / "results" / "gb200" / EXAMPLE.name / suite.stem
@@ -89,6 +103,7 @@ def test_large_flow_suite_runs_twelve_cases_under_log_root(monkeypatch, tmp_path
     log_root_exists = log_root.exists()
     result = subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, text=True)
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
+    assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [f"{i:02d}" for i in range(1, 13)]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
     expected_cases = [
         {"--no-gemm"},
@@ -106,9 +121,12 @@ def test_large_flow_suite_runs_twelve_cases_under_log_root(monkeypatch, tmp_path
     ]
     shared_flags = set().union(*expected_cases)
     case_dirs = set()
-    for launch, expected in zip(launches, expected_cases, strict=True):
+    for number, (launch, expected) in enumerate(zip(launches, expected_cases, strict=True), start=1):
         assert set(launch) & shared_flags == expected
-        assert "--nproc_per_node=4" in launch and "--standalone" in launch
+        assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
+        assert launch[launch.index("--gpus") + 1] == str(gpus)
+        assert f"--gpu-metrics-devices={','.join(map(str, range(gpus)))}" in launch
+        assert f"--gpu-metrics-set={metrics_set}" in launch
         assert launch[launch.index("--size-mib") + 1] == "1024"
         assert ("--green-lib" in launch) == ("--green-ag" in expected)
         for delay in ("--delay-ag", "--delay-rs", "--delay-gemm"):
@@ -116,7 +134,11 @@ def test_large_flow_suite_runs_twelve_cases_under_log_root(monkeypatch, tmp_path
                 assert launch[launch.index(delay) + 1] == "10"
         case_dir = Path(launch[launch.index("--output-dir") + 1])
         assert case_dir.parent == log_root
-        assert case_dir.name.endswith("-gpu4-261201-123456")
+        assert case_dir.name.startswith(f"{number:02d}-")
+        assert case_dir.name.endswith(f"-gpu{gpus}-261201-123456")
+        report_name = f"{case_dir.name}-node0"
+        assert f"--output={case_dir / report_name}" in launch
+        assert launch[launch.index("--case-name") + 1] == report_name
         case_dirs.add(case_dir)
     assert len(case_dirs) == 12
     assert log_root.exists() == log_root_exists
