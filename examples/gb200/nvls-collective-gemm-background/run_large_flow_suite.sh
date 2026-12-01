@@ -9,12 +9,25 @@ platform="$2"
 gpus="$3"
 metrics_set="$4"
 shift 4
+suite=gemm
+case "${1:-}" in
+    tma|ce) suite="$1"; shift ;;
+esac
+
+case "$suite" in
+    gemm) case_count=13 ;;
+    tma)
+        case_count=5
+        [[ "$platform" == Hopper ]] || case_count=9
+        ;;
+    ce) case_count=5 ;;
+esac
 
 usage() {
-    printf 'Run the 12 GEMM and NVLS cases in order on %s %s GPUs on one host.\n' "$gpus" "$platform"
+    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host.\n' "$case_count" "$suite" "$gpus" "$platform"
     cat <<'USAGE'
 The default collective payload is 1024 MiB per rank.
-Case directories and report names start with 01 through 12.
+Case directories and report names start with the two-digit case number.
 The default output directory is named after the launcher under the benchmark results root.
 
   --log-dir DIR       Parent directory for all case outputs
@@ -27,12 +40,19 @@ The default output directory is named after the launcher under the benchmark res
                       Global ranks to profile
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Nsight Systems executable
-  --nccl-lib PATH     NCCL library to preload in collective runs
-  --tma-ag            Use TMA AllGather in cases with AG (Blackwell or newer)
-  --tma-rs            Use the NCCL RS TMA store build in cases with RS
-  --dry-run           Show the commands for all 12 cases
+  --nccl-lib PATH     NCCL library (defaults to stock 2.32.3 for the TMA and CE suites)
+  --dry-run           Show the commands for all cases
   -h, --help
 USAGE
+    case "$suite" in
+        gemm)
+            cat <<'USAGE'
+  --tma-ag            Use TMA AllGather in cases with AG (Blackwell or newer)
+  --tma-rs            Use the NCCL RS TMA store build in cases with RS
+USAGE
+            ;;
+        tma) printf '  --tma-rs-nccl-lib PATH  Override libnccl.so.2 for the TMA ReduceScatter cases\n' ;;
+    esac
 }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -41,18 +61,31 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/${script_name%.sh}"
 common_args=(--gpus "$gpus" --nnodes 1 --node-rank 0 --size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
+build_dir=build
+[[ "$platform" != Hopper ]] || build_dir=build-sm_90
 nccl_lib="${NCCL_LIB:-}"
+nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
+dry_run=false
 tma_ag=false
 tma_rs=false
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --dry-run) common_args+=("$1"); shift ;;
-        --tma-ag) tma_ag=true; shift ;;
-        --tma-rs) tma_rs=true; shift ;;
+        --dry-run) dry_run=true; common_args+=("$1"); shift ;;
+        --tma-ag|--tma-rs)
+            [[ "$suite" == gemm ]] || die "$1 is selected per case by the $suite suite"
+            if [[ "$1" == --tma-ag ]]; then tma_ag=true; else tma_rs=true; fi
+            shift
+            ;;
         --nccl-lib)
             [[ -n "${2:-}" && "$2" != --* ]] || die "--nccl-lib needs a value"
             nccl_lib="$2"
+            shift 2
+            ;;
+        --tma-rs-nccl-lib)
+            [[ "$suite" == tma ]] || die "$1 requires the TMA suite"
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            nccl_rs_tma_lib="$2"
             shift 2
             ;;
         --log-dir|--size-mib|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
@@ -64,38 +97,82 @@ while (( $# )); do
     esac
 done
 ! $tma_ag || [[ "$platform" != Hopper ]] || die "--tma-ag requires Blackwell or newer"
-if [[ -n "$nccl_lib" ]]; then
-    common_args+=(--nccl-lib "$nccl_lib")
+
+check_nccl_build() {
+    local library="$1" version="$2"
+    [[ -r "$library" ]] || die "cannot read NCCL $version library: $library"
+    grep -aqF "NCCL version ${version}+cuda" "$library" || die "expected NCCL $version in $library"
+}
+
+if [[ "$suite" != gemm ]]; then
+    nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
+    if ! $dry_run; then
+        if [[ "$suite" == tma ]]; then
+            check_nccl_build "$nccl_lib" 2.32.3
+            check_nccl_build "$nccl_rs_tma_lib" 2.32.3-rs-tma-store
+        else
+            [[ -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
+        fi
+    fi
 fi
 
 export RUN_TIME="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
 
 run_case() {
-    local id="$1" label="$2"
+    local id="$1" label="$2" case_lib="$nccl_lib"
     shift 2
-    local -a tma_args=()
+    local -a case_args=("$@")
     if $tma_ag && [[ " $* " != *' --no-ag '* ]]; then
-        tma_args+=(--tma-ag)
+        case_args+=(--tma-ag)
     fi
     if $tma_rs && [[ " $* " != *' --no-rs '* ]]; then
-        tma_args+=(--tma-rs)
-        if [[ "$platform" == Hopper && -z "$nccl_lib" ]]; then
-            tma_args+=(--nccl-lib "$repo_root/nccl/nccl-2.32.3-rs-tma-store/build-sm_90/lib/libnccl.so.2")
-        fi
+        case_args+=(--tma-rs)
+        case_lib="${case_lib:-$nccl_rs_tma_lib}"
+    fi
+    if [[ "$suite" == tma && " $* " == *' --tma-rs '* ]]; then
+        case_lib="$nccl_rs_tma_lib"
+    fi
+    if [[ -n "$case_lib" ]]; then
+        case_args+=(--nccl-lib "$case_lib")
     fi
     printf '\n%s %s\n' "$id" "$label"
-    "$script_dir/run_benchmark.sh" "${common_args[@]}" --case-id "$id" "$@" "${tma_args[@]+"${tma_args[@]}"}"
+    "$script_dir/run_benchmark.sh" "${common_args[@]}" --case-id "$id" "${case_args[@]}"
 }
 
-run_case 01 'AG + RS' --no-gemm
-run_case 02 'GEMM' --gemm --no-ag --no-rs
-run_case 03 'GEMM + AG + RS' --gemm
-run_case 04 'GEMM + AG + RS (CUDA Graph)' --gemm --cuda-graph
-run_case 05 'GEMM + AG' --gemm --no-rs
-run_case 06 'GEMM + AG delayed by 10 us' --gemm --no-rs --delay-ag 10
-run_case 07 'GEMM delayed by 10 us + AG' --gemm --no-rs --delay-gemm 10
-run_case 08 'GEMM + RS' --gemm --no-ag
-run_case 09 'GEMM + RS delayed by 10 us' --gemm --no-ag --delay-rs 10
-run_case 10 'GEMM delayed by 10 us + RS' --gemm --no-ag --delay-gemm 10
-run_case 11 'Green GEMM + AG + RS' --gemm --green-ag --green-rs
-run_case 12 'Green GEMM with idle AG and RS partitions' --gemm --no-ag --no-rs --green-ag --green-rs
+case "$suite" in
+    gemm)
+        run_case 01 'AG + RS' --no-gemm
+        run_case 02 'GEMM' --gemm --no-ag --no-rs
+        run_case 03 'GEMM + AG + RS' --gemm
+        run_case 04 'GEMM + AG + RS (CUDA Graph)' --gemm --cuda-graph
+        run_case 05 'GEMM + AG' --gemm --no-rs
+        run_case 06 'GEMM + AG delayed by 10 us' --gemm --no-rs --delay-ag 10
+        run_case 07 'GEMM delayed by 10 us + AG' --gemm --no-rs --delay-gemm 10
+        run_case 08 'GEMM + RS' --gemm --no-ag
+        run_case 09 'GEMM + RS delayed by 10 us' --gemm --no-ag --delay-rs 10
+        run_case 10 'GEMM delayed by 10 us + RS' --gemm --no-ag --delay-gemm 10
+        run_case 11 'Green GEMM + AG + RS' --gemm --green-ag --green-rs
+        run_case 12 'Green GEMM with idle AG and RS partitions' --gemm --no-ag --no-rs --green-ag --green-rs
+        run_case 13 'GEMM delayed by 10 us + AG + RS' --gemm --delay-gemm 10
+        ;;
+    tma)
+        run_case 01 'GEMM' --gemm --no-ag --no-rs
+        run_case 02 'Stock LDMC ReduceScatter' --no-ag --no-gemm
+        run_case 03 'TMA-store LDMC ReduceScatter' --no-ag --no-gemm --tma-rs
+        run_case 04 'Stock LDMC ReduceScatter + GEMM' --no-ag --gemm
+        run_case 05 'TMA-store LDMC ReduceScatter + GEMM' --no-ag --gemm --tma-rs
+        if [[ "$platform" != Hopper ]]; then
+            run_case 06 'STMC AllGather' --no-rs --no-gemm
+            run_case 07 'TmaSTMC AllGather' --no-rs --no-gemm --tma-ag
+            run_case 08 'STMC AllGather + GEMM' --no-rs --gemm
+            run_case 09 'TmaSTMC AllGather + GEMM' --no-rs --gemm --tma-ag
+        fi
+        ;;
+    ce)
+        run_case 01 'GEMM' --gemm --no-ag --no-rs
+        run_case 02 'STMC AllGather' --no-rs --no-gemm
+        run_case 03 'Multicast copy-engine AllGather' --no-rs --no-gemm --copy-engine
+        run_case 04 'STMC AllGather + GEMM' --no-rs --gemm
+        run_case 05 'Multicast copy-engine AllGather + GEMM' --no-rs --gemm --copy-engine
+        ;;
+esac

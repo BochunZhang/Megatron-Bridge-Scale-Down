@@ -238,7 +238,7 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
     log_root_exists = log_root.exists()
     result = subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, text=True)
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
-    assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [f"{i:02d}" for i in range(1, 13)]
+    assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [f"{i:02d}" for i in range(1, 14)]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
     expected_cases = [
         {"--no-gemm"},
@@ -253,6 +253,7 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
         {"--gemm", "--no-ag", "--delay-gemm"},
         {"--gemm", "--green-ag", "--green-rs"},
         {"--gemm", "--no-ag", "--no-rs", "--green-ag", "--green-rs"},
+        {"--gemm", "--delay-gemm"},
     ]
     shared_flags = set().union(*expected_cases)
     case_dirs = set()
@@ -275,8 +276,60 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
         assert f"--output={case_dir / report_name}" in launch
         assert launch[launch.index("--case-name") + 1] == report_name
         case_dirs.add(case_dir)
-    assert len(case_dirs) == 12
+    assert len(case_dirs) == 13
     assert log_root.exists() == log_root_exists
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("platform,gpus,build", [("gb200", 4, "build"), ("h20", 8, "build-sm_90")])
+@pytest.mark.parametrize("suite", ["tma", "ce"])
+def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path, platform, gpus, build, suite):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    for name in ("NCCL_LIB", "LD_PRELOAD"):
+        monkeypatch.delenv(name, raising=False)
+    script = EXAMPLE / f"run_{platform}_{gpus}gpu_{suite}_influnce_on_large_flow.sh"
+    result = subprocess.run([str(script), "--dry-run"], cwd=tmp_path, check=True, capture_output=True, text=True)
+    commands = [shlex.split(line) for line in result.stdout.splitlines()]
+    launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    expected = [{"--gemm", "--no-ag", "--no-rs"}]
+    if suite == "tma":
+        expected += [
+            {"--no-ag", "--no-gemm"},
+            {"--no-ag", "--no-gemm", "--tma-rs"},
+            {"--no-ag", "--gemm"},
+            {"--no-ag", "--gemm", "--tma-rs"},
+        ]
+        if platform == "gb200":
+            expected += [
+                {"--no-rs", "--no-gemm"},
+                {"--no-rs", "--no-gemm", "--tma-ag"},
+                {"--no-rs", "--gemm"},
+                {"--no-rs", "--gemm", "--tma-ag"},
+            ]
+    else:
+        expected += [
+            {"--no-rs", "--no-gemm"},
+            {"--no-rs", "--no-gemm", "--copy-engine"},
+            {"--no-rs", "--gemm"},
+            {"--no-rs", "--gemm", "--copy-engine"},
+        ]
+    flags = {"--gemm", "--no-gemm", "--no-ag", "--no-rs", "--tma-rs", "--tma-ag", "--copy-engine", "--cuda-graph"}
+    metrics = "gh100" if platform == "h20" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
+    for number, (launch, case_flags) in enumerate(zip(launches, expected, strict=True), start=1):
+        assert flags.intersection(launch) == case_flags
+        assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
+        assert f"--gpu-metrics-set={metrics}" in launch
+        assert launch[launch.index("--size-mib") + 1] == "1024"
+        case_dir = Path(launch[launch.index("--output-dir") + 1])
+        assert case_dir.parent.name == script.stem
+        assert case_dir.name.startswith(f"{number:02d}-")
+        if number == 1:
+            assert "--nccl-lib" not in launch
+            continue
+        version = "2.32.3-rs-tma-store" if "--tma-rs" in case_flags else "2.32.3"
+        library = EXAMPLE.parents[2] / f"nccl/nccl-{version}/{build}/lib/libnccl.so.2"
+        assert f"LD_PRELOAD={library}" in launch
+        assert launch[launch.index("--nccl-lib") + 1] == str(library)
 
 
 @pytest.mark.unit
