@@ -205,42 +205,101 @@ if ! $check_only; then
             [[ "$(git -C "$dest" describe --tags --exact-match 2>/dev/null)" == "$tag" ]] \
                 || die "${dest} is not at ${tag}; move it away or pass --work-dir"
             echo "=== Reusing ${dest}"
-            git -C "$dest" submodule update --init --recursive
         elif [[ -e "$dest" ]]; then
             die "${dest} exists but is not a git checkout; move it away or pass --work-dir"
         else
             echo "=== Cloning ${repo} ${tag} into ${dest}"
-            git clone --depth 1 --branch "$tag" --recurse-submodules "$repo" "$dest"
+            git clone --depth 1 --branch "$tag" "$repo" "$dest"
         fi
     }
-    clone "$TORCH_REPO" "$TORCH_TAG" "$torch_src"
 
-    # A matching tag can still have a sparse or incomplete tools/ worktree.
-    tools_files="$(git -C "$torch_src" ls-tree -r --name-only "$TORCH_TAG" -- tools/)"
-    [[ -n "$tools_files" ]] || die "PyTorch ${TORCH_TAG} in ${torch_src} has no tools/ tree"
-    missing_tools=()
-    while IFS= read -r file; do
-        path="${torch_src}/${file}"
-        if [[ -e "$path" || -L "$path" ]]; then
-            continue
-        fi
-        # Git restore can replace an existing symlink or file that blocks a parent directory.
-        parent="${path%/*}"
-        while [[ "$parent" != "$torch_src" ]]; do
-            if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
-                die "${parent} blocks restoring ${file} from ${TORCH_TAG}"
-            fi
-            parent="${parent%/*}"
+    restore_missing_files() {
+        "$target_py" - "$@" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+checkout = Path(sys.argv[1])
+revision = sys.argv[2]
+git = ["git", "-C", str(checkout), "--literal-pathspecs"]
+entries = subprocess.check_output([*git, "ls-tree", "-r", "-z", revision, "--", *sys.argv[3:]])
+missing = []
+for entry in entries.split(b"\0"):
+    if not entry:
+        continue
+    metadata, name = entry.split(b"\t", 1)
+    if metadata.split()[1] != b"blob":
+        continue  # Submodule worktrees are handled by git submodule update.
+    path = checkout / os.fsdecode(name)
+    if os.path.lexists(path):
+        continue
+    # Git restore can replace a file or symlink blocking a parent directory.
+    for parent in path.parents:
+        if parent == checkout:
+            break
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            sys.exit(f"{parent} blocks restoring {path} from {revision}")
+    missing.append(name)
+
+if missing:
+    sys.stdout.write(f"=== Restoring {len(missing)} missing files in {checkout} from {revision}\n")
+    sys.stdout.flush()
+    subprocess.run(
+        [*git, "restore", f"--source={revision}", "--worktree", "--ignore-skip-worktree-bits",
+         "--pathspec-from-file=-", "--pathspec-file-nul"],
+        input=b"\0".join(missing) + b"\0",
+        check=True,
+    )
+PY
+    }
+
+    submodule_has_files() {
+        local dest="$1" file
+        shift
+        for file in "$@"; do
+            [[ -e "${dest}/${file}" ]] && return 0
         done
-        missing_tools+=("$file")
-    done <<<"$tools_files"
-    if [[ -n "${missing_tools[*]:-}" ]]; then
-        echo "=== Restoring ${#missing_tools[@]} missing PyTorch tools/ files from ${TORCH_TAG}"
-        git -C "$torch_src" restore --source="$TORCH_TAG" --worktree \
-            --ignore-skip-worktree-bits -- "${missing_tools[@]}"
+        return 1
+    }
+
+    repair_submodule() {
+        local dest="$1"
+        [[ -e "${dest}/.git" ]] || die "submodule ${dest} could not be initialized"
+        if ! submodule_has_files "$@"; then
+            # An update at the pinned commit can succeed with a missing worktree.
+            restore_missing_files "$dest" HEAD
+            submodule_has_files "$@" || die "submodule ${dest} is incomplete after restoring its pinned source"
+        elif [[ ! -f "${dest}/.gitmodules" ]] && git -C "$dest" cat-file -e HEAD:.gitmodules 2>/dev/null; then
+            restore_missing_files "$dest" HEAD .gitmodules
+        fi
+    }
+
+    clone "$TORCH_REPO" "$TORCH_TAG" "$torch_src"
+    restore_missing_files "$torch_src" "$TORCH_TAG" .gitmodules tools/
+    [[ -f "${torch_src}/tools/build_pytorch_libs.py" ]] || die "PyTorch ${TORCH_TAG} in ${torch_src} has no build tools"
+
+    # Check the same submodule paths and files as PyTorch cmake/PreBuildSteps.cmake.
+    module_entries="$(git -C "$torch_src" config -f .gitmodules --get-regexp '^submodule\..*\.path$')"
+    modules=()
+    while IFS= read -r entry; do
+        modules+=("${entry#* }")
+    done <<<"$module_entries"
+
+    # Populate and repair parent worktrees before recursing into their submodules.
+    git -C "$torch_src" submodule update --init --checkout -- "${modules[@]}"
+    for module in "${modules[@]}"; do
+        repair_submodule "${torch_src}/${module}" CMakeLists.txt Makefile setup.py LICENSE LICENSE.md LICENSE.txt
+    done
+    git -C "$torch_src" submodule update --init --checkout --recursive -- "${modules[@]}"
+    fbgemm="${torch_src}/third_party/fbgemm"
+    if [[ ! -e "${fbgemm}/external/asmjit/CMakeLists.txt" ]]; then
+        git -C "$fbgemm" submodule update --init --checkout -- external/asmjit
+        repair_submodule "${fbgemm}/external/asmjit" CMakeLists.txt
     fi
 
     clone "$VISION_REPO" "$VISION_TAG" "$vision_src"
+    git -C "$vision_src" submodule update --init --recursive
 
     ############################################################################
     # 2. Build venv: the official build deps (.ci/manywheel/build_install_deps.py), kept out of the
