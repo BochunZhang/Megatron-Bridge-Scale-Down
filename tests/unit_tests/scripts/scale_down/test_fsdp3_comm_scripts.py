@@ -21,6 +21,8 @@ RUN_ONE = EXAMPLE / "run_pretrain_fsdp3.sh"
 FSDP_STUDY = EXAMPLE / "01-baseline/03_fsdp3.sh"
 DDP_CP_TP_STUDY = EXAMPLE / "02-comm-overlap/02_ddp_cp_tp.sh"
 CP_ADAPTIVE_PAUSE_STUDY = EXAMPLE / "05-nccl/05_cp_adaptive_pause.sh"
+QOS_NCCL_EP = EXAMPLE / "06-qos/01-fsdp3-nccl-ep.sh"
+QOS_TP4 = EXAMPLE / "96-qos/02-fsdp3-tp-4.sh"
 TFLOPS = EXAMPLE.parent / "05-tflops/benchmark_tflops.sh"
 RUN_DATE = "261031-120000"
 
@@ -533,6 +535,141 @@ def test_partial_cuda_graph_for_moe_fsdp(tmp_path: Path):
                 "check_for_nan_in_grad=false",
             ):
                 assert full_graph_only not in command
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("dispatcher_args", "ep"), [(("--nccl-ep",), 4), (("--dispatcher", "ncclep"), 2)])
+def test_ncclep_fsdp3_multimem(tmp_path: Path, dispatcher_args: tuple[str, ...], ep: int):
+    result = _run(
+        RUN_ONE,
+        "--model",
+        "2.4t",
+        "--fsdp",
+        "3",
+        "--seq",
+        "1024",
+        "--num-experts",
+        "64",
+        "--ep",
+        str(ep),
+        "--cuda-graph",
+        "off",
+        "--symmetric",
+        "--multimem",
+        *dispatcher_args,
+        "--results-root",
+        str(tmp_path),
+        "--dry-run",
+        NCCL_ALGO="",
+    )
+    assert result.returncode == 0, result.stderr
+    (command,) = _commands(result.stderr)
+    assert f"-ep_{ep}-disp_ncclep-" in _node_dir(command).parent.name
+    assert {
+        "model.moe_token_dispatcher_type=flex",
+        "model.moe_flex_dispatcher_backend=ncclep",
+        "model.moe_flex_dispatcher_num_sms=null",
+        f"model.moe_expert_rank_capacity_factor={ep}.0",
+        "ddp.data_parallel_sharding_strategy=optim_grads_params",
+        "ddp.nccl_ub=true",
+    }.issubset(shlex.split(command))
+    assert "nccl_sym_kernel=AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC" in result.stderr
+
+
+@pytest.mark.unit
+def test_ncclep_sweep_selects_moe_cases_only(tmp_path: Path):
+    dense, moe = _sweep(
+        tmp_path,
+        "--model",
+        "27b,2.4t",
+        "--fsdp",
+        "3",
+        "--experts",
+        "64",
+        "--seq",
+        "1024",
+        "--nccl-ep",
+    )
+    assert "-disp_none-" in _node_dir(dense).parent.name
+    assert "model.moe_flex_dispatcher_backend=ncclep" in shlex.split(moe)
+    assert "-disp_ncclep-" in _node_dir(moe).parent.name
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (("--model", "27b"), "NCCL-EP requires a MoE model"),
+        (("--model", "2.4t", "--ep", "1"), "NCCL-EP requires --ep greater than 1"),
+    ],
+)
+def test_ncclep_rejects_unsupported_cases(args: tuple[str, ...], error: str):
+    result = _run(RUN_ONE, *args, "--seq", "1024", "--nccl-ep", "--dry-run")
+    assert result.returncode == 2
+    assert error in result.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("script", "tp", "gpus", "dispatcher"),
+    [(QOS_NCCL_EP, 1, 4, "ncclep"), (QOS_TP4, 4, 16, "none")],
+)
+def test_qos_studies_compare_three_nccl_kernels(tmp_path: Path, script: Path, tp: int, gpus: int, dispatcher: str):
+    result = _run(
+        script,
+        "--dry-run",
+        "--output-dir",
+        str(tmp_path),
+        NCCL_ALGO="Tree",
+        NCCL_SYM_KERNEL="AllGather_LL",
+        NCCL_LIB="",
+        MASTER_ADDR="",
+        DLC_MASTER_ADDR="",
+    )
+    assert result.returncode == 0, result.stderr
+    commands = _commands(result.stderr)
+    info_lines = [line for line in result.stderr.splitlines() if line.startswith("model=")]
+    assert len(commands) == len(info_lines) == 3
+    variants = (
+        ("ring", "unset"),
+        ("symmetric-ldst", "AllGather:AllGather_ST;ReduceScatter:ReduceScatter_LD"),
+        ("symmetric-multimem-ldst", "AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC"),
+    )
+    for offset, (command, info, (variant, kernels)) in enumerate(zip(commands, info_lines, variants, strict=True)):
+        info_args = set(info.split())
+        assert {
+            "nccl_algo=AllGather:Ring;ReduceScatter:Ring",
+            f"nccl_sym_kernel={kernels}",
+            f"dispatcher={dispatcher}",
+            f"gpus={gpus}",
+            "dp=4",
+        } <= info_args
+        node_dir = _node_dir(command)
+        assert node_dir.parent.parent == tmp_path / script.parent.name / script.stem
+        assert f"-profile_nsys-{variant}-" in node_dir.parent.name
+        args = set(shlex.split(command))
+        symmetric = str(variant != "ring").lower()
+        port = 29501 + (offset if gpus > 4 else 0)
+        assert {
+            f"--master_port={port}",
+            f"model.tensor_model_parallel_size={tp}",
+            "comm_overlap.tp_comm_overlap=false",
+            "dist.create_all_gather_group=false",
+            "dist.create_reduce_scatter_group=false",
+            "ddp.data_parallel_sharding_strategy=optim_grads_params",
+            f"ddp.nccl_ub={symmetric}",
+        } <= args
+        if dispatcher == "ncclep":
+            assert "model.moe_flex_dispatcher_backend=ncclep" in args
+        else:
+            assert {"--nnodes=4", "--node_rank=0", "model.sequence_parallel=true"} <= args
+
+
+@pytest.mark.unit
+def test_qos_tp4_needs_three_fsdp_ranks_for_multimem():
+    result = _run(QOS_TP4, "--gpu", "8", "--dry-run")
+    assert result.returncode == 2
+    assert "Symmetric multimem requires at least three FSDP ranks" in result.stderr
 
 
 def test_default_moe_sweep_uses_native_partial_graph_for_fsdp1_and_fsdp3(tmp_path: Path):

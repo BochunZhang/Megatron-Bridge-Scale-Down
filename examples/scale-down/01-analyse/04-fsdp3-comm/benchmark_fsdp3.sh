@@ -103,7 +103,9 @@ Options:
   --full                        Every decoder layer gated (full) attention
   --linear                      Every decoder layer GatedDeltaNet
   --mtp-num-layers N            MTP layers (default: 0)
-  --dispatcher hybridep|alltoall MoE token dispatcher (default: hybridep)
+  --dispatcher hybridep|alltoall|ncclep
+                                MoE token dispatcher (default: hybridep)
+  --nccl-ep                     Select the NCCL-EP dispatcher for MoE cases
   --force-balance               Uniform random routing for MoE cases (benchmark
                                 only; 27b is unaffected); names get "-fb"
   --dtype|--precision bf16|mxfp8|nvfp4|nvfp4-linear-fp8-dpa
@@ -169,6 +171,7 @@ while [[ $# -gt 0 ]]; do
         --linear) [[ "${ATTENTION_FLAG}" != --full ]] || { echo "--full and --linear are exclusive" >&2; exit 2; }; ATTENTION_FLAG=--linear; shift;;
         --mtp-num-layers) need_value "$@"; MTP_NUM_LAYERS="$2"; shift 2;;
         --dispatcher) need_value "$@"; DISPATCHER="$2"; shift 2;;
+        --nccl-ep) DISPATCHER=ncclep; shift;;
         --force-balance) FORCE_BALANCE=true; shift;;
         --dtype|--precision) need_value "$@"; DTYPE="$2"; shift 2;;
         --mxfp8) DTYPE=mxfp8; shift;;

@@ -236,7 +236,8 @@ MEGATRON_LM_DIR=/path/to/megatron-lm bash "$study/05-nccl/03_ag_pause.sh" --outp
 | `--num-layers` | N | 默认 27b 8 层、MoE 4 层（每层 MoE） |
 | `--full` / `--linear` | — | 所有层都用 gated attention（`linear_attention_freq=1`）/ 都用 GatedDeltaNet（`linear_attention_freq=[1,...,1]`）；两者互斥。不传时为默认的每 4 层 3 层 GatedDeltaNet + 1 层 gated attention（`linear_attention_freq=4`） |
 | `--mtp-num-layers` | N | 默认 0 |
-| `--dispatcher` | `hybridep`、`alltoall` | MoE dispatcher，默认 `hybridep` |
+| `--dispatcher` | `hybridep`、`alltoall`、`ncclep` | MoE dispatcher，默认 `hybridep` |
+| `--nccl-ep` | — | 等价于 `--dispatcher ncclep`，扫表时仅应用于 MoE case |
 | `--force-balance` | — | 见「强制均衡路由」 |
 | `--precision` / `--dtype` | `bf16`、`mxfp8`、`nvfp4`、`nvfp4-linear-fp8-dpa` | 默认 BF16，`--mxfp8` 等价于 `--precision mxfp8` |
 | `--grad-comm-dtype` | `bf16`、`fp32` | 指定 FSDP2/3 的梯度 reduce-scatter dtype，结果目录和报告名追加 `-grad_comm_<dtype>` |
@@ -311,6 +312,31 @@ bash $S --model 2.4t --experts 64 --seq 1024 --fsdp 3 --overlap --symmetric
 结果目录名中，非默认设置会追加标记，默认设置不加任何标记，因此以前的结果名仍可用 `--resume` 续跑：MXFP8 为 `-mxfp8`，强制均衡为 `-fb`，`--full` / `--linear` 为层数后的 `-attn_full` / `-attn_linear`，TP>1 为 CP 前的 `-tp_<N>`。例如 `model_27b-fsdp_3-mxfp8-layers_8-attn_full-mtp_0-experts_0-cg_off-mbs_1-seq_4096-tp_2-cp_1-...`。
 
 两个启动器都接受 `--offload`。它将所选模块传给 `ddp.fsdp_cpu_offload`，并将模块列表写入 `launch.json`。同一组模块采用固定顺序命名，例如 `...-offload_optimizer_weight_gradient/node0`。省略此选项可跑 baseline。运行环境需包含支持该字段的 Megatron-LM（`9b2c5ba3d` 或更新版本）。Offload 要求 Megatron-FSDP 并关闭 NCCL symmetric buffer。FSDP1 选择 `gradient` 时，启动器会开启梯度规约重叠。与 `--cuda-graph on` 同用时，需要 `--fsdp 3` 和支持该组合的 Megatron-LM 源码。
+
+### NCCL-EP + FSDP3 + multimem
+
+单 case 启动器设置 `model.moe_token_dispatcher_type=flex` 和 `model.moe_flex_dispatcher_backend=ncclep`。启动器的 expert TP 为 1，NCCL-EP case 需要 EP > 1。接收容量系数取 EP 大小，结果目录包含 `-disp_ncclep-`。
+
+从仓库根目录预览 4 卡 BF16 配置。
+
+```bash
+bash examples/scale-down/01-analyse/04-fsdp3-comm/run_pretrain_fsdp3.sh \
+  --model 2.4t --num-layers 4 --num-experts 64 --seq 1024 --full \
+  --ep 4 --fsdp 3 --cuda-graph off --nccl-ep --symmetric --multimem --dry-run
+```
+
+实际运行使用 NCCL 2.32.3 和启用 NCCL-EP 的 Transformer Engine 构建。当前 MCore pin 的 `ep_bootstrap` 调用对应 TE 2.17.1 的接口。使用 TE 2.21 时，通过 `MEGATRON_LM_DIR` 选择同时支持本实验 FSDP 配置和 `ep_bootstrap(num_topk=...)` 的 MCore checkout。环境就绪后去掉 `--dry-run`，在 `config.yaml` 核对 `ncclep`，并在 Nsight Systems trace 的 FSDP AG/RS 区间核对 `AllGather_STMC` 和 `ReduceScatter_LDMC`。
+
+### FSDP3 QoS 对照
+
+| 脚本 | 默认拓扑和负载 |
+| --- | --- |
+| [06-qos/01-fsdp3-nccl-ep.sh](06-qos/01-fsdp3-nccl-ep.sh) | 4 卡，Qwen3.8-2.4T 裁剪到 4 层和 64 experts，EP=4，seq=4096 |
+| [96-qos/02-fsdp3-tp-4.sh](96-qos/02-fsdp3-tp-4.sh) | 16 卡，Qwen3.5-27B 裁剪到 8 层，TP=4，FSDP 组大小为 4，seq=16384 |
+
+两个脚本都使用 BF16、full attention、MBS=1 和每步 4 个 microbatch。TP overlap 关闭。FSDP3 的参数 AG 和梯度 RS 共用 communicator。三档依次使用 Ring、`AllGather_ST` / `ReduceScatter_LD`、`AllGather_STMC` / `ReduceScatter_LDMC`。两档 symmetric 在注册窗口前使用 Ring。Nsight Systems 采集第 8 步，用 FSDP AG/RS 的 NVTX 区间核对实际内核。
+
+两个脚本默认加载 stock NCCL 2.32.3，可用 `--nccl-lib FILE` 或 `NCCL_LIB` 指定该库。使用 `--dry-run` 可在本机预览三档。实际运行时用 `--gpu N` 指定同一 NVL72 域内的总卡数，每节点 4 卡。TP=4 需要至少 12 卡，因为 multimem 要求 FSDP 组至少 3 个 rank。多节点从各节点运行同一条命令，设各自的 `NODE_RANK`（或 `RANK`），以及相同的 `MASTER_ADDR`（或 `DLC_MASTER_ADDR`）和 `--output-dir`。三档使用从 `MASTER_PORT` 起的三个连续端口，默认从 29501 开始。重复测试时使用新的输出目录。
 
 ### CPU 梯度累加、CPU AdamW 和 NVMe
 

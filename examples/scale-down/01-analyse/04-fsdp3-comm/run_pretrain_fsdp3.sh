@@ -35,6 +35,7 @@ MOE_LAYER_FREQ=""
 ATTENTION=hybrid
 MTP_NUM_LAYERS=""
 DISPATCHER="${DISPATCHER:-hybridep}"
+DISPATCHER_EXPLICIT=false
 CUDA_GRAPH="${CUDA_GRAPH:-off}"
 LOCAL_ATTENTION_GRAPH=false
 LABEL_DTYPE_AND_DP=false
@@ -45,7 +46,7 @@ OVERLAP=false
 SEPARATE_RS=false
 TP_COMM_OVERLAP=false
 SYMMETRIC=false
-MULTIMEM=false
+SYMMETRIC_KERNEL_FLAG=""
 OFFLOAD=""
 CPU_GRAD_ACCUMULATION=false
 CPU_OPTIMIZER=false
@@ -108,9 +109,10 @@ Options:
                                  communicator (ddp.nccl_ub), so NCCL runs its symmetric
                                  kernels. Exports NCCL_NVLS_ENABLE=1 and refuses
                                  NCCL_ALGO. Names get "-symm"
+  --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
+                                 AllGather and LD ReduceScatter, with Ring fallback
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
-                                 AllGather and LDMC ReduceScatter, with Ring for
-                                 buffers without symmetric windows
+                                 AllGather and LDMC ReduceScatter, with Ring fallback
   --tp N                         Tensor parallel size; N > 1 turns on sequence
                                  parallelism (default: 1)
   --tp-comm-overlap              Enable TE TP communication overlap (requires TP > 1);
@@ -137,7 +139,9 @@ Options:
   --moe-layer-freq VALUE         Override model.moe_layer_freq (default with
                                  --num-layers on MoE: every layer MoE)
   --mtp-num-layers N             Override model.mtp_num_layers (default: 0)
-  --dispatcher hybridep|alltoall MoE token dispatcher (default: hybridep)
+  --dispatcher hybridep|alltoall|ncclep
+                                 MoE token dispatcher (default: hybridep)
+  --nccl-ep                      Select the NCCL-EP MoE dispatcher (requires EP > 1)
   --hybridep-num-sms N           SMs for HybridEP dispatch (default: 32)
   --force-balance                MoE only: replace router logits with random values
                                  (moe_router_force_load_balancing), so tokens spread
@@ -222,7 +226,8 @@ while [[ $# -gt 0 ]]; do
         --ep|--expert-parallel) need_value "$@"; EXPERT_PARALLEL="$2"; shift 2;;
         --moe-layer-freq) need_value "$@"; MOE_LAYER_FREQ="$2"; shift 2;;
         --mtp-num-layers) need_value "$@"; MTP_NUM_LAYERS="$2"; shift 2;;
-        --dispatcher) need_value "$@"; DISPATCHER="$2"; shift 2;;
+        --dispatcher) need_value "$@"; DISPATCHER="$2"; DISPATCHER_EXPLICIT=true; shift 2;;
+        --nccl-ep) DISPATCHER=ncclep; DISPATCHER_EXPLICIT=true; shift;;
         --hybridep-num-sms) need_value "$@"; HYBRIDEP_NUM_SMS="$2"; shift 2;;
         --cuda-graph) need_value "$@"; CUDA_GRAPH="$2"; shift 2;;
         --force-balance) FORCE_BALANCE=true; shift;;
@@ -231,7 +236,7 @@ while [[ $# -gt 0 ]]; do
         --overlap) OVERLAP=true; shift;;
         --separate-rs) SEPARATE_RS=true; shift;;
         --symmetric) SYMMETRIC=true; shift;;
-        --multimem) MULTIMEM=true; shift;;
+        --symmetric-ldst|--multimem) SYMMETRIC_KERNEL_FLAG="$1"; shift;;
         --cpu-grad-accumulation) CPU_GRAD_ACCUMULATION=true; shift;;
         --cpu-optimizer) CPU_OPTIMIZER=true; shift;;
         --torch-thread)
@@ -305,7 +310,10 @@ if [[ "${PROFILE}" == pytorch && -n "${METRIC_FREQUENCY}" ]]; then
     echo "--metric requires Nsight Systems and cannot be used with --profile pytorch" >&2; exit 2
 fi
 [[ -n "${METRIC_FREQUENCY}" ]] && PROFILE=nsys
-case "${DISPATCHER}" in hybridep|alltoall) ;; *) echo "--dispatcher must be hybridep or alltoall" >&2; exit 2;; esac
+case "${DISPATCHER}" in
+    hybridep|alltoall|ncclep) ;;
+    *) echo "--dispatcher must be hybridep, alltoall, or ncclep" >&2; exit 2;;
+esac
 case "${CUDA_GRAPH}" in off|on) ;; *) echo "--cuda-graph must be off or on" >&2; exit 2;; esac
 # nsys --cuda-graph-trace mode; only a profiled graph run has one. --merge without a
 # graph or without nsys changes nothing, so a sweep can pass it to every case.
@@ -380,16 +388,18 @@ fi
 # Only Megatron-FSDP builds its parameter all-gathers on the separate communicators.
 [[ "${OVERLAP}" == false || "${FSDP_LEVEL}" != ddp ]] || { echo "--overlap requires --fsdp 1, 2 or 3" >&2; exit 2; }
 [[ "${SEPARATE_RS}" == false || "${FSDP_LEVEL}" == 3 ]] || { echo "--separate-rs requires --fsdp 3" >&2; exit 2; }
-# The max-pool double buffers are Megatron-FSDP's. A forced NCCL_ALGO keeps every
-# collective on the classic ring / NVLS kernels even on registered windows.
+# The launcher sets its own Ring fallback when pinning symmetric kernels.
 [[ "${SYMMETRIC}" == false || "${FSDP_LEVEL}" != ddp ]] || { echo "--symmetric requires --fsdp 1, 2 or 3" >&2; exit 2; }
 [[ "${SYMMETRIC}" == false || -z "${NCCL_ALGO:-}" ]] || { echo "--symmetric requires NCCL_ALGO to be unset (got ${NCCL_ALGO})" >&2; exit 2; }
-if [[ "${MULTIMEM}" == true ]]; then
-    [[ "${SYMMETRIC}" == true ]] || { echo "--multimem requires --symmetric" >&2; exit 2; }
+if [[ -n "${SYMMETRIC_KERNEL_FLAG}" ]]; then
+    [[ "${SYMMETRIC}" == true ]] || { echo "${SYMMETRIC_KERNEL_FLAG} requires --symmetric" >&2; exit 2; }
     # NCCL 2.32.3 tries symmetric kernels before the general-kernel fallback.
     # Bridge registers FSDP windows after step 1, so keep Ring available for warmup.
     export NCCL_ALGO='AllGather:Ring;ReduceScatter:Ring'
-    export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC'
+    case "${SYMMETRIC_KERNEL_FLAG}" in
+        --symmetric-ldst) export NCCL_SYM_KERNEL='AllGather:AllGather_ST;ReduceScatter:ReduceScatter_LD';;
+        --multimem) export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC';;
+    esac
     export NCCL_WIN_ENABLE=1 NCCL_SYM_CE_THRESHOLD=9223372036854775807
     unset NCCL_CTA_POLICY
 fi
@@ -432,6 +442,10 @@ if [[ -n "${MTP_NUM_LAYERS}" ]] && ! [[ "${MTP_NUM_LAYERS}" =~ ^[0-9]+$ ]]; then
 # GPUs as the TP x DP x CP mesh, so EP only needs to divide the world size.
 if [[ "${DENSE}" == true ]]; then
     [[ "${FORCE_BALANCE}" == false ]] || { echo "--force-balance only applies to MoE models" >&2; exit 2; }
+    if [[ "${DISPATCHER_EXPLICIT}" == true && "${DISPATCHER}" == ncclep ]]; then
+        echo "NCCL-EP requires a MoE model" >&2
+        exit 2
+    fi
     EXPERT_PARALLEL="${EXPERT_PARALLEL:-1}"
     [[ "${EXPERT_PARALLEL}" == 1 ]] || { echo "dense model 27b only supports --ep 1" >&2; exit 2; }
     DISPATCHER=none
@@ -441,6 +455,8 @@ else
     (( GPU_COUNT % EXPERT_PARALLEL == 0 )) || { echo "world size must be divisible by ep" >&2; exit 2; }
     if [[ "${DISPATCHER}" == hybridep ]]; then
         (( EXPERT_PARALLEL <= 72 )) || { echo "HybridEP ep must fit in the 72-rank NVLink domain" >&2; exit 2; }
+    elif [[ "${DISPATCHER}" == ncclep ]]; then
+        (( EXPERT_PARALLEL > 1 )) || { echo "NCCL-EP requires --ep greater than 1" >&2; exit 2; }
     fi
     if [[ -n "${NUM_EXPERTS}" ]]; then
         (( NUM_EXPERTS % EXPERT_PARALLEL == 0 )) || { echo "num-experts must be divisible by ep" >&2; exit 2; }
@@ -719,6 +735,11 @@ fi
 case "${DISPATCHER}" in
     alltoall) OVERRIDES+=("model.moe_token_dispatcher_type=alltoall" "model.moe_flex_dispatcher_backend=null" "model.moe_flex_dispatcher_num_sms=null");;
     hybridep) OVERRIDES+=("model.moe_token_dispatcher_type=flex" "model.moe_flex_dispatcher_backend=hybridep" "model.moe_flex_dispatcher_num_sms=${HYBRIDEP_NUM_SMS}");;
+    ncclep)
+        # Budget for routing every EP rank's token assignments to one receiving rank.
+        OVERRIDES+=("model.moe_token_dispatcher_type=flex" "model.moe_flex_dispatcher_backend=ncclep"
+            "model.moe_flex_dispatcher_num_sms=null" "model.moe_expert_rank_capacity_factor=${EXPERT_PARALLEL}.0")
+        ;;
 esac
 case "${DTYPE}" in
     mxfp8|mxfp8-linear-fp8-dpa)
@@ -837,8 +858,8 @@ INFO=(
 )
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
-if [[ "${MULTIMEM}" == true ]]; then
-    INFO+=("nccl_algo=${NCCL_ALGO}" "nccl_sym_kernel=${NCCL_SYM_KERNEL}")
+if [[ -n "${NCCL_ALGO:-}${NCCL_SYM_KERNEL:-}" ]]; then
+    INFO+=("nccl_algo=${NCCL_ALGO:-unset}" "nccl_sym_kernel=${NCCL_SYM_KERNEL:-unset}")
 fi
 if [[ "${DRY_RUN}" == true ]]; then
     printf '%s\n' "${INFO[*]}" >&2

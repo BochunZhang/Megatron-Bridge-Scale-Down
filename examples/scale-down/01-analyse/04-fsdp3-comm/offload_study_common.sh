@@ -7,13 +7,14 @@ set -euo pipefail
 
 BENCHMARK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${BENCHMARK_DIR}/../../../.." && pwd)"
-STUDY_DIR="$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd)"
-GROUP="${STUDY_DIR##*/}"
-STUDY_SCRIPT="${BASH_SOURCE[1]##*/}"
-if [[ "${STUDY_SCRIPT}" == nccl_common.sh ]]; then
-    STUDY_SCRIPT="${BASH_SOURCE[2]##*/}"
+STUDY_SOURCE="${BASH_SOURCE[1]}"
+if [[ "${STUDY_SOURCE##*/}" == nccl_common.sh ]]; then
+    STUDY_SOURCE="${BASH_SOURCE[2]}"
 fi
-STUDY_GPUS=4
+STUDY_DIR="$(cd "$(dirname "${STUDY_SOURCE}")" && pwd)"
+GROUP="${STUDY_DIR##*/}"
+STUDY_SCRIPT="${STUDY_SOURCE##*/}"
+STUDY_GPUS="${STUDY_DEFAULT_GPUS:-4}"
 if [[ "${STUDY_SCRIPT}" == 05_cp_adaptive_pause.sh ]]; then STUDY_GPUS=32; fi
 STUDY_GPUS_PER_NODE=4
 STUDY_NNODES=1
@@ -24,6 +25,7 @@ STUDY_SEQ_LENGTHS=("")
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/results/01-analyse/04-fsdp3-comm}"
 MODELS=(27b 2.4t)
 if [[ "${GROUP}" == 05-nccl ]]; then MODELS=(27b); fi
+if [[ -n "${STUDY_FIXED_MODEL:-}" ]]; then MODELS=("${STUDY_FIXED_MODEL}"); fi
 LAUNCHER=("${BENCHMARK_DIR}/run_pretrain_fsdp3.sh")
 UNLOCK_GPU_CLOCKS=false
 NSYS_REPORT_ONLY=false
@@ -63,6 +65,7 @@ while (( $# )); do
                 --model)
                     [[ "$2" == 27b || "$2" == 2.4t ]] || fail "--model must be 27b or 2.4t"
                     [[ "${GROUP}" != 05-nccl || "$2" == 27b ]] || fail "05-nccl uses only the 27b model"
+                    [[ "$2" == "${STUDY_FIXED_MODEL:-$2}" ]] || fail "This study uses --model ${STUDY_FIXED_MODEL}"
                     MODELS=("$2");;
                 --seq)
                     [[ "${GROUP}" == 02-comm-overlap ]] || fail "--seq applies to 02-comm-overlap"
@@ -75,7 +78,10 @@ while (( $# )); do
                                 fail "$1 requires at least 3 GPUs for symmetric multicast";;
                         05_cp_adaptive_pause.sh)
                             [[ "$2" =~ ^(4|8|16|32|64)$ ]] || fail "$1 must be one of 4, 8, 16, 32, 64";;
-                        *) fail "$1 applies to the adaptive pause studies";;
+                        01-fsdp3-nccl-ep.sh|02-fsdp3-tp-4.sh)
+                            [[ "$2" =~ ^[1-9][0-9]?$ ]] && (( $2 % 4 == 0 && $2 <= 72 )) ||
+                                fail "$1 must be a multiple of four GPUs within one NVL72 domain";;
+                        *) fail "$1 applies to the adaptive pause and QoS studies";;
                     esac
                     STUDY_GPUS="$2";;
                 --torch-thread)
@@ -94,7 +100,7 @@ while (( $# )); do
                     [[ "${GROUP}" == 04-nvme ]] || fail "--nvme-path applies to 04-nvme"
                     NVME_PATH="$2";;
                 --nccl-lib)
-                    [[ "${GROUP}" == 05-nccl ]] || fail "--nccl-lib applies to 05-nccl"
+                    [[ "${GROUP}" == 05-nccl || "${GROUP}" == *-qos ]] || fail "--nccl-lib applies to the NCCL and QoS studies"
                     NCCL_LIB="$2";;
             esac
             shift 2;;
@@ -107,6 +113,7 @@ while (( $# )); do
         -h|--help)
             model_choices='27b|2.4t'
             [[ "${GROUP}" == 05-nccl ]] && model_choices=27b
+            model_choices="${STUDY_FIXED_MODEL:-${model_choices}}"
             printf 'Usage: %s [--model %s] [--output-dir DIR] [--torch-thread N] [--unlock] [--dry-run | --print-case-dirs]\n' "$0" "${model_choices}"
             echo '  --unlock    Restore automatic GPU clocks'
             echo '  --torch-thread N    Set PyTorch intra-op threads per rank for every case'
@@ -128,6 +135,12 @@ while (( $# )); do
                 04-nvme) echo '  --nvme-path DIR    Directory on local NVMe (default: /tmp/megatron-fsdp3-nvme, or set NVME_PATH)';;
                 05-nccl)
                     echo '  --nccl-lib FILE    Override the patched NCCL library for this 27b study'
+                    echo "                     Defaults to ${NCCL_DEFAULT_LIB}";;
+                *-qos)
+                    echo "  --gpu N            Total GPUs, four per node (default ${STUDY_DEFAULT_GPUS:-4})"
+                    echo '                     Use one NVL72 domain. Each FSDP group needs at least three ranks.'
+                    echo '                     For multiple nodes, set NODE_RANK (or RANK) and MASTER_ADDR.'
+                    echo '  --nccl-lib FILE    Use this stock NCCL 2.32.3 library'
                     echo "                     Defaults to ${NCCL_DEFAULT_LIB}";;
             esac
             exit 0;;
