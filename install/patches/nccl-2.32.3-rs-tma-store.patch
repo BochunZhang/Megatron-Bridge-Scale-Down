@@ -1,0 +1,164 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347..03ef0e02 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -rs-tma-store
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 091805e4..620b00be 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -398,6 +398,39 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_TmaLD(ncclSymkDevWorkA
+   ncclSymkRun_ReduceScatter_LD_impl<EnableProfiler, Red, T, /*EnableTma=*/true>(args);
+ }
+ 
++#if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12010
++template <bool Partial, int UnrollPacks, int BytePerPack, typename Red>
++static __device__ __forceinline__ void reduceMultimemTmaTile(int lane, Red red, uintptr_t input, uintptr_t output,
++                                                            BytePack<BytePerPack>* scratch, uint32_t nPacks) {
++  BytePack<BytePerPack> tmp[UnrollPacks];
++  NVCC_PRAGMA_UNROLL_AUTO
++  for (int u = 0; u < UnrollPacks; u++) {
++    int pack = lane + u * WARP_SIZE;
++    if (!Partial || pack < nPacks)
++      tmp[u] = applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, input + pack * BytePerPack));
++  }
++  NVCC_PRAGMA_UNROLL_AUTO
++  for (int u = 0; u < UnrollPacks; u++) {
++    int pack = lane + u * WARP_SIZE;
++    if (!Partial || pack < nPacks) scratch[pack] = tmp[u];
++  }
++
++  // Each producer publishes its own shared stores before lane 0 starts the bulk copy.
++  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++  __syncwarp();
++  if (lane == 0) {
++    asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n\t"
++                 "cp.async.bulk.commit_group;\n\t"
++                 "cp.async.bulk.wait_group.read 0;"
++                 :
++                 : "l"(__cvta_generic_to_global(reinterpret_cast<void*>(output))),
++                   "r"(static_cast<uint32_t>(__cvta_generic_to_shared(scratch))), "r"(nPacks * BytePerPack)
++                 : "memory");
++  }
++  // The warp can reuse scratch once TMA has finished reading the tile.
++  __syncwarp();
++}
++
+ template <typename Red, typename T>
+ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank = 0) {
+   uintptr_t inputUptr = reinterpret_cast<uintptr_t>(input);
+@@ -405,14 +438,22 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+   size_t nBytes = nElts * sizeof(T);
+ 
+   constexpr int BytePerPack = LoadMultimem_BigPackSize<Red>::BigPackSize;
++  static_assert(BytePerPack == 16, "ReduceScatter_LDMC TMA stores require 16-byte packs");
+   uint32_t nPreBytes = (BytePerPack - inputUptr) % BytePerPack;
+   nPreBytes = min((size_t)nPreBytes, nBytes);
+   uintptr_t nSufBytes;
+ 
+   if (sizeof(T) == BytePerPack || (inputUptr - outputUptr) % BytePerPack == 0) {
+-    constexpr int UnrollPacks = 8 * (16 / BytePerPack);
+-    constexpr int BytePerChunk = UnrollPacks * WARP_SIZE * BytePerPack;
++    constexpr int BytePerChunk = ncclSymkRsLdmcBytesPerWarp;
++    constexpr int PacksPerChunk = BytePerChunk / BytePerPack;
++    constexpr int UnrollPacks = PacksPerChunk / WARP_SIZE;
+     static_assert(ncclSymkMcPerRankOffsetBytes % BytePerChunk == 0);
++    int lane = t % WARP_SIZE;
++    int warp = t / WARP_SIZE;
++    int nWarps = tn / WARP_SIZE;
++    extern __shared__ __align__(16) char rsLdmcScratch[];
++    auto* scratch = reinterpret_cast<BytePack<BytePerPack>*>(rsLdmcScratch + (threadIdx.x / WARP_SIZE) * BytePerChunk);
++
+     uint32_t nChunks = (nBytes - nPreBytes) / BytePerChunk;
+     uintptr_t cursorAfter = nPreBytes + uintptr_t(nChunks) * BytePerChunk;
+     nSufBytes = nBytes - cursorAfter;
+@@ -422,26 +463,29 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+     // each rank has only 64MiB to process.
+     uint32_t startOffsetMultiplier = rank ^ ((rank >> 1) & 1);
+     size_t startBytes = nMainBytes > 0 ? (size_t)startOffsetMultiplier * ncclSymkMcPerRankOffsetBytes % nMainBytes : 0;
+-    uintptr_t wrapAt = cursorAfter + (t % WARP_SIZE) * BytePerPack;
+-    uintptr_t cursor = nPreBytes + uintptr_t(startBytes / BytePerChunk) * BytePerChunk;
+-    cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;
+-    cursor += (t % WARP_SIZE) * BytePerPack;
+-    int nIters = (int)nChunks - (int)(t / WARP_SIZE);
++    uintptr_t cursor = nPreBytes + (startBytes / BytePerChunk + warp) * BytePerChunk;
++    int nIters = (int)nChunks - warp;
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+-      if (cursor >= wrapAt) cursor -= nMainBytes;
+-      BytePack<BytePerPack> tmp[UnrollPacks];
+-      NVCC_PRAGMA_UNROLL_AUTO
+-      for (int u = 0; u < UnrollPacks; u++) {
+-        tmp[u] =
+-          applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
+-      }
+-      NVCC_PRAGMA_UNROLL_AUTO
+-      for (int u = 0; u < UnrollPacks; u++) {
+-        *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+-      }
+-      cursor += tn * UnrollPacks * BytePerPack;
+-      nIters -= tn / WARP_SIZE;
++      if (cursor >= cursorAfter) cursor -= nMainBytes;
++      reduceMultimemTmaTile<false, UnrollPacks>(lane, red, inputUptr + cursor, outputUptr + cursor, scratch, PacksPerChunk);
++      cursor += nWarps * BytePerChunk;
++      nIters -= nWarps;
++    }
++
++    // The next logical warp handles the remaining complete packs as one smaller TMA store.
++    uint32_t tailPacks = nSufBytes / BytePerPack;
++    bool storesTail = tailPacks != 0 && warp == nChunks % nWarps;
++    if (storesTail) {
++      reduceMultimemTmaTile<true, UnrollPacks>(lane, red, inputUptr + cursorAfter, outputUptr + cursorAfter, scratch,
++                                             tailPacks);
++    }
++    nSufBytes -= tailPacks * BytePerPack;
++
++    if (warp < nChunks || storesTail) {
++      // Wait for global writes before this warp advances to another work item or the closing barrier.
++      if (lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
++      __syncwarp();
+     }
+   } else {
+     nPreBytes = 0;
+@@ -482,6 +526,7 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
+   bar.sync(ncclCoopCta(), cuda::memory_order_relaxed);
+ }
++#endif
+ 
+ // T is user type, EltType is the most aligned type
+ template <bool EnableProfiler, typename T, typename Red, typename EltType>
+diff --git a/src/include/sym_kernels.h b/src/include/sym_kernels.h
+index 7138fcde..69169b60 100644
+--- a/src/include/sym_kernels.h
++++ b/src/include/sym_kernels.h
+@@ -218,6 +218,9 @@ constexpr int ncclSymkDeepBytePerChunk = ncclSymkGetBytesPerChunk(ncclSymkMinWar
+ // Multimem bcast deep loop (single warp; shares unroll with ncclSymkDeepUnrollPacks)
+ constexpr int ncclSymkMultimemDeepBytePerChunk = ncclSymkGetBytesPerChunk(1, ncclSymkDeepUnrollPacks);
+ 
++// One output tile in shared memory per ReduceScatter_LDMC warp.
++constexpr int ncclSymkRsLdmcBytesPerWarp = 4 << 10;
++
+ // Spread concurrent MC operations across different addresses to avoid contention.
+ constexpr int ncclSymkMcPerRankOffsetBytes = 32 * 1024 * 1024;
+ static_assert(ncclSymkMcPerRankOffsetBytes % ncclSymkMultimemDeepBytePerChunk == 0);
+diff --git a/src/scheduler/symmetric_sched.cc b/src/scheduler/symmetric_sched.cc
+index e453d66f..bc536366 100644
+--- a/src/scheduler/symmetric_sched.cc
++++ b/src/scheduler/symmetric_sched.cc
+@@ -306,6 +306,9 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+                      ncclSymkKernelList[kernelIndex];
+   int maxDynamicSmem = ncclSymkKernelMaxDynamicSmem[kernelIndex];
+   plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
++  // LDMC's local shared-to-global copy also runs on Hopper, independently of the TMA kernel picker.
++  if (kernelId == ncclSymkKernelId_ReduceScatter_LDMC)
++    plan->kernelDynSmem = headTask->nWarps * ncclSymkRsLdmcBytesPerWarp;
+   task = headTask;
+   while (task != nullptr && task->devFuncId == devFuncId) {
+     workCount++;
