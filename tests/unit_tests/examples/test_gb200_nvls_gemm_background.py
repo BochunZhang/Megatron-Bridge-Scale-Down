@@ -4,7 +4,9 @@
 import argparse
 import importlib.util
 import shlex
+import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -73,6 +75,139 @@ def test_dry_run_splits_gpus_across_hosts_and_forwards_green_requests(monkeypatc
     assert case_dir.parent.name.startswith("ag-rs-")
     green = launch.index("--green-ag")
     assert launch[green : green + 3] == ["--green-ag", "--green-rs", "16"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("flags", "ag_kernel", "library"),
+    [
+        pytest.param(["--tma-ag", "--no-rs"], "AllGather_TmaSTMC", None, id="ag-only"),
+        pytest.param(
+            ["--tma-rs", "--no-ag"],
+            "AllGather_STMC",
+            "nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2",
+            id="rs-only",
+        ),
+        pytest.param(
+            ["--tma-ag", "--tma-rs", "--cuda-graph", "--nccl-lib", "custom/libnccl.so.2"],
+            "AllGather_TmaSTMC",
+            "custom/libnccl.so.2",
+            id="both-with-custom-library",
+        ),
+        pytest.param(
+            ["--copy-engine", "--tma-rs"],
+            None,
+            "nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2",
+            id="copy-engine-and-rs",
+        ),
+    ],
+)
+def test_tma_flags_select_nccl_kernel_and_library(monkeypatch, flags, ag_kernel, library):
+    for name in ("LD_PRELOAD", "NCCL_LIB"):
+        monkeypatch.delenv(name, raising=False)
+    result = subprocess.run(
+        [
+            "bash",
+            str(EXAMPLE / "run_benchmark.sh"),
+            "--dry-run",
+            "--gpus",
+            "4",
+            "--nnodes",
+            "1",
+            "--node-rank",
+            "0",
+            "--no-gemm",
+            *flags,
+        ],
+        cwd=EXAMPLE.parents[2],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    launch = shlex.split(result.stdout.splitlines()[-1])
+    sym_kernel = "reducescatter:ReduceScatter_LDMC"
+    if ag_kernel is not None:
+        sym_kernel = f"allgather:{ag_kernel};{sym_kernel}"
+    assert f"NCCL_SYM_KERNEL={sym_kernel}" in launch
+    assert f"NCCL_SYM_TMA_ENABLE={int('--tma-ag' in flags)}" in launch
+    assert ("--nccl-lib" in launch) == (library is not None)
+    if library is not None:
+        path = str(EXAMPLE.parents[2] / library)
+        assert f"LD_PRELOAD={path}" in launch
+        assert launch[launch.index("--nccl-lib") + 1] == path
+    name = Path(launch[launch.index("--output-dir") + 1]).name
+    for flag in ("--tma-ag", "--tma-rs"):
+        assert (flag in launch) == (flag in flags) == (flag[1:] in name)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("flags", [("--tma-ag", "--copy-engine"), ("--tma-ag", "--no-ag"), ("--tma-rs", "--no-rs")])
+def test_tma_flags_reject_incompatible_collectives(flags):
+    result = subprocess.run(
+        ["bash", str(EXAMPLE / "run_benchmark.sh"), "--dry-run", *flags], capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert flags[0] in result.stderr
+
+
+@pytest.mark.unit
+def test_tma_measurement_checks_nccl_version_and_routing(benchmark, tmp_path):
+    path = tmp_path / "nccl.log"
+    path.write_text("NCCL INFO NCCL version 2.32.3+cuda13.0\n", encoding="utf-8")
+    assert not benchmark._uses_rs_tma_store(path)
+    log = (
+        "NCCL INFO NCCL version 2.32.3-rs-tma-store+cuda13.0\n"
+        "NCCL INFO AllGather [Symmetric]: 262144 Bytes -> Kernel AllGather_TmaSTMC nchannels 1 nthreads 512 nWorks 1\n"
+        "NCCL INFO ReduceScatter [Symmetric]: 262144 Bytes -> Kernel ReduceScatter_LDMC nchannels 1 nthreads 512 nWorks 1\n"
+    )
+    path.write_text(log, encoding="utf-8")
+    assert benchmark._uses_rs_tma_store(path)
+    expected = {"AllGather": "Symmetric/AllGather_TmaSTMC", "ReduceScatter": "Symmetric/ReduceScatter_LDMC"}
+    benchmark._validate_nccl_routing(path, expected=expected, shard_bytes=262144)
+    path.write_text(log.replace("AllGather_TmaSTMC", "AllGather_STMC"), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="AllGather_STMC"):
+        benchmark._validate_nccl_routing(path, expected=expected, shard_bytes=262144)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph):
+    spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")
+    assert spec is not None and spec.loader is not None
+    analyse = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyse)
+    ag = "nvls-gemm-graph/0/0/0" if graph else "nvls-gemm/0/0/ag"
+    rs = ag if graph else "nvls-gemm/0/0/rs"
+    records = [
+        (ag, 10, 20, 1, 0, 1, "ncclSymkDevKernel_AllGather_TmaSTMC", 1, 0, 0, 1),
+        (rs, 15, 25, 1, 0, 2, "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16", 1, 0, 0, 1 if graph else 2),
+    ]
+    if graph:
+        records = [(*record, 1, node) for node, record in enumerate(records, start=1)]
+    monkeypatch.setattr(analyse, "_activity_records", Mock(return_value=records))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE NVTX_EVENTS (text, textId, end)")
+        db.execute("CREATE TABLE StringIds (id, value)")
+        db.executemany(
+            "INSERT INTO NVTX_EVENTS VALUES (?, NULL, 99)", [(label,) for label in {ag, rs, "nvls-gemm-rs-tma-store"}]
+        )
+        kernels, graph_count, shard, _, _, rs_tma_store = analyse._kernels(db)
+    assert rs_tma_store
+    assert (graph_count is not None) == graph
+    assert analyse._ag_transport(kernels, ag_shard_bytes=shard) == "tma-stmc"
+    rows, _, overlap_errors = analyse._rounds(
+        kernels,
+        ranks=1,
+        rank_offset=0,
+        round_count=1,
+        payload=1 << 20,
+        collectives=("ag", "rs"),
+        gemm_count=0,
+        graph_replay=graph,
+        ag_shard_bytes=shard,
+    )
+    assert rows[0]["rs_overlap_ag_pct"] == 50
+    assert not overlap_errors
 
 
 @pytest.mark.unit

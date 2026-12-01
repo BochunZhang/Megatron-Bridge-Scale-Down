@@ -39,8 +39,9 @@ from nvls_collective_benchmark import (  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
-SYM_KERNELS = "allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC"
-CE_SYM_KERNEL = "reducescatter:ReduceScatter_LDMC"
+TMA_AG_KERNEL = "AllGather_TmaSTMC"
+RS_KERNEL = "ReduceScatter_LDMC"
+RS_TMA_NCCL_VERSION = "2.32.3-rs-tma-store"
 DEFAULT_ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
 WARMUP_ROUNDS = 3
@@ -265,11 +266,16 @@ def _require_graph_driver() -> None:
         )
 
 
-def _check_nccl_env(ce_shard_bytes: int | None) -> None:
+def _check_nccl_env(ce_shard_bytes: int | None, *, ag_kernel: str) -> None:
+    sym_kernel = f"reducescatter:{RS_KERNEL}"
+    if ce_shard_bytes is None:
+        sym_kernel = f"allgather:{ag_kernel};{sym_kernel}"
     expected = {
-        "NCCL_SYM_KERNEL": SYM_KERNELS if ce_shard_bytes is None else CE_SYM_KERNEL,
+        "NCCL_SYM_KERNEL": sym_kernel,
         "NCCL_LAUNCH_ORDER_IMPLICIT": "1",
     }
+    if ag_kernel == TMA_AG_KERNEL:
+        expected["NCCL_SYM_TMA_ENABLE"] = "1"
     if ce_shard_bytes is not None:
         expected.update(
             NCCL_NVLS_ENABLE="1", NCCL_WIN_ENABLE="1", NCCL_SYM_CE_THRESHOLD="0", NCCL_CE_INTRA_GPU_MEMCPY_ENABLE="1"
@@ -286,19 +292,30 @@ def _check_nccl_env(ce_shard_bytes: int | None) -> None:
             )
 
 
-def _validate_ce_routing(shard_bytes: int) -> None:
-    template = os.environ.get("NCCL_DEBUG_FILE")
-    if not template:
-        return
-    path = nccl_debug_path(template, hostname=socket.gethostname(), pid=os.getpid())
-    all_gather = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        launch = parse_tuning_line(line)
-        if launch is not None and launch[0] == "AllGather":
-            all_gather.add(launch[1:])
-    expected = {(COPY_ENGINE_NVLS_SYNC, shard_bytes)}
-    if all_gather != expected:
-        raise RuntimeError(f"Expected {expected} for CE AllGather in {path}, found {all_gather}")
+def _uses_rs_tma_store(path: Path | None) -> bool:
+    if path is None or not path.is_file():
+        return False
+    # The patched build and stock NCCL share a version code and a kernel name.
+    banner = f"NCCL version {RS_TMA_NCCL_VERSION}+cuda"
+    with path.open(encoding="utf-8", errors="replace") as log:
+        return any(banner in line for line in log)
+
+
+def _validate_nccl_routing(path: Path, *, expected: dict[str, str], shard_bytes: int) -> None:
+    seen: dict[str, set[tuple[str, int]]] = {func: set() for func in expected}
+    tma_ag = expected.get("AllGather") == f"Symmetric/{TMA_AG_KERNEL}"
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if tma_ag and "kernel will not exercise TMA paths" in line:
+                raise RuntimeError(f"NCCL reported that AllGather cannot use TMA in {path}")
+            launch = parse_tuning_line(line)
+            if launch is not None and launch[0] in seen:
+                func, implementation, size = launch
+                seen[func].add((implementation, size))
+    for func, implementation in expected.items():
+        launches = {(implementation, shard_bytes)}
+        if seen[func] != launches:
+            raise RuntimeError(f"Expected {launches} for {func} in {path}, found {seen[func]}")
 
 
 def _collective_bandwidth(
@@ -417,6 +434,7 @@ def _run(
     requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
     delays_us = {name: us for name, us in requested_delays if name in enabled_ops and us > 0}
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
+    ag_kernel = TMA_AG_KERNEL if args.tma_ag else "AllGather_STMC"
     gemm_count = args.gemm_count if args.gemm else 0
     mode = "gemm" if args.gemm else "no-gemm"
     if len(collectives) == 2:
@@ -426,7 +444,18 @@ def _run(
     else:
         workload = "gemm-only"
     execution = "graph" if args.cuda_graph else "eager"
-    transport_tag = "ce-multicast-" if args.copy_engine else ""
+    ag_transport = None
+    transport_tag = ""
+    if args.copy_engine:
+        ag_transport = "ce-multicast"
+        transport_tag = "ce-multicast-"
+    elif args.tma_ag:
+        ag_transport = "tma-stmc"
+        transport_tag = "tma-ag-"
+    elif args.ag:
+        ag_transport = "stmc"
+    if args.tma_rs:
+        transport_tag += "tma-rs-"
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
     green_tag = "".join(
@@ -439,6 +468,8 @@ def _run(
     )
     library = None
     nccl_version = None
+    nccl_log = None
+    rs_tma_store = False
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     green_streams, green_sms, green_partition_sms, green_auto_ctas = {}, {}, {}, {}
@@ -467,10 +498,15 @@ def _run(
         green_sms = {name: green_partition_sms[name] for name in green_requests}
         green_label = f"nvls-gemm-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
     if collectives:
-        _check_nccl_env(ce_shard_bytes)
+        _check_nccl_env(ce_shard_bytes, ag_kernel=ag_kernel)
         if args.cuda_graph:
             _require_graph_driver()
 
+        log_template = os.environ.get("NCCL_DEBUG_FILE")
+        if log_template:
+            nccl_log = nccl_debug_path(log_template, hostname=socket.gethostname(), pid=os.getpid())
+        elif args.tma_ag or args.tma_rs:
+            raise RuntimeError("Run the launcher to configure NCCL_DEBUG_FILE for TMA measurements")
         nccl = _loaded_nccl()
         library = Path(nccl._name).resolve()
         if args.nccl_lib is not None and library != args.nccl_lib.resolve():
@@ -497,6 +533,9 @@ def _run(
             )
             for name in collectives
         }
+        rs_tma_store = args.rs and _uses_rs_tma_store(nccl_log)
+        if args.tma_rs and not rs_tma_store:
+            raise RuntimeError(f"--tma-rs requires the NCCL {RS_TMA_NCCL_VERSION} version banner. Loaded {library}")
     operations: list[_Operation] = [
         (name, collective.stream, (collective.launch,)) for name, collective in communicators.items()
     ]
@@ -571,6 +610,7 @@ def _run(
             nvtx.range(f"nvls-gemm-case/{case_name}"),
             nvtx.range(delay_label) if delay_label is not None else nullcontext(),
             nvtx.range(green_label) if green_label is not None else nullcontext(),
+            nvtx.range("nvls-gemm-rs-tma-store") if rs_tma_store else nullcontext(),
         ):
             timings = [
                 _run_round(
@@ -592,15 +632,24 @@ def _run(
 
     for collective in communicators.values():
         collective.validate()
-    if rank == 0 and ce_shard_bytes is not None:
-        _validate_ce_routing(ce_shard_bytes)
+    if rank == 0 and nccl_log is not None:
+        expected = {}
+        if args.copy_engine:
+            expected["AllGather"] = COPY_ENGINE_NVLS_SYNC
+        elif args.tma_ag:
+            expected["AllGather"] = f"Symmetric/{ag_kernel}"
+        if rs_tma_store:
+            expected["ReduceScatter"] = f"Symmetric/{RS_KERNEL}"
+        if expected:
+            _validate_nccl_routing(nccl_log, expected=expected, shard_bytes=size_bytes // world)
     if args.gemm:
         torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
     case_data = {
         "case_name": case_name,
         "collectives": collectives,
         "copy_engine": args.copy_engine,
-        "ag_transport": ("ce-multicast" if args.copy_engine else "stmc") if args.ag else None,
+        "ag_transport": ag_transport,
+        "rs_transport": ("ldmc-tma-store" if rs_tma_store else "ldmc") if args.rs else None,
         "cuda_graph": args.cuda_graph,
         "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
         "gemms_per_round": gemm_count,
@@ -750,6 +799,8 @@ def main() -> None:
     )
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
+    parser.add_argument("--tma-ag", action="store_true", help="Use NCCL's AllGather_TmaSTMC")
+    parser.add_argument("--tma-rs", action="store_true", help="Use the linked NCCL ReduceScatter_LDMC TMA store build")
     parser.add_argument(
         "--rounds", type=int, default=DEFAULT_ROUNDS, help="Timed rounds to execute and record (default: %(default)s)"
     )
@@ -772,6 +823,12 @@ def main() -> None:
         parser.error("Enable AllGather, ReduceScatter, or GEMM")
     if args.copy_engine and not args.ag:
         parser.error("--copy-engine requires AllGather")
+    if args.tma_ag and not args.ag:
+        parser.error("--tma-ag requires AllGather")
+    if args.tma_rs and not args.rs:
+        parser.error("--tma-rs requires ReduceScatter")
+    if args.tma_ag and args.copy_engine:
+        parser.error("--tma-ag and --copy-engine are mutually exclusive")
     if any(sms is not None and sms < 0 for sms in (args.green_ag, args.green_rs)):
         parser.error("Green context SM counts must be nonnegative")
     if args.copy_engine and args.green_ag != 0:
@@ -793,6 +850,8 @@ def main() -> None:
         device, min_compute_capability = _check_distributed_devices(args.gpus)
         if (args.ag or args.rs) and dist.get_world_size() < 3:
             raise RuntimeError("NCCL multicast collectives require at least three GPUs")
+        if args.tma_ag and min_compute_capability < (10, 0):
+            raise RuntimeError("--tma-ag requires compute capability 10.0 or newer on every rank")
         torch.cuda.set_device(device)
         with ExitStack() as cleanup:
             _run(args, device, min_compute_capability=min_compute_capability, cleanup=cleanup)

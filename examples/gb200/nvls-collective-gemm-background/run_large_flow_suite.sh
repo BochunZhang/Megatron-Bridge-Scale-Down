@@ -28,6 +28,8 @@ The default output directory is named after the launcher under the benchmark res
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Nsight Systems executable
   --nccl-lib PATH     NCCL library to preload in collective runs
+  --tma-ag            Use TMA AllGather in cases with AG (Blackwell or newer)
+  --tma-rs            Use the NCCL RS TMA store build in cases with RS
   --dry-run           Show the commands for all 12 cases
   -h, --help
 USAGE
@@ -39,11 +41,21 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/${script_name%.sh}"
 common_args=(--gpus "$gpus" --nnodes 1 --node-rank 0 --size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
+nccl_lib="${NCCL_LIB:-}"
+tma_ag=false
+tma_rs=false
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) common_args+=("$1"); shift ;;
-        --log-dir|--size-mib|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys|--nccl-lib)
+        --tma-ag) tma_ag=true; shift ;;
+        --tma-rs) tma_rs=true; shift ;;
+        --nccl-lib)
+            [[ -n "${2:-}" && "$2" != --* ]] || die "--nccl-lib needs a value"
+            nccl_lib="$2"
+            shift 2
+            ;;
+        --log-dir|--size-mib|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             common_args+=("$1" "$2")
             shift 2
@@ -51,14 +63,28 @@ while (( $# )); do
         *) die "unknown suite argument: $1 (see --help)" ;;
     esac
 done
+! $tma_ag || [[ "$platform" != Hopper ]] || die "--tma-ag requires Blackwell or newer"
+if [[ -n "$nccl_lib" ]]; then
+    common_args+=(--nccl-lib "$nccl_lib")
+fi
 
 export RUN_TIME="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
 
 run_case() {
     local id="$1" label="$2"
     shift 2
+    local -a tma_args=()
+    if $tma_ag && [[ " $* " != *' --no-ag '* ]]; then
+        tma_args+=(--tma-ag)
+    fi
+    if $tma_rs && [[ " $* " != *' --no-rs '* ]]; then
+        tma_args+=(--tma-rs)
+        if [[ "$platform" == Hopper && -z "$nccl_lib" ]]; then
+            tma_args+=(--nccl-lib "$repo_root/nccl/nccl-2.32.3-rs-tma-store/build-sm_90/lib/libnccl.so.2")
+        fi
+    fi
     printf '\n%s %s\n' "$id" "$label"
-    "$script_dir/run_benchmark.sh" "${common_args[@]}" --case-id "$id" "$@"
+    "$script_dir/run_benchmark.sh" "${common_args[@]}" --case-id "$id" "$@" "${tma_args[@]+"${tma_args[@]}"}"
 }
 
 run_case 01 'AG + RS' --no-gemm

@@ -112,6 +112,22 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 16 -
 
 离线分析会核对每个 rank 的 AG 数据拷贝量等于一个 shard，并合并该 host 采到的源 rank 数据拷贝区间，计算和 RS、GEMM 的重叠。全局 `collective_bandwidth.json` 的 AG 完成时间仍包含 NCCL 同步。Nsight trace 中的 AG 数据拷贝时长单独记入本机结果。
 
+### TMA AllGather 和 ReduceScatter
+
+`--tma-ag` 在 Blackwell 或更新的 GPU 上选择 NCCL 2.32.3 自带的 `AllGather_TmaSTMC`。它用 TMA 从 HBM 读取数据，再将数据从 shared memory 写入 multicast window。`--tma-ag` 与 `--copy-engine` 互斥。
+
+`--tma-rs` 加载 `2.32.3-rs-tma-store`。该版本的 `ReduceScatter_LDMC` 继续使用 `multimem.ld_reduce`，将对齐的规约结果写入 shared memory，再由 TMA 批量写回本卡 HBM。两种开关可独立使用，也可同时使用。启动器默认预加载 `nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2`，可用 `--nccl-lib PATH` 或 `NCCL_LIB` 指定另一个构建位置。
+
+```bash
+bash install/install-nccl-2.32.3-rs-tma-store.sh
+bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
+    --gpus 4 --gemm --tma-ag --tma-rs
+```
+
+大流量套件只在包含对应通信的用例中启用 TMA。Hopper 用 `bash install/install-nccl-2.32.3-rs-tma-store.sh --arch sm_90` 构建 RS 补丁库。`run_hopper_8gpu.sh --tma-rs` 会使用 `build-sm_90/lib/libnccl.so.2`。直接调用 `run_benchmark.sh` 时，用 `--nccl-lib` 传入该库路径。TMA 用例的 Green Context 自动分区采用 STMC 和 LDMC 的 CTA 模型，便于在同一 SM 配额下对照。
+
+目录名带 `-tma-ag` 或 `-tma-rs`。各 rank 检查加载的 RS 库版本标记，rank 0 核对 NCCL 的通信路由。计时和分析 JSON 用 `ag_transport: tma-stmc` 和 `rs_transport: ldmc-tma-store` 记录相应路径。
+
 ### GPU 数量和多 host
 
 `--gpus N` 指定总卡数，`--gpu` 是别名。默认按每台最多 4 卡推算 host 数，可用 `--nnodes` 或 `NNODES` 指定 host 数。总卡数需能均分。例如 `--gpus 16` 默认是 4 台各 4 卡，`--gpus 8 --nnodes 4` 是 4 台各 2 卡。只有 1 或 2 张卡时，可加 `--no-ag --no-rs` 运行纯 GEMM。

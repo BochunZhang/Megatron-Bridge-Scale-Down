@@ -32,6 +32,8 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --gemm-count N      GEMM calls per measured round (default: 20)
   --cuda-graph        Capture one round per rank and replay it for each measured round
   --copy-engine       Use multicast copy-engine AllGather (default: AllGather_STMC)
+  --tma-ag            Use NCCL's AllGather_TmaSTMC on Blackwell or newer
+  --tma-rs            Use ReduceScatter_LDMC with TMA stores from NCCL 2.32.3-rs-tma-store
   --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
   --size-mib N        Full AG output and full RS input per rank (default: 1024)
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
@@ -76,6 +78,8 @@ delay_rs=0
 delay_gemm=0
 cuda_graph=false
 copy_engine=false
+tma_ag=false
+tma_rs=false
 dry_run=false
 
 while (( $# )); do
@@ -86,6 +90,8 @@ while (( $# )); do
         --no-rs) run_rs=false; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
         --copy-engine) copy_engine=true; shift ;;
+        --tma-ag) tma_ag=true; shift ;;
+        --tma-rs) tma_rs=true; shift ;;
         --green-ag|--green-rs)
             green_option="$1"
             green_count=auto
@@ -168,6 +174,12 @@ else
 fi
 $run_ag || ! $copy_engine || die "--copy-engine requires AllGather"
 ! $copy_engine || [[ "$green_ag" == 0 ]] || die "--green-ag needs the AllGather CUDA kernel path"
+$run_ag || ! $tma_ag || die "--tma-ag requires AllGather"
+$run_rs || ! $tma_rs || die "--tma-rs requires ReduceScatter"
+! $tma_ag || ! $copy_engine || die "--tma-ag and --copy-engine are mutually exclusive"
+if $tma_rs; then
+    nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2}"
+fi
 if [[ -z "$collectives" ]]; then
     [[ "$mode" != no-gemm ]] || die "enable AllGather, ReduceScatter, or GEMM"
     mode=gemm
@@ -265,7 +277,12 @@ else
     # Gloo can also write connection diagnostics to stdout.
     read -r run_time local_gpus cuda_visible <<<"$(sed -n 's/^GPU_PREFLIGHT //p' <<<"$preflight")"
     [[ -n "$local_gpus" && -n "$cuda_visible" ]] || die "GPU preflight returned no device selection"
-    [[ -z "$collectives" || -z "$nccl_lib" || -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
+    if [[ -n "$collectives" && -n "$nccl_lib" && ! -r "$nccl_lib" ]]; then
+        if $tma_rs; then
+            die "cannot read NCCL library: $nccl_lib (run install/install-nccl-2.32.3-rs-tma-store.sh or pass --nccl-lib)"
+        fi
+        die "cannot read NCCL library: $nccl_lib"
+    fi
     if $captures_host; then
         command -v "$nsys" >/dev/null || die "Nsight Systems not found at $nsys (use --nsys PATH)"
         [[ "$metrics_set" != file:* || -r "${metrics_set#file:}" ]] || die "cannot read metric set: $metrics_set"
@@ -290,7 +307,7 @@ add_green_partition() {
 }
 
 case_name() {
-    local count=0 graph_tag= ag_tag= capture_tag= workload=gemm-only operation_delay_tag="$delay_tag"
+    local count=0 graph_tag= transport_tag= capture_tag= workload=gemm-only operation_delay_tag="$delay_tag"
     if [[ "$1" == gemm ]]; then
         count="$gemm_count"
         operation_delay_tag+="$gemm_delay_tag"
@@ -300,11 +317,17 @@ case_name() {
         graph_tag=-cuda-graph
     fi
     if $copy_engine; then
-        ag_tag=-copy-engine
+        transport_tag=-copy-engine
+    fi
+    if $tma_ag; then
+        transport_tag+=-tma-ag
+    fi
+    if $tma_rs; then
+        transport_tag+=-tma-rs
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${ag_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${transport_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -315,7 +338,18 @@ case_directory() {
     printf '%s\n' "$path"
 }
 
-sym_kernel='allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
+ag_kernel=AllGather_STMC
+# The linked NCCL library provides the RS TMA store inside ReduceScatter_LDMC.
+sym_tma_enable=0
+if $tma_ag; then
+    ag_kernel=AllGather_TmaSTMC
+    sym_tma_enable=1
+    collective_args+=(--tma-ag)
+fi
+if $tma_rs; then
+    collective_args+=(--tma-rs)
+fi
+sym_kernel="allgather:$ag_kernel;reducescatter:ReduceScatter_LDMC"
 ce_threshold=9223372036854775807
 if $copy_engine; then
     sym_kernel='reducescatter:ReduceScatter_LDMC'
@@ -346,7 +380,7 @@ for mode in "${modes[@]}"; do
     if [[ -n "$collectives" ]]; then
         worker+=(
             TORCH_NCCL_USE_COMM_NONBLOCKING=0
-            NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
+            NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 "NCCL_SYM_TMA_ENABLE=$sym_tma_enable"
             "NCCL_SYM_CE_THRESHOLD=$ce_threshold" NCCL_LAUNCH_ORDER_IMPLICIT=1
             NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
             "NCCL_SYM_KERNEL=$sym_kernel"

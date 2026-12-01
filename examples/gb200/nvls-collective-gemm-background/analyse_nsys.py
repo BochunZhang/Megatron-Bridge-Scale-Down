@@ -26,9 +26,11 @@ CE_LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/ag-ce/(\d+)")
 GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
 GREEN_LABEL = re.compile(r"nvls-gemm-green/(\d+)/(\d+)")
 DELAY_KERNEL = re.compile(r"(?:^|::|\s)spin_kernel(?:\(.*\))?$")
-COLLECTIVES = {
-    "ag": "ncclSymkDevKernel_AllGather_STMC",
-    "rs": "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16",
+TMA_AG_KERNEL = "ncclSymkDevKernel_AllGather_TmaSTMC"
+COLLECTIVE_OPS = {
+    "ncclSymkDevKernel_AllGather_STMC": "ag",
+    TMA_AG_KERNEL: "ag",
+    "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16": "rs",
 }
 TRAFFIC = {
     "hbm_read": ("DRAM Read",),
@@ -222,7 +224,6 @@ def _graph_kernels(
 
     kernels = defaultdict(list)
     captures = {}
-    collective_ops = {name: op for op, name in COLLECTIVES.items()}
     for (rank, trial), label in replays.items():
         launches = by_label[label]
         # In node tracing, every child kernel has the parent GraphLaunch
@@ -252,7 +253,7 @@ def _graph_kernels(
             if delay_count and DELAY_KERNEL.search(kernel.name):
                 delay_nodes += 1
                 continue
-            op = collective_ops.get(kernel.name)
+            op = COLLECTIVE_OPS.get(kernel.name)
             if op == "ag" and shard is not None:
                 raise ValueError(f"Unexpected AG kernel inside CE CUDA Graph launch range {label}: {kernel.name}")
             if op is None:
@@ -268,14 +269,17 @@ def _graph_kernels(
     return dict(kernels), gemm_count, shard
 
 
-def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, dict[str, float], dict[str, int]]:
+def _kernels(
+    db: sqlite3.Connection,
+) -> tuple[Launches, int | None, int | None, dict[str, float], dict[str, int], bool]:
     labels = defaultdict(list)
     for (label,) in db.execute("""
         SELECT COALESCE(n.text, s.value) FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
         WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'nvls-gemm-graph/%'
                                      OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%'
                                      OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-delay-us/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-green/%')
+                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-green/%'
+                                     OR COALESCE(n.text, s.value) = 'nvls-gemm-rs-tma-store')
     """):
         labels[label.partition("/")[0]].append(label)
     delay_labels = set(labels["nvls-gemm-delay-us"])
@@ -300,14 +304,26 @@ def _kernels(db: sqlite3.Connection) -> tuple[Launches, int | None, int | None, 
         if len(green_labels) != 1 or (match := GREEN_LABEL.fullmatch(next(iter(green_labels)))) is None:
             raise ValueError(f"Invalid or inconsistent green context ranges: {sorted(green_labels)}")
         green_sms = {op: sms for op, sms in zip(("ag", "rs"), map(int, match.groups()), strict=True) if sms > 0}
+    rs_tma_store = bool(labels["nvls-gemm-rs-tma-store"])
     graph = labels["nvls-gemm-graph"]
     if graph:
         if labels["nvls-gemm"]:
             raise ValueError("Trace contains both eager and CUDA Graph launch ranges")
         kernels, gemm_count, shard = _graph_kernels(db, graph, delay_count=len(delays_us))
-        return kernels, gemm_count, shard, delays_us, green_sms
+        return kernels, gemm_count, shard, delays_us, green_sms, rs_tma_store
     kernels, shard = _eager_kernels(db, labels["nvls-gemm"])
-    return kernels, None, shard, delays_us, green_sms
+    return kernels, None, shard, delays_us, green_sms, rs_tma_store
+
+
+def _ag_transport(kernels: Launches, *, ag_shard_bytes: int | None) -> str | None:
+    if ag_shard_bytes is not None:
+        return "ce-multicast"
+    names = {activity.name for (_, _, op), activities in kernels.items() if op == "ag" for activity in activities}
+    if len(names) > 1:
+        raise ValueError(f"AllGather kernel varies across captured launches: {sorted(names)}")
+    if not names:
+        return None
+    return "tma-stmc" if TMA_AG_KERNEL in names else "stmc"
 
 
 def _green_context_ids(kernels: Launches, green_sms: dict[str, int]) -> dict[int, dict[str, int]]:
@@ -404,9 +420,10 @@ def _rounds(
                             f"Rank {rank}, round {trial}, expected {ag_shard_bytes} CE AG shard bytes, found {copied}"
                         )
                     continue
-                name = COLLECTIVES[op]
-                if len(launches) != 1 or launches[0].name != name:
-                    raise ValueError(f"Rank {rank}, round {trial}, expected one {name}, found {launches}")
+                if len(launches) != 1 or COLLECTIVE_OPS.get(launches[0].name) != op:
+                    raise ValueError(
+                        f"Rank {rank}, round {trial}, expected one symmetric {op.upper()} kernel, found {launches}"
+                    )
             if gemms:
                 by_op["gemm"] = [k for op in gemms for k in kernels[rank, trial, op]]
             if not graph_replay:
@@ -608,7 +625,9 @@ def _summary(
     mode: str,
     gemm_count: int,
     graph_replay: bool,
+    ag_transport: str | None,
     ag_shard_bytes: int | None,
+    rs_tma_store: bool,
     frequency: int,
     overlap_errors: list[str],
 ) -> dict:
@@ -648,7 +667,8 @@ def _summary(
     return {
         "mode": mode,
         "collectives": collectives,
-        "ag_transport": ("ce-multicast" if ag_shard_bytes is not None else "stmc") if "ag" in collectives else None,
+        "ag_transport": ag_transport,
+        "rs_transport": ("ldmc-tma-store" if rs_tma_store else "ldmc") if "rs" in collectives else None,
         "launch_mode": "cuda_graph" if graph_replay else "eager",
         "ranks": ranks,
         "rank_offset": rank_offset,
@@ -713,7 +733,9 @@ def main() -> int:
     metric_region = collectives[-1] if collectives else "gemm"
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            kernels, graph_count, ag_shard_bytes, delays_us, green_sms = _kernels(db)
+            kernels, graph_count, ag_shard_bytes, delays_us, green_sms, rs_tma_store = _kernels(db)
+            if rs_tma_store and not args.rs:
+                raise ValueError("Trace declares an RS TMA store with --no-rs")
             if delays_us.keys() - set(enabled_ops):
                 raise ValueError("Trace declares a delay for a disabled operation")
             if (args.mode == "no-gemm" and green_sms.keys() - set(collectives)) or (
@@ -743,6 +765,7 @@ def main() -> int:
                 graph_replay=graph_replay,
                 ag_shard_bytes=ag_shard_bytes,
             )
+            ag_transport = _ag_transport(kernels, ag_shard_bytes=ag_shard_bytes)
             green_context_ids = _green_context_ids(kernels, green_sms) if green_sms else {}
             _write_csv(args.output_dir / "rounds.csv", rounds)
             metrics = _metric_rows(db, windows, args.frequency_hz)
@@ -758,7 +781,9 @@ def main() -> int:
             mode=args.mode,
             gemm_count=gemm_count,
             graph_replay=graph_replay,
+            ag_transport=ag_transport,
             ag_shard_bytes=ag_shard_bytes,
+            rs_tma_store=rs_tma_store,
             frequency=args.frequency_hz,
             overlap_errors=overlap_errors,
         )
