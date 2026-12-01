@@ -33,11 +33,17 @@ bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu.sh \
     --log-dir ./logs/hopper-large-flow --dry-run
 ```
 
-各组默认写入 `results/gb200/nvls-collective-gemm-background/<脚本名>/<编号>-<用例>/`，其中脚本名省略 `.sh`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览全部命令，去掉 `--dry-run` 开始采集。
+各组默认写入 `results/gb200/nvls-collective-gemm-background/<脚本名>/<编号>-<用例>/`，其中脚本名省略 `.sh`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
 
 第 11 组在独立的 Green Context 中运行 AG 和 RS，第 12 组让相同的分区空闲。两组的 GEMM 都在剩余 SM 上执行，可在相同 SM 配额下比较有无通信的 GEMM 耗时。
 
 第 13 组以第 03 组的 AG + RS + GEMM 为对照，通过 `--delay-gemm 10` 在共同放行后、每轮第一条 GEMM 前等待 10 µs。
+
+GEMM、TMA 和 Copy Engine 套件都支持 `--case-id NN`，按各自的两位编号单跑一组。以下命令只采集 GB200 的第 13 组，可加 `--dry-run` 预览。
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh --case-id 13
+```
 
 ### TMA 与 Copy Engine 大流量对照
 

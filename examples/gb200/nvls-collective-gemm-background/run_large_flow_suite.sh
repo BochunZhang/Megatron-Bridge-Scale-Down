@@ -30,6 +30,7 @@ The default collective payload is 1024 MiB per rank.
 Case directories and report names start with the two-digit case number.
 The default output directory is named after the launcher under the benchmark results root.
 
+  --case-id NN        Run only the case with this two-digit ID
   --log-dir DIR       Parent directory for all case outputs
   --size-mib N        Full AG output and full RS input per rank
   --gemm-shape M,N,K  BF16 GEMM shape
@@ -41,7 +42,7 @@ The default output directory is named after the launcher under the benchmark res
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Nsight Systems executable
   --nccl-lib PATH     NCCL library (defaults to stock 2.32.3 for the TMA and CE suites)
-  --dry-run           Show the commands for all cases
+  --dry-run           Show the commands without running the benchmark
   -h, --help
 USAGE
     case "$suite" in
@@ -68,6 +69,7 @@ if [[ "$platform" == Hopper ]]; then
 fi
 nccl_lib="${NCCL_LIB:-}"
 nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
+selected_case_id=
 dry_run=false
 tma_ag=false
 tma_rs=false
@@ -75,6 +77,13 @@ while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; common_args+=("$1"); shift ;;
+        --case-id)
+            [[ "${2:-}" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
+            (( 10#$2 >= 1 && 10#$2 <= case_count )) \
+                || die "--case-id must be between 01 and $(printf '%02d' "$case_count") for $platform $suite"
+            selected_case_id="$2"
+            shift 2
+            ;;
         --tma-ag|--tma-rs)
             [[ "$suite" == gemm ]] || die "$1 is selected per case by the $suite suite"
             if [[ "$1" == --tma-ag ]]; then tma_ag=true; else tma_rs=true; fi
@@ -101,20 +110,22 @@ while (( $# )); do
 done
 ! $tma_ag || [[ "$platform" != Hopper ]] || die "--tma-ag requires Blackwell or newer"
 
-check_nccl_build() {
-    local library="$1" version="$2"
-    [[ -r "$library" ]] || die "cannot read NCCL $version library: $library"
-    grep -aqF "NCCL version ${version}+cuda" "$library" || die "expected NCCL $version in $library"
+check_nccl_library() {
+    local library="$1" version="${2:-}"
+    [[ -r "$library" ]] || die "cannot read NCCL${version:+ $version} library: $library"
+    if [[ -n "$version" ]]; then
+        grep -aqF "NCCL version ${version}+cuda" "$library" || die "expected NCCL $version in $library"
+    fi
 }
 
 if [[ "$suite" != gemm ]]; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
-    if ! $dry_run; then
+    if ! $dry_run && [[ -z "$selected_case_id" ]]; then
         if [[ "$suite" == tma ]]; then
-            check_nccl_build "$nccl_lib" 2.32.3
-            check_nccl_build "$nccl_rs_tma_lib" 2.32.3-rs-tma-store
+            check_nccl_library "$nccl_lib" 2.32.3
+            check_nccl_library "$nccl_rs_tma_lib" 2.32.3-rs-tma-store
         else
-            [[ -r "$nccl_lib" ]] || die "cannot read NCCL library: $nccl_lib"
+            check_nccl_library "$nccl_lib"
         fi
     fi
 fi
@@ -122,7 +133,8 @@ fi
 export RUN_TIME="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
 
 run_case() {
-    local id="$1" label="$2" case_lib="$nccl_lib"
+    local id="$1" label="$2" case_lib="$nccl_lib" case_version=
+    [[ -z "$selected_case_id" || "$id" == "$selected_case_id" ]] || return 0
     shift 2
     local -a case_args=("$@")
     if $tma_ag && [[ " $* " != *' --no-ag '* ]]; then
@@ -132,8 +144,16 @@ run_case() {
         case_args+=(--tma-rs)
         case_lib="${case_lib:-$nccl_rs_tma_lib}"
     fi
-    if [[ "$suite" == tma && " $* " == *' --tma-rs '* ]]; then
-        case_lib="$nccl_rs_tma_lib"
+    if [[ "$suite" == tma ]]; then
+        case_version=2.32.3
+        if [[ " $* " == *' --tma-rs '* ]]; then
+            case_lib="$nccl_rs_tma_lib"
+            case_version=2.32.3-rs-tma-store
+        fi
+    fi
+    if ! $dry_run && [[ -n "$selected_case_id" && "$suite" != gemm ]] \
+        && [[ " $* " != *' --no-ag '* || " $* " != *' --no-rs '* ]]; then
+        check_nccl_library "$case_lib" "$case_version"
     fi
     if [[ -n "$case_lib" ]]; then
         case_args+=(--nccl-lib "$case_lib")

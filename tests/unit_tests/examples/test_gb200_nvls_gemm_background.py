@@ -282,6 +282,49 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("script_name", "case_id"),
+    [
+        ("run_gb200_4gpu_gemm_influnce_on_large_flow.sh", "13"),
+        ("run_hopper_8gpu.sh", "08"),
+        ("run_gb200_4gpu_tma_influnce_on_large_flow.sh", "09"),
+        ("run_hopper_8gpu_tma.sh", "05"),
+        ("run_gb200_4gpu_ce_influnce_on_large_flow.sh", "05"),
+        ("run_hopper_8gpu_ce.sh", "03"),
+    ],
+)
+def test_large_flow_suite_runs_only_selected_case(monkeypatch, tmp_path, script_name, case_id):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    command = ["bash", str(EXAMPLE / script_name), "--dry-run", "--log-dir", "bench logs"]
+    full_run = subprocess.check_output(command, cwd=tmp_path, text=True)
+    single_run = subprocess.check_output([*command, "--case-id", case_id], cwd=tmp_path, text=True)
+    commands = [shlex.split(line) for line in single_run.splitlines()]
+    assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [case_id]
+    assert sum(str(EXAMPLE / "benchmark.py") in cmd for cmd in commands) == 1
+    assert single_run in full_run
+    assert not (tmp_path / "bench logs").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case_arg", "error"),
+    [
+        ([], "--case-id needs two digits"),
+        (["5"], "--case-id needs two digits"),
+        (["ab"], "--case-id needs two digits"),
+        (["00"], "--case-id must be between 01 and 05"),
+        (["06"], "--case-id must be between 01 and 05"),
+    ],
+)
+def test_large_flow_suite_rejects_invalid_case_id(case_arg, error):
+    script = EXAMPLE / "run_hopper_8gpu_tma.sh"
+    result = subprocess.run(["bash", str(script), "--dry-run", "--case-id", *case_arg], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert error in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("platform,gpus,build", [("gb200", 4, "build"), ("hopper", 8, "build-sm_90")])
 @pytest.mark.parametrize("suite", ["tma", "ce"])
 def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path, platform, gpus, build, suite):
