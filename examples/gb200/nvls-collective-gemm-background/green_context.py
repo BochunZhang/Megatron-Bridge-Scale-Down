@@ -15,24 +15,25 @@ def create_green_streams(
     *,
     library: Path,
     reserved_sms: dict[str, int | None],
-    default_sms: int,
+    auto_ctas: dict[str, int],
     priorities: dict[str, int],
     cleanup: ExitStack,
-) -> tuple[dict[str, torch.cuda.ExternalStream], dict[str, int]]:
-    """Create one stream per operation and return the actual SM count of each partition.
+) -> tuple[dict[str, torch.cuda.ExternalStream], dict[str, int], bool]:
+    """Return operation streams, actual partition sizes and whether co-scheduling was relaxed.
 
     Each entry in reserved_sms gets its own partition, including idle reserves
-    without a stream. An explicit count must fit exactly. None requests at least
-    default_sms, rounded for the device and driver. Other operations share the
-    remaining SMs on separate streams.
+    without a stream. An explicit count must fit exactly. An automatic entry
+    starts at its NCCL CTA count and uses the smallest supported partition.
+    Other operations share the remaining SMs on separate streams.
     """
-    partitions = dict(reserved_sms)
+    # Negative counts request automatic sizing in the CUDA helper.
+    partitions = {name: sms if sms is not None else -auto_ctas[name] for name, sms in reserved_sms.items()}
     if priorities.keys() - reserved_sms.keys():
         partitions["remaining"] = 0
     total_sms = torch.cuda.get_device_properties(device).multi_processor_count
-    remaining_sms = total_sms - sum(default_sms if sms is None else sms for sms in reserved_sms.values())
+    remaining_sms = total_sms - sum(abs(sms) for sms in partitions.values())
     if remaining_sms < 0 or (remaining_sms == 0 and "remaining" in partitions):
-        raise ValueError(f"SM partitions {partitions} do not fit on a GPU with {total_sms} SMs")
+        raise ValueError(f"SM partitions {reserved_sms} (automatic CTAs {auto_ctas}) do not fit on {total_sms} SMs")
 
     driver = ctypes.CDLL("libcuda.so.1")
     driver.cuGetErrorString.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
@@ -65,6 +66,7 @@ def create_green_streams(
         handles,
         handles,
         counts,
+        ctypes.POINTER(ctypes.c_bool),
     ]
     destroy.argtypes = [count_type, handles, count_type, handles]
 
@@ -72,11 +74,9 @@ def create_green_streams(
     contexts = (ctypes.c_void_p * partition_count)()
     streams = (ctypes.c_void_p * stream_count)()
     actual_sms = (count_type * partition_count)()
+    relaxed_coscheduling = ctypes.c_bool()
     partition_indices = {name: idx for idx, name in enumerate(partitions)}
     stream_indices = [partition_indices[name if name in reserved_sms else "remaining"] for name in priorities]
-    # The helper interprets a negative count as a minimum for automatic sizing.
-    requested_sms = [sms if sms is not None else -default_sms for sms in partitions.values()]
-
     # Register cleanup before creation so a failed allocation also frees its partial result.
     cleanup.callback(
         lambda: check(destroy(partition_count, contexts, stream_count, streams), "Destroy green contexts")
@@ -85,15 +85,16 @@ def create_green_streams(
         create(
             device.index,
             partition_count,
-            (requests * partition_count)(*requested_sms),
+            (requests * partition_count)(*partitions.values()),
             stream_count,
             (count_type * stream_count)(*stream_indices),
             (ctypes.c_int * stream_count)(*priorities.values()),
             contexts,
             streams,
             actual_sms,
+            ctypes.byref(relaxed_coscheduling),
         ),
-        f"Create green context SM partitions {partitions} on {total_sms} SMs (automatic minimum {default_sms})",
+        f"Create green context SM partitions {reserved_sms} on {total_sms} SMs (automatic CTAs {auto_ctas})",
     )
     return (
         {
@@ -101,4 +102,5 @@ def create_green_streams(
             for name, stream in zip(priorities, streams, strict=True)
         },
         dict(zip(partitions, actual_sms, strict=True)),
+        relaxed_coscheduling.value,
     )

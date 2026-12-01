@@ -60,9 +60,17 @@ class _SymmetricCollective:
         priority: int,
         cleanup: ExitStack,
         stream: torch.cuda.Stream | None = None,
+        cta_count: int | None = None,
+        relaxed_coscheduling: bool = False,
     ) -> None:
         options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
         options.config.blocking = 1
+        if cta_count is not None:
+            options.config.min_ctas = cta_count
+            options.config.max_ctas = cta_count
+        if relaxed_coscheduling:
+            # Fine-grained legacy partitions can lack NCCL's default four-SM clusters.
+            options.config.cga_cluster_size = 0
         group = dist.new_group(backend="nccl", device_id=device, pg_options=options)
         cleanup.callback(dist.destroy_process_group, group)
         backend = group._get_backend(device)
@@ -320,11 +328,70 @@ def _collective_bandwidth(
     return summary
 
 
-def _default_green_sms(world_size: int, *, min_compute_capability: tuple[int, int]) -> int:
-    # NCCL v2.32.3-1 maxBlocksLsa() uses the minimum compute capability of the
-    # communicator for AllGather_STMC and ReduceScatter_LDMC. Budget one SM per CTA.
+def _div_up(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
+
+
+def _scheduled_ctas(shard_bytes: int, channels: int) -> int:
+    # NCCL 2.32.3 partitions one symmetric work into 1024-byte cells.
+    cells = _div_up(shard_bytes, 1024)
+    return _div_up(cells, _div_up(cells, channels))
+
+
+def _stmc_a2a_time_us(shard_bytes: int, *, world_size: int, ctas: int) -> float:
+    # NCCL v2.32.3-1 lsa_a2a.cc uses the same STMC parameters for SM100 and SM103.
+    active_ctas = _scheduled_ctas(shard_bytes, ctas)
+    injection_us = shard_bytes / (active_ctas * 50.83e3)
+    peak_us = world_size * shard_bytes / 715.1451e3
+    return ctypes.c_float(8.3313 + (world_size - 1) * 0.0561 + max(injection_us, peak_us)).value
+
+
+def _multimem_base_time_us(
+    operation: str, *, shard_bytes: int, world_size: int, ctas: int, compute_capability: tuple[int, int]
+) -> float:
+    # NCCL v2.32.3-1 lsa_base.cc models both STMC and LDMC here.
+    if compute_capability < (10, 0):
+        base_us, sm_bw, peak_bw = 7.8, 44.0, 320.0
+    else:
+        base_us, sm_bw = 13.0, 55.0
+        peak_bw = 650.0 if operation == "rs" else 600.0
+    # This model's bandwidth constants are in GiB/s.
+    scaled_ctas = ctas * (0.55 * world_size)
+    bandwidth = peak_bw - sm_bw * math.log1p(math.expm1(peak_bw / sm_bw) * math.exp(-scaled_ctas))
+    bus_bytes = (world_size - 1) * shard_bytes
+    transfer_us = bus_bytes / (bandwidth * (1 << 30) / 1e6) - 1.0
+    return base_us + (transfer_us if transfer_us >= 100.0 else math.log1p(math.exp(transfer_us)))
+
+
+def _default_green_ctas(
+    operation: str,
+    *,
+    world_size: int,
+    shard_bytes: int,
+    min_compute_capability: tuple[int, int],
+    compute_capability: tuple[int, int],
+) -> int:
+    # Stock NCCL v2.32.3-1 lsa.cc with the launcher's default CTA settings:
+    # consider one CTA and even counts, then pick the first within 2.5% of the upper-bound estimate.
     cta_budget = 16 if min_compute_capability < (10, 0) else 32
-    return (cta_budget + world_size - 1) // world_size
+    cap = _div_up(cta_budget, world_size)
+    candidates = (1, *range(2, cap + 1, 2))
+    if operation == "ag" and world_size >= 2 and min_compute_capability in ((10, 0), (10, 3)):
+        times = [_stmc_a2a_time_us(shard_bytes, world_size=world_size, ctas=ctas) for ctas in candidates]
+    else:
+        times = [
+            _multimem_base_time_us(
+                operation,
+                shard_bytes=shard_bytes,
+                world_size=world_size,
+                ctas=ctas,
+                compute_capability=compute_capability,
+            )
+            for ctas in candidates
+        ]
+    threshold = 1.025 * ctypes.c_float(times[-1]).value
+    selected = next(ctas for ctas, time_us in zip(candidates, times, strict=True) if time_us <= threshold)
+    return _scheduled_ctas(shard_bytes, selected)
 
 
 def _green_requests(args: argparse.Namespace) -> dict[str, int | None]:
@@ -340,7 +407,11 @@ def _run(
     size_bytes = args.size_mib * (1 << 20)
     world = dist.get_world_size()
     local_world = int(os.environ["LOCAL_WORLD_SIZE"])
+    props = torch.cuda.get_device_properties(device)
+    compute_capability = (props.major, props.minor)
     collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
+    if collectives and size_bytes % (world * 2) != 0:
+        raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
     enabled_ops = (*collectives, "gemm") if args.gemm else collectives
     green_requests = _green_requests(args)
     requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
@@ -370,23 +441,32 @@ def _run(
     nccl_version = None
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
-    green_streams, green_sms, green_partition_sms = {}, {}, {}
+    green_streams, green_sms, green_partition_sms, green_auto_ctas = {}, {}, {}, {}
     green_label = None
+    relaxed_coscheduling = False
     if green_requests:
-        default_sm_minimum = _default_green_sms(world, min_compute_capability=min_compute_capability)
-        green_streams, green_partition_sms = create_green_streams(
+        green_auto_ctas = {
+            name: _default_green_ctas(
+                name,
+                world_size=world,
+                shard_bytes=size_bytes // world,
+                min_compute_capability=min_compute_capability,
+                compute_capability=compute_capability,
+            )
+            for name, sms in green_requests.items()
+            if sms is None
+        }
+        green_streams, green_partition_sms, relaxed_coscheduling = create_green_streams(
             device,
             library=args.green_lib,
             reserved_sms=green_requests,
-            default_sms=default_sm_minimum,
+            auto_ctas=green_auto_ctas,
             priorities={name: low_priority if name == "gemm" else high_priority for name in enabled_ops},
             cleanup=cleanup,
         )
         green_sms = {name: green_partition_sms[name] for name in green_requests}
         green_label = f"nvls-gemm-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
     if collectives:
-        if size_bytes % (world * 2) != 0:
-            raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
         _check_nccl_env(ce_shard_bytes)
         if args.cuda_graph:
             _require_graph_driver()
@@ -412,6 +492,8 @@ def _run(
                 priority=high_priority,
                 cleanup=cleanup,
                 stream=green_streams.get(name),
+                cta_count=green_auto_ctas.get(name),
+                relaxed_coscheduling=relaxed_coscheduling,
             )
             for name in collectives
         }
@@ -514,7 +596,6 @@ def _run(
         _validate_ce_routing(ce_shard_bytes)
     if args.gemm:
         torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
-    props = torch.cuda.get_device_properties(device)
     case_data = {
         "case_name": case_name,
         "collectives": collectives,
@@ -536,7 +617,7 @@ def _run(
         "local_world_size": local_world,
         "gpu_name": props.name,
         "gpu_uuid": str(props.uuid),
-        "gpu_compute_capability": (props.major, props.minor),
+        "gpu_compute_capability": compute_capability,
         "gpu_sm_count": props.multi_processor_count,
         "nccl_library": str(library) if library is not None else None,
         "nccl_version_code": nccl_version,
@@ -551,9 +632,12 @@ def _run(
         case_data["delay_us"] = delays_us
         data.update(delay_us=delays_us, delay_cycles=delay_cycles)
     if green_requests:
-        case_data.update(green_sms=green_sms, green_default_min_sms=default_sm_minimum)
+        case_data.update(green_sms=green_sms, green_auto_ctas=green_auto_ctas)
         data.update(
-            green_sms=green_sms, green_default_min_sms=default_sm_minimum, green_partition_sms=green_partition_sms
+            green_sms=green_sms,
+            green_auto_ctas=green_auto_ctas,
+            green_partition_sms=green_partition_sms,
+            green_relaxed_coscheduling=relaxed_coscheduling,
         )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

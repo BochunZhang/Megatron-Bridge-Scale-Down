@@ -169,17 +169,21 @@ def test_gpu_preflight_checks_each_host_before_selecting_devices(monkeypatch, pe
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("world", "local_capability", "peer_capability", "expected_capability", "expected_sms"),
+    ("world", "local_capability", "peer_capability", "expected_capability", "expected_ctas"),
     [
-        pytest.param(4, (10, 0), (10, 0), (10, 0), 8, id="gb200-4"),
-        pytest.param(4, (9, 0), (9, 0), (9, 0), 4, id="h20-or-h800-4"),
-        pytest.param(8, (9, 0), (9, 0), (9, 0), 2, id="h20-or-h800-8"),
-        pytest.param(3, (10, 0), (9, 0), (9, 0), 6, id="hopper-peer-lowers-cap"),
-        pytest.param(4, (10, 3), (10, 0), (10, 0), 8, id="blackwell-minor-versions"),
+        pytest.param(4, (10, 0), (10, 0), (10, 0), (4, 6), id="gb200-4"),
+        pytest.param(8, (10, 0), (10, 0), (10, 0), (2, 4), id="gb200-8"),
+        pytest.param(12, (10, 0), (10, 0), (10, 0), (2, 2), id="gb200-12-even-ctas"),
+        pytest.param(16, (10, 0), (10, 0), (10, 0), (1, 2), id="gb200-16"),
+        pytest.param(4, (9, 0), (9, 0), (9, 0), (4, 4), id="h20-or-h800-4"),
+        pytest.param(8, (9, 0), (9, 0), (9, 0), (2, 2), id="h20-or-h800-8"),
+        pytest.param(16, (9, 0), (9, 0), (9, 0), (1, 1), id="hopper-16"),
+        pytest.param(3, (10, 0), (9, 0), (9, 0), (6, 6), id="hopper-peer-lowers-cap"),
+        pytest.param(4, (10, 3), (10, 0), (10, 0), (4, 6), id="blackwell-minor-versions"),
     ],
 )
 def test_green_default_uses_minimum_capability_of_selected_gpus(
-    benchmark, monkeypatch, world, local_capability, peer_capability, expected_capability, expected_sms
+    benchmark, monkeypatch, world, local_capability, peer_capability, expected_capability, expected_ctas
 ):
     monkeypatch.setenv("LOCAL_RANK", "1")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
@@ -197,4 +201,15 @@ def test_green_default_uses_minimum_capability_of_selected_gpus(
     assert device.index == 1
     properties.assert_called_once_with(1)
     assert capability == expected_capability
-    assert benchmark._default_green_sms(world, min_compute_capability=capability) == expected_sms
+    size_mib = 1024 - 1024 % world
+    ctas = tuple(
+        benchmark._default_green_ctas(
+            operation,
+            world_size=world,
+            shard_bytes=(size_mib << 20) // world,
+            min_compute_capability=capability,
+            compute_capability=local_capability,
+        )
+        for operation in ("ag", "rs")
+    )
+    assert ctas == expected_ctas

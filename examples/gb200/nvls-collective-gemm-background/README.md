@@ -60,7 +60,16 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 ### Green Context 通信隔离
 
-`--green-ag [SMS]` 和 `--green-rs [SMS]` 为对应通信划出独立的 SM 分区。只传开关时，各 rank 读取本卡的 CUDA compute capability 并通过 Gloo 求通信组的最小值。按 NCCL 2.32.3，`AllGather_STMC` 和 `ReduceScatter_LDMC` 的 CTA 上限在最小 compute capability 低于 10.0 时为 `ceil(16 / 总 GPU 数)`，达到 10.0 时为 `ceil(32 / 总 GPU 数)`。自动分配按此上限预留 SM，再按各卡可用的 CUDA 分区粒度向上取整。 [NCCL 2.32.3 CTA 上限](https://raw.githubusercontent.com/NVIDIA/nccl/v2.32.3-1/src/tuning/sym_model/lsa.cc) · [CUDA Green Contexts](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/04-special-topics/green-contexts.html)
+`--green-ag [SMS]` 和 `--green-rs [SMS]` 为对应通信划出独立的 SM 分区。只传开关时，各 rank 读取本卡的 CUDA compute capability 并通过 Gloo 求通信组的最小值。脚本用原版 NCCL 2.32.3 的单项通信代价模型，根据设备、总卡数和 `--size-mib` 为 AG 和 RS 分别选择 CTA 数。它从小到大比较候选，选第一个预测耗时在上限方案的 1.025 倍以内的候选。对应 communicator 的 `min_ctas` 和 `max_ctas` 均使用选出的值。每个 CTA 预算 1 SM，再按 CUDA 支持的粒度向上取整。 [CTA 选择规则](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/tuning/sym_model/lsa.cc#L44-L95) · [AG 模型](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/tuning/sym_model/lsa_a2a.cc) · [基础模型](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/tuning/sym_model/lsa_base.cc)
+
+每卡 AG 输出和 RS 输入各 1024 MiB 时，模型得到以下 CTA 数。两种通信同在各自的 communicator 上，每次 launch 只有一项工作。
+
+| 总 GPU 数 | GB200 的 AG / RS CTA | SM90 的 AG / RS CTA |
+| --- | --- | --- |
+| 4 | 4 / 6 | 4 / 4 |
+| 8 | 2 / 4 | 2 / 2 |
+| 16 | 1 / 2 | 1 / 1 |
+| 32 | 1 / 1 | 1 / 1 |
 
 显式传入 SM 数时按指定数量分配，传 `0` 或省略开关时关闭对应分区。启用隔离后，GEMM 使用每卡总 SM 数减去 AG 和 RS 专用 SM 数后的分区。其他没有专用分区的操作也使用剩余分区，各自使用独立的流。HBM 和 NVLink 由各分区共享。
 
@@ -73,11 +82,11 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 启用时需要 CUDA 13.0 或更新版本的 toolkit、驱动及 C++ 编译器。启动器从 `CUDA_HOME`（默认 `/usr/local/cuda`）编译 CUDA Driver API helper。`--green-ag` 用于 SM kernel 版 AG。使用 `--copy-engine` 时可用 `--green-rs` 隔离 RS。
 
-CUDA 13.0 使用 `cuDevSmResourceSplitByCount` 从同一次切分获得等规格 SM 组。自动值按设备报告的分组粒度向上取整，Hopper 和 Blackwell 通常为 8 个 SM。显式值必须符合该粒度。toolkit 和驱动都支持 CUDA 13.1 的 `cuDevSmResourceSplit` 时，自动值按 2 SM 向上取整。以 4 卡为例，每个自动通信分区在 H20 或 H800 上使用 4 SM，在 GB200 上使用 8 SM。程序会核对实际分区大小与剩余 SM 数。 [CUDA 13.0 Driver API](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html) · [CUDA 13.1 Driver API](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html)
+toolkit 和驱动都支持 CUDA 13.1 的 `cuDevSmResourceSplit` 时，按 2 SM 向上取整，1 CTA 对应最小的 2 SM 分区。CUDA 13.0 使用 `cuDevSmResourceSplitByCount`。请求超出普通分组的粒度时，helper 放宽协同调度约束，查询驱动可提供的最小 SM 组，再按该粒度切分。该路径可能限制大线程块集群，benchmark 将 NCCL 通信器的 CGA cluster size 设为 0。两种路径都核对实际分区大小与剩余 SM 数。 [CUDA 13.0 Driver API](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html) · [CUDA 13.1 Driver API](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-driver-api/group__CUDA__GREEN__CONTEXTS.html)
 
 通信结束后，SM 分区保持到 context 销毁。剩余分区上的 GEMM 仍使用原来的 SM。要在通信结束后使用那部分 SM，可等待通信完成事件，再向拥有相应分区的 green context stream 提交新的工作。 [CUDA Green Context 生命周期](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GREEN__CONTEXTS.html)
 
-各 rank 的计时 JSON 记录本卡 compute capability 和总 SM 数、通信组最小 compute capability、取整前的自动值 `green_default_min_sms`，以及实际分配的 `green_partition_sms`。离线分析从 Nsight SQLite 校验各操作的 green context，`summary.json` 记录各 rank 的 `green_context_ids`。
+各 rank 的计时 JSON 记录本卡 compute capability 和总 SM 数、通信组最小 compute capability、模型选出的 `green_auto_ctas`，以及实际分配的 `green_partition_sms`。`green_relaxed_coscheduling` 表示是否放宽 CUDA 13.0 的协同调度约束。离线分析从 Nsight SQLite 校验各操作的 green context，`summary.json` 记录各 rank 的 `green_context_ids`。
 
 ### CUDA Graph
 

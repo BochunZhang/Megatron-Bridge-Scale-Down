@@ -18,7 +18,7 @@ void resolve_sm_counts(unsigned int partition_count, const int* requested_sms, u
   for (unsigned int i = 0; i < partition_count; ++i) {
     const int requested = requested_sms[i];
     if (requested < 0) {
-      // Negative counts carry the NCCL CTA limit. Round up to a CUDA SM group.
+      // Negative counts carry the selected NCCL CTA count. Round up to a CUDA SM group.
       const unsigned int minimum = -requested;
       partition_sms[i] = (minimum + granularity - 1) / granularity * granularity;
     } else {
@@ -29,11 +29,26 @@ void resolve_sm_counts(unsigned int partition_count, const int* requested_sms, u
 
 CUresult describe_legacy_partitions(const CUdevResource& full, unsigned int partition_count,
                                     const int* requested_sms, unsigned int* partition_sms,
-                                    CUdevResourceDesc* descriptors) {
+                                    CUdevResourceDesc* descriptors, bool* relaxed_coscheduling) {
   const unsigned int alignment = full.sm.smCoscheduledAlignment;
   if (alignment == 0) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
   const unsigned int minimum = std::max(full.sm.minSmPartitionSize, alignment);
-  const unsigned int group_sms = (minimum + alignment - 1) / alignment * alignment;
+  unsigned int group_sms = (minimum + alignment - 1) / alignment * alignment;
+  unsigned int flags = 0;
+  const bool needs_fine_groups = std::any_of(
+      requested_sms, requested_sms + partition_count,
+      [group_sms](int count) { return count % static_cast<int>(group_sms) != 0; });
+  if (needs_fine_groups) {
+    // Ask the driver for the smallest group with the cluster alignment relaxed.
+    flags = CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING;
+    CUdevResource smallest{};
+    unsigned int found = 1;
+    CUresult result = cuDevSmResourceSplitByCount(&smallest, &found, &full, nullptr, flags, 1);
+    if (result != CUDA_SUCCESS) return result;
+    if (found != 1 || smallest.sm.smCount == 0) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
+    group_sms = smallest.sm.smCount;
+    *relaxed_coscheduling = true;
+  }
   resolve_sm_counts(partition_count, requested_sms, group_sms, partition_sms);
   const bool use_remaining = partition_sms[partition_count - 1] == 0;
   const unsigned int reserved_count = partition_count - (use_remaining ? 1 : 0);
@@ -51,13 +66,13 @@ CUresult describe_legacy_partitions(const CUdevResource& full, unsigned int part
   }
 
   // Build each reserved partition from disjoint groups returned by one split.
-  // For example, AG=8 and RS=16 take one and two eight-SM groups respectively.
+  // For example, AG=4 and RS=6 take two and three two-SM groups respectively.
   const unsigned int groups_needed = reserved_sms / group_sms;
   unsigned int groups_found = groups_needed;
   std::vector<CUdevResource> groups(groups_needed);
   CUdevResource remaining{};
   CUresult result = cuDevSmResourceSplitByCount(groups.data(), &groups_found, &full,
-                                               use_remaining ? &remaining : nullptr, 0, group_sms);
+                                               use_remaining ? &remaining : nullptr, flags, group_sms);
   if (result != CUDA_SUCCESS) return result;
   if (groups_found != groups_needed) return CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION;
   for (const auto& group : groups) {
@@ -112,7 +127,7 @@ CUresult describe_explicit_partitions(SplitGroups split, const CUdevResource& fu
 
 CUresult describe_partitions(const CUdevResource& full, unsigned int partition_count,
                              const int* requested_sms, unsigned int* partition_sms,
-                             CUdevResourceDesc* descriptors) {
+                             CUdevResourceDesc* descriptors, bool* relaxed_coscheduling) {
 #if CUDA_VERSION >= 13010
   int driver_version = 0;
   CUresult result = cuDriverGetVersion(&driver_version);
@@ -130,14 +145,15 @@ CUresult describe_partitions(const CUdevResource& full, unsigned int partition_c
     }
   }
 #endif
-  return describe_legacy_partitions(full, partition_count, requested_sms, partition_sms, descriptors);
+  return describe_legacy_partitions(full, partition_count, requested_sms, partition_sms, descriptors,
+                                    relaxed_coscheduling);
 }
 }  // namespace
 
 extern "C" CUresult gb200_create_green_streams(
     int ordinal, unsigned int partition_count, const int* requested_sms,
     unsigned int stream_count, const unsigned int* stream_partitions, const int* priorities,
-    CUgreenCtx* contexts, CUstream* streams, unsigned int* actual_sms) {
+    CUgreenCtx* contexts, CUstream* streams, unsigned int* actual_sms, bool* relaxed_coscheduling) {
   if (partition_count == 0 || partition_count > kMaxPartitions) return CUDA_ERROR_INVALID_VALUE;
   CUdevice device;
   CUresult result = cuDeviceGet(&device, ordinal);
@@ -149,7 +165,8 @@ extern "C" CUresult gb200_create_green_streams(
 
   CUdevResourceDesc descriptors[kMaxPartitions]{};
   unsigned int partition_sms[kMaxPartitions]{};
-  result = describe_partitions(full, partition_count, requested_sms, partition_sms, descriptors);
+  *relaxed_coscheduling = false;
+  result = describe_partitions(full, partition_count, requested_sms, partition_sms, descriptors, relaxed_coscheduling);
   if (result != CUDA_SUCCESS) return result;
   unsigned int assigned_sms = 0;
   for (unsigned int i = 0; i < partition_count; ++i) {

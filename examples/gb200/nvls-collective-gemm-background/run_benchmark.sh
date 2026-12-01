@@ -17,8 +17,8 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --no-ag            Skip AllGather
   --no-rs            Skip ReduceScatter (combine with --no-ag for GEMM only)
-  --green-ag [SMS]   Reserve SMs for AllGather (bare flag: size from NCCL's CTA limit)
-  --green-rs [SMS]   Reserve SMs for ReduceScatter (bare flag: size from NCCL's CTA limit)
+  --green-ag [SMS]   Reserve SMs for AllGather (bare flag: size from NCCL's CTA model)
+  --green-rs [SMS]   Reserve SMs for ReduceScatter (bare flag: size from NCCL's CTA model)
                      GEMM runs keep these reservations even with --no-ag or --no-rs
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
