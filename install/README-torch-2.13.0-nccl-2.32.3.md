@@ -1,8 +1,10 @@
 # 用 NCCL 2.32.3 源码编译 torch 2.13.0 + torchvision 0.28.0
 
-[install-torch-2.13.0-nccl-2.32.3.sh](install-torch-2.13.0-nccl-2.32.3.sh) 使用主机架构对应的官方 cu13 wheel 编译选项，
+[install-torch-2.13.0-nccl-2.32.3-new.sh](install-torch-2.13.0-nccl-2.32.3-new.sh) 使用主机架构对应的官方 cu13 wheel 编译选项，
 从源码编 torch 2.13.0 和 torchvision 0.28.0，NCCL **动态链接**到
 [install-nccl-2.32.3.sh](install-nccl-2.32.3.sh) 的产物。两个脚本默认编译 `sm_100`（GB200）。H20 使用 `--arch sm_90`。
+
+原版 GB200 构建入口为 [install-torch-2.13.0-nccl-2.32.3.sh](install-torch-2.13.0-nccl-2.32.3.sh)。
 
 官方 torch 2.13.0 编译时用的是 NCCL 2.29.7（`nvidia-nccl-cu13==2.29.7`），运行时也加载这份。编完后 torch 的
 编译期和运行期 NCCL 都是 2.32.3，并且进程里只有这一份 `libnccl`。
@@ -94,7 +96,7 @@ python3.12 -m venv .venv/python3.12-torch2.13-nccl2.32.3
 source .venv/python3.12-torch2.13-nccl2.32.3/bin/activate
 
 # 3. 编 torch，装进当前 venv；再用当前 venv 编 torchvision 并安装；最后跑检查
-bash install/install-torch-2.13.0-nccl-2.32.3.sh 2>&1 | tee .tmp/install-torch-nccl-2.32.3.log
+bash install/install-torch-2.13.0-nccl-2.32.3-new.sh 2>&1 | tee .tmp/install-torch-nccl-2.32.3.log
 ```
 
 第 3 步里两个包用的 Python 环境不同：
@@ -122,7 +124,7 @@ bash install/install-torch-2.13.0-nccl-2.32.3.sh 2>&1 | tee .tmp/install-torch-n
 
 ```bash
 bash install/install-nccl-2.32.3.sh --arch sm_90
-bash install/install-torch-2.13.0-nccl-2.32.3.sh --arch sm_90
+bash install/install-torch-2.13.0-nccl-2.32.3-new.sh --arch sm_90
 ```
 
 NCCL 构建到 `nccl/nccl-2.32.3/build-sm_90`，PyTorch 默认链接此处的 `libnccl.so`。Linux `x86_64` 的 PyTorch 构建产物和日志
@@ -173,7 +175,7 @@ torchvision 的 `setup.py` 编译时按下面的方式查找图像编解码库�
 安装命令见上面的[安装依赖](#安装依赖)。依赖装好后，torch 不用重编，只重编 torchvision：
 
 ```bash
-bash install/install-torch-2.13.0-nccl-2.32.3.sh --skip-torch-build
+bash install/install-torch-2.13.0-nccl-2.32.3-new.sh --skip-torch-build
 ```
 
 脚本编 torchvision 时会保留 `TORCHVISION_INCLUDE` / `TORCHVISION_LIBRARY`。注意：编出来的 torchvision **动态链接**这些库，
@@ -196,7 +198,7 @@ python3.12 -m venv .venv/another-env && source .venv/another-env/bin/activate
 W=.tmp/wheels/torch-2.13.0-nccl-2.32.3
 # UV_NO_CONFIG=1 必须加：见下面“注意事项”第一条
 UV_NO_CONFIG=1 uv pip install $W/torch-2.13.0+cu130-*.whl $W/torchvision-0.28.0+cu130-*.whl
-bash install/install-torch-2.13.0-nccl-2.32.3.sh --check-only
+bash install/install-torch-2.13.0-nccl-2.32.3-new.sh --check-only
 ```
 
 ## 注意事项
