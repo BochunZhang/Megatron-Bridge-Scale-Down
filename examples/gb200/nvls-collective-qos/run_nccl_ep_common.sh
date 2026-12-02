@@ -6,6 +6,7 @@ set -euo pipefail
 
 nccl_ep_version="$1"
 shift
+launcher_args=("$@")
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 reference_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
@@ -21,6 +22,10 @@ copy_engine=false
 tma_ag=false
 green_ag=0
 green_rs=0
+case_names=(moe-only ag-dispatch ag-combine rs-dispatch rs-combine ag-rs-dispatch ag-rs-combine)
+case_id=
+log_dir=
+suite=false
 output_dir=
 nccl_lib="${NCCL_LIB:-}"
 nccl_ep_home=
@@ -32,6 +37,7 @@ usage() {
     cat <<'USAGE'
        [--gpus N] [--nnodes N] [--node-rank N] [--master-addr ADDR] [--master-port PORT]
        [--copy-engine | --tma-ag] [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
+       [--suite] [--case-id NN] [--log-dir DIR]
        [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone and with AG, RS, or AG+RS at dispatch or
@@ -44,9 +50,15 @@ The default is 1024 MiB each for full AG output and RS input per GPU and
 CTA model. An explicit SM count selects a fixed partition.
 AG uses AllGather_STMC by default. --copy-engine selects multicast Copy Engine
 AG and supports --green-rs. --tma-ag selects AllGather_TmaSTMC.
+--suite runs all numbered cases as separate jobs. --case-id selects one case.
+--log-dir sets the common parent of the case output directories.
 Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
 Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
 USAGE
+    local index
+    for index in "${!case_names[@]}"; do
+        printf '  %02d  %s\n' "$((index + 1))" "${case_names[$index]}"
+    done
     printf 'This launcher requires NCCL-EP %s.\n' "$nccl_ep_version"
 }
 
@@ -54,6 +66,7 @@ die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while (( $# )); do
     case "$1" in
+        --suite) suite=true; shift;;
         --copy-engine) copy_engine=true; shift;;
         --tma-ag) tma_ag=true; shift;;
         --green-ag|--green-rs)
@@ -82,11 +95,24 @@ while (( $# )); do
                 --output-dir) output_dir="$2";;
             esac
             shift 2;;
+        --case-id|--log-dir)
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            if [[ "$1" == --case-id ]]; then case_id="$2"; else log_dir="$2"; fi
+            shift 2;;
         --dry-run) dry_run=true; shift;;
         -h|--help) usage; exit 0;;
         *) die "Unknown argument: $1";;
     esac
 done
+case_stem=
+if [[ -n "$case_id" ]]; then
+    [[ "$case_id" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
+    (( 10#$case_id >= 1 && 10#$case_id <= ${#case_names[@]} )) || die "--case-id must be between 01 and 07"
+    case_name="${case_names[$((10#$case_id - 1))]}"
+    case_stem="$case_id-$case_name-nccl-ep-$nccl_ep_version"
+elif $suite && [[ -n "$output_dir" ]]; then
+    die "Use --log-dir for the parent of all --suite outputs"
+fi
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
 ! $copy_engine || ! $tma_ag || die "--copy-engine and --tma-ag are mutually exclusive"
@@ -109,6 +135,9 @@ if (( nnodes > 1 )); then
     [[ -n "$master_addr" && "$master_addr" != localhost && "$master_addr" != 127.* && "$master_addr" != ::1 ]] \
         || die "multi-host runs need a reachable --master-addr, MASTER_ADDR or DLC_MASTER_ADDR"
     [[ "$master_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port <= 65535 )) || die "--master-port must be in 1..65535"
+    if $suite && [[ -z "$case_id" ]]; then
+        (( master_port + ${#case_names[@]} - 1 <= 65535 )) || die "--master-port leaves too few ports for the suite"
+    fi
     rendezvous=(--nnodes="$nnodes" --node-rank="$node_rank" --master-addr="$master_addr" --master-port="$master_port")
 fi
 node_rank="${node_rank:-0}"
@@ -157,6 +186,8 @@ fi
 green_tag=
 if [[ "$green_ag" != 0 ]]; then green_tag+="-green-ag$green_ag"; fi
 if [[ "$green_rs" != 0 ]]; then green_tag+="-green-rs$green_rs"; fi
+gpu_tag=
+if (( total_gpus != 4 )); then gpu_tag="-gpu$total_gpus"; fi
 if [[ -z "$output_dir" ]]; then
     run_time="${RUN_TIME:-}"
     if [[ -z "$run_time" ]] && (( nnodes > 1 )) && ! $dry_run; then
@@ -171,15 +202,34 @@ if [[ -z "$output_dir" ]]; then
             printf '%s\n' "$RUN_TIME"
         )"
     fi
-    gpu_tag=
-    if (( total_gpus != 4 )); then gpu_tag="-gpu$total_gpus"; fi
-    output_dir="$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$transport_tag$green_tag$gpu_tag-${run_time:-$(date +%y%m%d-%H%M%S)}"
+    run_time="${run_time:-$(date +%y%m%d-%H%M%S)}"
+    if $suite && [[ -z "$case_id" ]]; then
+        # Share the suite timestamp across children and use a fresh rendezvous port for each case.
+        export RUN_TIME="$run_time"
+        port="$master_port"
+        for index in "${!case_names[@]}"; do
+            printf -v child_id '%02d' "$((index + 1))"
+            "$BASH" "$script_dir/run_nccl_ep_common.sh" "$nccl_ep_version" "${launcher_args[@]}" \
+                --case-id "$child_id" --master-port "$port"
+            if (( nnodes > 1 )); then port=$((port + 1)); fi
+        done
+        exit 0
+    fi
+    if [[ -n "$case_id" ]]; then
+        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-suite}"
+    else
+        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version}"
+    fi
+    output_dir="$log_dir/${case_stem:+$case_stem-}$profile-${size_mib}MiB$transport_tag$green_tag$gpu_tag-$run_time"
 fi
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
+node_tag=
 if (( nnodes > 1 )); then
     output_dir="$output_dir/node$node_rank"
+    if [[ -n "$case_id" ]]; then node_tag="-node$node_rank"; fi
 fi
-report_prefix="$output_dir/ag-rs-nccl-ep-${nccl_ep_version}-all-cases-${size_mib}MiB-${rounds}rounds${transport_tag}${green_tag}"
+report_stem="${case_stem:-ag-rs-nccl-ep-${nccl_ep_version}-all-cases}"
+report_prefix="$output_dir/$report_stem-${size_mib}MiB-${rounds}rounds$transport_tag$green_tag${case_stem:+$gpu_tag}$node_tag"
 
 worker=(
     env -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
@@ -201,6 +251,9 @@ benchmark=(
     "$script_dir/benchmark_ag_nccl_ep.py" --nccl-ep-version "$nccl_ep_version"
     --output-dir "$output_dir" --gpus "$total_gpus" --size-mib "$size_mib" --rounds "$rounds"
 )
+if [[ -n "$case_id" ]]; then
+    benchmark+=(--case-id "$case_id" --case "$case_name")
+fi
 if $copy_engine; then
     worker+=("NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=$((size_mib * 1048576 / total_gpus))" NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1)
     benchmark+=(--copy-engine)
@@ -256,6 +309,7 @@ show_commands() {
     printf '\n'
 }
 
+if [[ -n "$case_id" ]]; then printf '%s -> %s\n' "$case_stem" "$output_dir" >&2; fi
 if $dry_run; then
     show_commands
     exit 0

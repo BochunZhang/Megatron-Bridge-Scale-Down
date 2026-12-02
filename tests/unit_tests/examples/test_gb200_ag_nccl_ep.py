@@ -15,6 +15,15 @@ GB200_EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "gb200"
 QOS = GB200_EXAMPLES / "nvls-collective-qos"
 LAUNCHERS = (("0.2.0", QOS / "run_gb200_nccl_ep_v2.sh"), ("0.3.0", QOS / "run_gb200_nccl_ep_v3.sh"))
 BENCHMARK = QOS / "benchmark_ag_nccl_ep.py"
+NUMBERED_CASES = (
+    "moe-only",
+    "ag-dispatch",
+    "ag-combine",
+    "rs-dispatch",
+    "rs-combine",
+    "ag-rs-dispatch",
+    "ag-rs-combine",
+)
 
 
 @pytest.mark.unit
@@ -180,6 +189,92 @@ def test_ag_nccl_ep_launcher_uses_four_ranks_per_host(
     node_output = output / "node7"
     assert args[args.index("--output-dir") + 1] == str(node_output)
     assert f"--output={node_output}/ag-rs-nccl-ep-{version}-all-cases-1024MiB-10rounds" in args
+
+
+@pytest.mark.unit
+def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("NCCL_LIB", "")
+    monkeypatch.setenv("RUN_TIME", "261202-123456")
+    root = tmp_path / "suite results"
+    result = subprocess.run(
+        [
+            "bash",
+            str(LAUNCHERS[0][1]),
+            "--suite",
+            "--copy-engine",
+            "--gpus",
+            "32",
+            "--nnodes",
+            "8",
+            "--node-rank",
+            "7",
+            "--master-addr",
+            "node0.example",
+            "--master-port",
+            "29700",
+            "--log-dir",
+            str(root),
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    commands = [shlex.split(line) for line in result.stdout.splitlines()]
+    assert not root.exists()
+    for index, (case, command) in enumerate(zip(NUMBERED_CASES, commands, strict=True)):
+        case_id = f"{index + 1:02d}"
+        stem = f"{case_id}-{case}-nccl-ep-0.2.0"
+        output = root / f"{stem}-nsys-1024MiB-copy-engine-gpu32-261202-123456" / "node7"
+        assert command[command.index("--case-id") + 1] == case_id
+        assert command[command.index("--case") + 1] == case
+        assert command[command.index("--output-dir") + 1] == str(output)
+        assert f"--output={output}/{stem}-1024MiB-10rounds-copy-engine-gpu32-node7" in command
+        assert {"--copy-engine", "--nproc-per-node=4", "--nnodes=8", f"--master-port={29700 + index}"} <= set(command)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
+def test_nccl_ep_case_id_selects_one_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("NCCL_LIB", "")
+    monkeypatch.setenv("RUN_TIME", "261202-123456")
+    root = tmp_path / "single case"
+    result = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--case-id",
+            "06",
+            "--gpus",
+            "4",
+            "--nnodes",
+            "1",
+            "--node-rank",
+            "0",
+            "--profile",
+            "none",
+            "--tma-ag",
+            "--log-dir",
+            str(root),
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (command,) = map(shlex.split, result.stdout.splitlines())
+    assert not root.exists()
+    assert command[command.index("--case-id") + 1] == "06"
+    assert command[command.index("--case") + 1] == "ag-rs-dispatch"
+    assert command[command.index("--output-dir") + 1] == str(
+        root / f"06-ag-rs-dispatch-nccl-ep-{version}-none-1024MiB-tma-ag-261202-123456"
+    )
 
 
 @pytest.mark.unit

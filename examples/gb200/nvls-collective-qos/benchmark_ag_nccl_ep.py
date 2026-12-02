@@ -215,17 +215,18 @@ def _event_overlap_ms(sample: dict[str, float], *operations: str) -> float:
 
 
 def _summary(rank_timings: list[dict[str, list[dict[str, float]]]], rounds: int) -> dict[str, object]:
+    cases = rank_timings[0]
     medians = {
         case: {
             f"{operation}_ms": median(
                 max(rank[case][i][f"{operation}_ms"] for rank in rank_timings) for i in range(rounds)
             )
-            for operation in (*operations, "makespan")
+            for operation in (*OPERATIONS[case], "makespan")
         }
-        for case, operations in OPERATIONS.items()
+        for case in cases
     }
     comparisons = {}
-    for case in OPERATIONS:
+    for case in cases:
         if case == "moe-only":
             continue
         phase = case.rsplit("-", 1)[1]
@@ -260,6 +261,10 @@ def _benchmark(
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
+    cases = tuple(OPERATIONS)
+    if args.case is not None:
+        cases = ("moe-only",) if args.case == "moe-only" else ("moe-only", args.case)
+    collective_names = tuple(name for name in ("ag", "rs") if any(name in OPERATIONS[case] for case in cases))
     nccl = _loaded_nccl()
     library = Path(nccl._name).resolve()
     if args.nccl_lib is not None and library != args.nccl_lib.resolve():
@@ -274,7 +279,8 @@ def _benchmark(
     size_bytes = args.size_mib * 2**20
     shard_bytes = size_bytes // world_size
     ag_kernel = TMA_AG_KERNEL if args.tma_ag else AG_KERNEL
-    if args.copy_engine or args.tma_ag:
+    ag_transport = "ce-multicast" if args.copy_engine else ("tma-stmc" if args.tma_ag else "stmc")
+    if "ag" in collective_names and (args.copy_engine or args.tma_ag):
         _check_nccl_env(shard_bytes if args.copy_engine else None, ag_kernel=ag_kernel)
     green_streams = {}
     partition_sms = {}
@@ -322,11 +328,11 @@ def _benchmark(
             cta_count=auto_ctas.get(name),
             relaxed_coscheduling=relaxed_coscheduling,
         )
-        for name in ("ag", "rs")
+        for name in collective_names
     }
     nccl_log = None
     start_offset = 0
-    if rank == 0:
+    if rank == 0 and collectives:
         # The EP bootstrap can log Ring collectives before the registered AG and RS launches.
         nccl_log = nccl_debug_path(os.environ["NCCL_DEBUG_FILE"], hostname=socket.gethostname(), pid=os.getpid())
         start_offset = nccl_log.stat().st_size if nccl_log.exists() else 0
@@ -336,13 +342,14 @@ def _benchmark(
         collective.validate()
     routing_error: list[str | None] = [None]
     if nccl_log is not None:
+        routes = {
+            "ag": ("AllGather", COPY_ENGINE_NVLS_SYNC if args.copy_engine else f"Symmetric/{ag_kernel}"),
+            "rs": ("ReduceScatter", f"Symmetric/{RS_KERNEL}"),
+        }
         try:
             _validate_nccl_routing(
                 nccl_log,
-                expected={
-                    "AllGather": COPY_ENGINE_NVLS_SYNC if args.copy_engine else f"Symmetric/{ag_kernel}",
-                    "ReduceScatter": f"Symmetric/{RS_KERNEL}",
-                },
+                expected=dict(routes[name] for name in collectives),
                 shard_bytes=shard_bytes,
                 start_offset=start_offset,
             )
@@ -361,7 +368,7 @@ def _benchmark(
 
     gate = LaunchGate(timeout_s=30.0)
     cleanup.callback(gate.close)
-    for case in OPERATIONS:
+    for case in cases:
         for _ in range(WARMUP_ROUNDS):
             _run_round(collectives, moe, control, case=case, round_index=-1, gate=gate)
         moe.validate()
@@ -370,7 +377,6 @@ def _benchmark(
         collective.validate()
     dist.barrier()
 
-    cases = tuple(OPERATIONS)
     samples: dict[str, list[dict[str, float]]] = {case: [] for case in cases}
     capture_owner = args.profile and device.index == 0
     if capture_owner:
@@ -386,6 +392,8 @@ def _benchmark(
             torch.cuda.profiler.stop()
 
     metadata = {
+        "case_id": args.case_id,
+        "case": args.case or "all-cases",
         "world_size": world_size,
         "nnodes": world_size // local_world_size,
         "gpus_per_host": local_world_size,
@@ -395,11 +403,11 @@ def _benchmark(
         "hidden_size": HIDDEN_SIZE,
         "ffn_hidden_size": FFN_HIDDEN_SIZE,
         "seed": SEED,
-        "ag_output_bytes_per_gpu": size_bytes,
-        "rs_input_bytes_per_gpu": size_bytes,
-        "ag_kernel": None if args.copy_engine else ag_kernel,
-        "ag_transport": "ce-multicast" if args.copy_engine else ("tma-stmc" if args.tma_ag else "stmc"),
-        "rs_kernel": RS_KERNEL,
+        "ag_output_bytes_per_gpu": size_bytes if "ag" in collectives else 0,
+        "rs_input_bytes_per_gpu": size_bytes if "rs" in collectives else 0,
+        "ag_kernel": ag_kernel if "ag" in collectives and not args.copy_engine else None,
+        "ag_transport": ag_transport if "ag" in collectives else None,
+        "rs_kernel": RS_KERNEL if "rs" in collectives else None,
         "profiled": args.profile,
         "nccl_library": str(library),
         "nccl_version_code": version.value,
@@ -442,6 +450,8 @@ def main() -> None:
     parser.add_argument("--gpus", type=int, help="Verify the total number of ranks launched by torchrun")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument("--case", choices=tuple(OPERATIONS), help="Measure one case and its paired MoE-only control")
+    parser.add_argument("--case-id", help="Case number assigned by the launcher")
     parser.add_argument("--nccl-lib", type=Path)
     parser.add_argument("--nccl-ep-version", choices=EP_VERSIONS, required=True)
     parser.add_argument("--nccl-ep-home", type=Path)
@@ -470,7 +480,8 @@ def main() -> None:
         world_size = dist.get_world_size()
         if world_size < 3:
             raise RuntimeError("NCCL multicast collectives require at least three GPUs")
-        if (args.copy_engine or args.tma_ag) and min_compute_capability < (10, 0):
+        measures_ag = args.case is None or "ag" in OPERATIONS[args.case]
+        if measures_ag and (args.copy_engine or args.tma_ag) and min_compute_capability < (10, 0):
             flag = "--copy-engine" if args.copy_engine else "--tma-ag"
             raise RuntimeError(f"{flag} requires compute capability 10.0 or newer on every rank")
         if (args.size_mib * 2**20) % (2 * world_size) != 0:
