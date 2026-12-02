@@ -301,11 +301,13 @@ def _uses_rs_tma_store(path: Path | None) -> bool:
         return any(banner in line for line in log)
 
 
-def _validate_nccl_routing(path: Path, *, expected: dict[str, str], shard_bytes: int) -> None:
+def _validate_nccl_routing(path: Path, *, expected: dict[str, str], shard_bytes: int, start_offset: int = 0) -> None:
     seen: dict[str, set[tuple[str, int]]] = {func: set() for func in expected}
     tma_ag = expected.get("AllGather") == f"Symmetric/{TMA_AG_KERNEL}"
-    with path.open(encoding="utf-8", errors="replace") as log:
-        for line in log:
+    with path.open("rb") as log:
+        log.seek(start_offset)
+        for raw_line in log:
+            line = raw_line.decode("utf-8", errors="replace")
             if tma_ag and "kernel will not exercise TMA paths" in line:
                 raise RuntimeError(f"NCCL reported that AllGather cannot use TMA in {path}")
             launch = parse_tuning_line(line)

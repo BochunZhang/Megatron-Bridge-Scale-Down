@@ -36,6 +36,7 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
     args = shlex.split(result.stdout)
     assert not output.exists()
     assert args[:3] == ["env", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES=4,5,6,7"]
+    assert "NCCL_ALGO=AllGather:Ring;ReduceScatter:Ring" in args
     assert "NCCL_SYM_KERNEL=allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC" in args
     assert "NCCL_SYM_TMA_ENABLE=0" in args
     assert "--nproc-per-node=4" in args

@@ -170,6 +170,25 @@ def test_tma_measurement_checks_nccl_version_and_routing(benchmark, tmp_path):
 
 
 @pytest.mark.unit
+def test_nccl_routing_checks_measured_launches_after_ep_bootstrap(benchmark, tmp_path):
+    path = tmp_path / "nccl.log"
+    path.write_text("NCCL INFO AllGather: 256 Bytes -> Algo Ring proto Simple\n", encoding="utf-8")
+    start_offset = path.stat().st_size
+    with path.open("a", encoding="utf-8") as log:
+        log.write(
+            "NCCL INFO AllGather [Symmetric]: 262144 Bytes -> Kernel AllGather_STMC\n"
+            "NCCL INFO ReduceScatter [Symmetric]: 262144 Bytes -> Kernel ReduceScatter_LDMC\n"
+        )
+    expected = {"AllGather": "Symmetric/AllGather_STMC", "ReduceScatter": "Symmetric/ReduceScatter_LDMC"}
+    benchmark._validate_nccl_routing(path, expected=expected, shard_bytes=262144, start_offset=start_offset)
+
+    with path.open("a", encoding="utf-8") as log:
+        log.write("NCCL INFO AllGather: 262144 Bytes -> Algo Ring proto Simple\n")
+    with pytest.raises(RuntimeError, match="Ring/Simple"):
+        benchmark._validate_nccl_routing(path, expected=expected, shard_bytes=262144, start_offset=start_offset)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph):
     spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")

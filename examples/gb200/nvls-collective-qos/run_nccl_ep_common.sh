@@ -81,11 +81,13 @@ IFS=, read -r -a devices <<< "$visible_devices"
 (( ${#devices[@]} >= 4 )) || die "Four CUDA-visible GPUs are required"
 visible="$(IFS=,; printf '%s' "${devices[*]:0:4}")"
 worker=(
-    env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
+    env -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
     -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_MIN_NCHANNELS -u NCCL_MAX_NCHANNELS -u NCCL_NCHANNELS
     CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
     TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_SPLIT_SHARE_RESOURCES=0 NCCL_LAUNCH_ORDER_IMPLICIT=1
     NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
+    # Match Bridge's fallback for collectives with unregistered buffers during NCCL-EP bootstrap.
+    'NCCL_ALGO=AllGather:Ring;ReduceScatter:Ring'
     NCCL_SYM_CE_THRESHOLD=9223372036854775807 'NCCL_SYM_KERNEL=allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
     NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING "NCCL_DEBUG_FILE=$output_dir/nccl-%h-%p.log"

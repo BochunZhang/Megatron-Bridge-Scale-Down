@@ -294,6 +294,14 @@ def _benchmark(
             cleanup=cleanup,
         )
         logger.info("Rank %d Green Context SM partitions %s", rank, partition_sms)
+
+    moe_stream = green_streams.get("moe")
+    if moe_stream is None:
+        moe_stream = torch.cuda.Stream(device=device, priority=low_priority)
+    moe = _MoELayer(device, stream=moe_stream, cleanup=cleanup)
+    ep_library, ep_version = require_loaded_nccl_ep(args.nccl_ep_version, home=nccl_ep_home)
+    logger.info("Rank %d loaded NCCL-EP %s from %s", rank, ep_version, ep_library)
+
     collectives = {
         name: _SymmetricCollective(
             nccl,
@@ -308,26 +316,31 @@ def _benchmark(
         )
         for name in COLLECTIVES
     }
+    nccl_log = None
+    start_offset = 0
+    if rank == 0:
+        # The EP bootstrap can log Ring collectives before the registered AG and RS launches.
+        nccl_log = nccl_debug_path(os.environ["NCCL_DEBUG_FILE"], hostname=socket.gethostname(), pid=os.getpid())
+        start_offset = nccl_log.stat().st_size if nccl_log.exists() else 0
     for collective in collectives.values():
         collective.launch()
         collective.stream.synchronize()
         collective.validate()
-    if rank == 0:
-        # Verify both registered paths before adding the EP communicator to the log.
-        nccl_log = nccl_debug_path(os.environ["NCCL_DEBUG_FILE"], hostname=socket.gethostname(), pid=os.getpid())
-        _validate_nccl_routing(
-            nccl_log,
-            expected={function: f"Symmetric/{kernel}" for function, kernel in COLLECTIVES.values()},
-            shard_bytes=size_bytes // WORLD_SIZE,
-        )
-    dist.barrier()
+    routing_error: list[str | None] = [None]
+    if nccl_log is not None:
+        try:
+            _validate_nccl_routing(
+                nccl_log,
+                expected={function: f"Symmetric/{kernel}" for function, kernel in COLLECTIVES.values()},
+                shard_bytes=size_bytes // WORLD_SIZE,
+                start_offset=start_offset,
+            )
+        except (OSError, RuntimeError) as error:
+            routing_error[0] = str(error)
+    dist.broadcast_object_list(routing_error, src=0)
+    if routing_error[0] is not None:
+        raise RuntimeError(routing_error[0])
 
-    moe_stream = green_streams.get("moe")
-    if moe_stream is None:
-        moe_stream = torch.cuda.Stream(device=device, priority=low_priority)
-    moe = _MoELayer(device, stream=moe_stream, cleanup=cleanup)
-    ep_library, ep_version = require_loaded_nccl_ep(args.nccl_ep_version, home=nccl_ep_home)
-    logger.info("Rank %d loaded NCCL-EP %s from %s", rank, ep_version, ep_library)
     control = torch.cuda.Stream(device=device)
     torch.cuda.synchronize(device)
     _run_round(collectives, moe, control, case="moe-only", round_index=-1)

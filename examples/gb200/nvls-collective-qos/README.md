@@ -8,7 +8,7 @@
 | `ag-dispatch`、`rs-dispatch`、`ag-rs-dispatch` | AG、RS 或 AG+RS 与 dispatch |
 | `ag-combine`、`rs-combine`、`ag-rs-combine` | 专家计算结束后，AG、RS 或 AG+RS 与 combine |
 
-AG 和 RS 各使用独立 communicator、对称窗口和高优先级流，分别固定为 `AllGather_STMC` 和 `ReduceScatter_LDMC`。NCCL-EP 使用第三个 communicator 和普通优先级流。
+NCCL-EP 先在独立 communicator 上完成初始化，使用普通优先级流。启动器为初始化中使用未注册缓冲区的普通 collective 保留 Ring 回退。随后 AG 和 RS 各创建独立 communicator、注册对称窗口并使用高优先级流。计时前校验测量用的 AG 和 RS 分别命中 `AllGather_STMC` 和 `ReduceScatter_LDMC`。
 
 ## 运行与版本选择
 
