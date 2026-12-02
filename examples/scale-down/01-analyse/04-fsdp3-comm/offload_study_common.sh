@@ -78,7 +78,7 @@ while (( $# )); do
                                 fail "$1 requires at least 3 GPUs for symmetric multicast";;
                         05_cp_adaptive_pause.sh)
                             [[ "$2" =~ ^(4|8|16|32|64)$ ]] || fail "$1 must be one of 4, 8, 16, 32, 64";;
-                        01-fsdp3-nccl-ep.sh|02-fsdp3-tp-4.sh)
+                        01-fsdp3-nccl-ep.sh|02-fsdp3-tp4.sh)
                             [[ "$2" =~ ^[1-9][0-9]?$ ]] && (( $2 % 4 == 0 && $2 <= 72 )) ||
                                 fail "$1 must be a multiple of four GPUs within one NVL72 domain";;
                         *) fail "$1 applies to the adaptive pause and QoS studies";;

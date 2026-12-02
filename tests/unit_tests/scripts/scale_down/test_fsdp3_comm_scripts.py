@@ -22,7 +22,7 @@ FSDP_STUDY = EXAMPLE / "01-baseline/03_fsdp3.sh"
 DDP_CP_TP_STUDY = EXAMPLE / "02-comm-overlap/02_ddp_cp_tp.sh"
 CP_ADAPTIVE_PAUSE_STUDY = EXAMPLE / "05-nccl/05_cp_adaptive_pause.sh"
 QOS_NCCL_EP = EXAMPLE / "06-qos/01-fsdp3-nccl-ep.sh"
-QOS_TP4 = EXAMPLE / "96-qos/02-fsdp3-tp-4.sh"
+QOS_TP4 = EXAMPLE / "06-qos/02-fsdp3-tp4.sh"
 TFLOPS = EXAMPLE.parent / "05-tflops/benchmark_tflops.sh"
 RUN_DATE = "261031-120000"
 

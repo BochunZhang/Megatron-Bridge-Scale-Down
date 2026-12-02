@@ -332,7 +332,7 @@ bash examples/scale-down/01-analyse/04-fsdp3-comm/run_pretrain_fsdp3.sh \
 | 脚本 | 默认拓扑和负载 |
 | --- | --- |
 | [06-qos/01-fsdp3-nccl-ep.sh](06-qos/01-fsdp3-nccl-ep.sh) | 4 卡，Qwen3.8-2.4T 裁剪到 4 层和 64 experts，EP=4，seq=4096 |
-| [96-qos/02-fsdp3-tp-4.sh](96-qos/02-fsdp3-tp-4.sh) | 16 卡，Qwen3.5-27B 裁剪到 8 层，TP=4，FSDP 组大小为 4，seq=16384 |
+| [06-qos/02-fsdp3-tp4.sh](06-qos/02-fsdp3-tp4.sh) | 16 卡，Qwen3.5-27B 裁剪到 8 层，TP=4，FSDP 组大小为 4，seq=16384 |
 
 两个脚本都使用 BF16、full attention、MBS=1 和每步 4 个 microbatch。TP overlap 关闭。FSDP3 的参数 AG 和梯度 RS 共用 communicator。三档依次使用 Ring、`AllGather_ST` / `ReduceScatter_LD`、`AllGather_STMC` / `ReduceScatter_LDMC`。两档 symmetric 在注册窗口前使用 Ring。Nsight Systems 采集第 8 步，用 FSDP AG/RS 的 NVTX 区间核对实际内核。
 
