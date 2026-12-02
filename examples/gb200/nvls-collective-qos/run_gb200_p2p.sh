@@ -104,6 +104,7 @@ fi
 
 for mode in "${workloads[@]}"; do
     case_dir="$output_dir/$mode"
+    report_prefix="$case_dir/p2p-${mode}-ag-rs-${size_mib}MiB-${p2p_size_mib}MiB-per-peer-${rounds}rounds${green_tag}"
     read_enable=0
     if [[ "$mode" == pull ]]; then read_enable=1; fi
     worker=(
@@ -137,7 +138,7 @@ for mode in "${workloads[@]}"; do
             "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
             --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$reference_dir/gb200-hbm-nvlink.config"
             --gpu-metrics-frequency=20000 --capture-range=cudaProfilerApi --capture-range-end=stop
-            --output="$case_dir/trace" "${command[@]}" --profile
+            --output="$report_prefix" "${command[@]}" --profile
         )
     fi
     command=(env CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$visible" "${command[@]}")
@@ -151,5 +152,5 @@ for mode in "${workloads[@]}"; do
     { printf '%q ' "${command[@]}"; printf '\n'; } >"$case_dir/command.txt"
     "${command[@]}" 2>&1 | tee "$case_dir/benchmark.log"
     [[ -s "$case_dir/summary.json" ]] || die "Missing timing summary for $mode"
-    [[ "$profile" != nsys || -s "$case_dir/trace.nsys-rep" ]] || die "Missing Nsight Systems report for $mode"
+    [[ "$profile" != nsys || -s "${report_prefix}.nsys-rep" ]] || die "Missing Nsight Systems report at ${report_prefix}.nsys-rep"
 done

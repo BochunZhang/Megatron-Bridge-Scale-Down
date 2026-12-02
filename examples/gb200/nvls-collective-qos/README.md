@@ -35,9 +35,11 @@ Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 too
 
 ## 结果
 
-每组默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。结果默认写入 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`，可用 `--output-dir` 指定。
+每次启动跑全部 7 个用例，每轮每个用例计时一次，并轮换用例顺序。默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。结果默认写入 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`，可用 `--output-dir` 指定。
 
-`summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。以 `--profile none` 比较耗时，用 `trace.nsys-rep` 的 `nvls-moe/…/ag`、`rs`、`dispatch`、`experts` 和 `combine` 区间核对 kernel 的执行 context 和重叠。
+`summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。
+
+以 `--profile none` 比较耗时。`--profile nsys` 将本次全部用例采集到一份报告，文件名形如 `ag-rs-nccl-ep-0.2.0-all-cases-1024MiB-10rounds.nsys-rep`。启用 Green Context 时，名称还会带上分区选项。按 `nvls-moe/<case>/<rank>/<round>/<op>` 的 NVTX 区间核对各用例的 kernel 和重叠。
 
 ## 4 卡 AG、RS 与 P2P push/pull
 
@@ -53,4 +55,4 @@ bash "$p2p" --profile nsys --workload pull --green-ag --green-rs
 
 `--green-ag` 和 `--green-rs` 用当前负载在未分区的 NCCL 2.32.3 上预跑，以 TUNING 日志里**实际 launch** 的 `nchannels` 为 CTA 数，再按驱动粒度划分 SM。4 卡 GB200、1024 MiB 的 GEMM 背景参考运行记录了 AG 4 CTA、RS 6 CTA。新脚本在分区后和计时后都核对实际 CTA 数，记录 `unpartitioned_collective_ctas`、`collective_ctas` 和 `green_partition_sms`。P2P 使用剩余 SM，所有单跑和并发用例保留相同分区。[参考基准](../nvls-collective-gemm-background/README.md#green-context-通信隔离)
 
-结果写入 `results/gb200/nvls-collective-qos/p2p/` 下对应运行的 `push/` 和 `pull/`。`summary.json` 的慢速比用同 rank、同轮的样本配对，AG+RS+P2P 要求三个 CUDA event 区间相交。使用 `--profile none` 的时间比较性能，用 `--profile nsys` 的 trace 核对 kernel 重叠、分区和 NVLink 计数。
+结果写入 `results/gb200/nvls-collective-qos/p2p/` 下对应运行的 `push/` 和 `pull/`。`summary.json` 的慢速比用同 rank、同轮的样本配对，AG+RS+P2P 要求三个 CUDA event 区间相交。使用 `--profile none` 的时间比较性能。`--profile nsys` 的报告名带有方向，形如 `p2p-pull-ag-rs-1024MiB-64MiB-per-peer-10rounds.nsys-rep`，用于核对 kernel 重叠、分区和 NVLink 计数。

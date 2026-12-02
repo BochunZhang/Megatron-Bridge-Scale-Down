@@ -74,6 +74,7 @@ if [[ "$green_ag" != 0 ]]; then green_tag+="-green-ag$green_ag"; fi
 if [[ "$green_rs" != 0 ]]; then green_tag+="-green-rs$green_rs"; fi
 output_dir="${output_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$green_tag-$(date +%y%m%d-%H%M%S)}"
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
+report_prefix="$output_dir/ag-rs-nccl-ep-${nccl_ep_version}-all-cases-${size_mib}MiB-${rounds}rounds${green_tag}"
 
 visible_devices="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
 [[ -n "$visible_devices" ]] || die "Four CUDA-visible GPUs are required"
@@ -128,7 +129,7 @@ if [[ "$profile" == nsys ]]; then
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
         --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$reference_dir/gb200-hbm-nvlink.config"
         --gpu-metrics-frequency=20000 --capture-range=cudaProfilerApi --capture-range-end=stop
-        --output="$output_dir/trace" "${command[@]}" --profile
+        --output="$report_prefix" "${command[@]}" --profile
     )
 fi
 command=(env CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$visible" "${command[@]}")
@@ -158,4 +159,4 @@ if [[ -n "$green_tag" ]]; then
 fi
 "${command[@]}" 2>&1 | tee "$output_dir/benchmark.log"
 [[ -s "$output_dir/summary.json" ]] || die "Missing timing summary"
-[[ "$profile" != nsys || -s "$output_dir/trace.nsys-rep" ]] || die "Missing Nsight Systems report"
+[[ "$profile" != nsys || -s "${report_prefix}.nsys-rep" ]] || die "Missing Nsight Systems report at ${report_prefix}.nsys-rep"

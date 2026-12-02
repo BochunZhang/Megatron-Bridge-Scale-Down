@@ -13,16 +13,20 @@ QOS = GB200 / "nvls-collective-qos"
 
 
 @pytest.mark.unit
-def test_p2p_qos_dry_run_selects_both_directions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("profile", ["none", "nsys"])
+def test_p2p_qos_dry_run_selects_both_directions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7,8")
     monkeypatch.setenv("NCCL_LIB", "")
+    monkeypatch.setenv("NSYS_BIN", "/opt/nsight/bin/nsys")
     output = tmp_path / "p2p"
     result = subprocess.run(
         [
             "bash",
             str(QOS / "run_gb200_p2p.sh"),
             "--profile",
-            "none",
+            profile,
             "--output-dir",
             str(output),
             "--green-ag",
@@ -46,8 +50,10 @@ def test_p2p_qos_dry_run_selects_both_directions(tmp_path: Path, monkeypatch: py
         assert command[command.index("--workload") + 1] == mode
         assert command[command.index("--output-dir") + 1] == str(output / mode)
         assert command[command.index("--p2p-size-mib") + 1] == "64"
-        assert command[command.index("--green-lib") + 1 :] == [
-            str(output / "green_context.so"),
-            "--green-ag",
-            "--green-rs",
-        ]
+        green_args = [str(output / "green_context.so"), "--green-ag", "--green-rs"]
+        if profile == "nsys":
+            green_args.append("--profile")
+        assert command[command.index("--green-lib") + 1 :] == green_args
+        report_prefix = output / mode / f"p2p-{mode}-ag-rs-1024MiB-64MiB-per-peer-10rounds-green-ag-green-rs"
+        report_args = [arg for arg in command if arg.startswith("--output=")]
+        assert report_args == ([f"--output={report_prefix}"] if profile == "nsys" else [])

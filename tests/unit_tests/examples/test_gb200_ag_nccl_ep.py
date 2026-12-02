@@ -28,7 +28,19 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
     monkeypatch.setenv("NSYS_BIN", "/opt/nsight/bin/nsys")
     output = tmp_path / "ag-ep"
     result = subprocess.run(
-        ["bash", str(launcher), "--profile", profile, "--size-mib", "512", "--output-dir", str(output), "--dry-run"],
+        [
+            "bash",
+            str(launcher),
+            "--profile",
+            profile,
+            "--size-mib",
+            "512",
+            "--rounds",
+            "6",
+            "--output-dir",
+            str(output),
+            "--dry-run",
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -45,6 +57,9 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
     assert args[args.index("--size-mib") + 1] == "512"
     assert ("--profile" in args) == (profile == "nsys")
     assert ("--gpu-metrics-devices=cuda-visible" in args) == (profile == "nsys")
+    report_prefix = output / f"ag-rs-nccl-ep-{version}-all-cases-512MiB-6rounds"
+    report_args = [arg for arg in args if arg.startswith("--output=")]
+    assert report_args == ([f"--output={report_prefix}"] if profile == "nsys" else [])
 
 
 @pytest.mark.unit
