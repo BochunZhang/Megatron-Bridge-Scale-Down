@@ -5,11 +5,12 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/../../../../.." && pwd)"
-benchmark_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
+repo_root="$(cd -- "$script_dir/../../.." && pwd)"
+reference_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
 size_mib=1024
 rounds=10
 profile=nsys
+green_ag=0
 output_dir=
 nccl_lib="${NCCL_LIB:-}"
 nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
@@ -18,12 +19,14 @@ dry_run=false
 usage() {
     cat <<'USAGE'
 Usage: 03-ag-nccl-ep.sh [--size-mib N] [--rounds N] [--profile nsys|none]
-                       [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
+                       [--green-ag [SMS]] [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone, with STMC AllGather at dispatch, and with
 STMC AllGather at combine. Four local GPUs, 4096 tokens and 16 experts
 per GPU, hidden size 8192, FFN size 2048, top-k 10, fixed routing seed.
 The default is 1024 MiB AllGather output per GPU and 10 measured rounds per case.
+Use --green-ag to partition the device SMs between AG and MoE. A bare flag
+uses NCCL's CTA model. Pass an explicit SM count to override it.
 Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
 Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
 USAGE
@@ -33,6 +36,14 @@ die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while (( $# )); do
     case "$1" in
+        --green-ag)
+            green_ag=auto
+            if [[ -n "${2:-}" && "$2" != --* && "$2" != -h ]]; then
+                [[ "$2" =~ ^(0|[1-9][0-9]*)$ ]] || die "--green-ag needs a nonnegative SM count"
+                green_ag="$2"
+                shift
+            fi
+            shift;;
         --size-mib|--rounds|--profile|--nccl-lib|--output-dir)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
@@ -50,7 +61,9 @@ while (( $# )); do
 done
 [[ "$size_mib" =~ ^[1-9][0-9]*$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
-output_dir="${output_dir:-$repo_root/results/01-analyse/04-fsdp3-comm/06-qos/03-ag-nccl-ep/$profile-${size_mib}MiB-$(date +%y%m%d-%H%M%S)}"
+green_tag=
+if [[ "$green_ag" != 0 ]]; then green_tag="-green-ag$green_ag"; fi
+output_dir="${output_dir:-$repo_root/results/gb200/nvls-collective-qos/03-ag-nccl-ep/$profile-${size_mib}MiB$green_tag-$(date +%y%m%d-%H%M%S)}"
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
 
 visible_devices="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
@@ -68,26 +81,44 @@ worker=(
     NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING "NCCL_DEBUG_FILE=$output_dir/nccl-%h-%p.log"
 )
-benchmark=("$benchmark_dir/benchmark_ag_nccl_ep.py" --output-dir "$output_dir" --size-mib "$size_mib" --rounds "$rounds")
+benchmark=("$script_dir/benchmark_ag_nccl_ep.py" --output-dir "$output_dir" --size-mib "$size_mib" --rounds "$rounds")
 if [[ -n "$nccl_lib" ]]; then
     [[ "$nccl_lib" == /* ]] || nccl_lib="$PWD/$nccl_lib"
     worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
     benchmark+=(--nccl-lib "$nccl_lib")
 fi
+if [[ "$green_ag" != 0 ]]; then
+    cuda_home="${CUDA_HOME:-/usr/local/cuda}"
+    green_lib="$output_dir/green_context.so"
+    green_build=(
+        "${CXX:-c++}" -std=c++17 -O2 -shared -fPIC "-I$cuda_home/include" "$reference_dir/green_context.cc"
+        "-L$cuda_home/lib64/stubs" -lcuda -o "$green_lib"
+    )
+    benchmark+=(--green-lib "$green_lib" --green-ag)
+    if [[ "$green_ag" != auto ]]; then benchmark+=("$green_ag"); fi
+fi
 command=("${worker[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc-per-node=4 "${benchmark[@]}")
 if [[ "$profile" == nsys ]]; then
     command=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
-        --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$benchmark_dir/gb200-hbm-nvlink.config"
+        --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$reference_dir/gb200-hbm-nvlink.config"
         --gpu-metrics-frequency=20000 --capture-range=cudaProfilerApi --capture-range-end=stop
         --output="$output_dir/trace" "${command[@]}" --profile
     )
 fi
 command=(env CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$visible" "${command[@]}")
 
-if $dry_run; then
+show_commands() {
+    if [[ "$green_ag" != 0 ]]; then
+        printf '%q ' "${green_build[@]}"
+        printf '\n'
+    fi
     printf '%q ' "${command[@]}"
     printf '\n'
+}
+
+if $dry_run; then
+    show_commands
     exit 0
 fi
 if [[ "$profile" == nsys ]]; then
@@ -96,7 +127,10 @@ fi
 [[ -z "$nccl_lib" || -r "$nccl_lib" ]] || die "NCCL library not readable: $nccl_lib"
 mkdir -p -- "$(dirname -- "$output_dir")"
 mkdir -- "$output_dir"
-{ printf '%q ' "${command[@]}"; printf '\n'; } >"$output_dir/command.txt"
+show_commands >"$output_dir/command.txt"
+if [[ "$green_ag" != 0 ]]; then
+    "${green_build[@]}"
+fi
 "${command[@]}" 2>&1 | tee "$output_dir/benchmark.log"
 [[ -s "$output_dir/summary.json" ]] || die "Missing timing summary"
 [[ "$profile" != nsys || -s "$output_dir/trace.nsys-rep" ]] || die "Missing Nsight Systems report"

@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 
 
-EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
-LAUNCHER = EXAMPLES / "scale-down/01-analyse/04-fsdp3-comm/06-qos/03-ag-nccl-ep.sh"
-BENCHMARK = EXAMPLES / "gb200/nvls-collective-gemm-background/benchmark_ag_nccl_ep.py"
+GB200_EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "gb200"
+QOS = GB200_EXAMPLES / "nvls-collective-qos"
+LAUNCHER = QOS / "03-ag-nccl-ep.sh"
+BENCHMARK = QOS / "benchmark_ag_nccl_ep.py"
 
 
 @pytest.mark.unit
@@ -38,3 +39,27 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
     assert args[args.index("--size-mib") + 1] == "512"
     assert ("--profile" in args) == (profile == "nsys")
     assert ("--gpu-metrics-devices=cuda-visible" in args) == (profile == "nsys")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sms", [None, "8"])
+def test_ag_nccl_ep_builds_shared_green_context_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sms: str | None
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("CUDA_HOME", "/opt/cuda")
+    monkeypatch.setenv("CXX", "c++")
+    output = tmp_path / "green"
+    command = ["bash", str(LAUNCHER), "--profile", "none", "--output-dir", str(output), "--dry-run", "--green-ag"]
+    if sms is not None:
+        command.append(sms)
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    build, launch = map(shlex.split, result.stdout.splitlines())
+    assert not output.exists()
+    lib = str(output / "green_context.so")
+    assert build[0] == "c++"
+    assert "-I/opt/cuda/include" in build
+    assert str(GB200_EXAMPLES / "nvls-collective-gemm-background/green_context.cc") in build
+    assert build[-2:] == ["-o", lib]
+    assert launch[launch.index("--green-lib") + 1] == lib
+    assert launch[launch.index("--green-ag") + 1 :] == ([] if sms is None else [sms])

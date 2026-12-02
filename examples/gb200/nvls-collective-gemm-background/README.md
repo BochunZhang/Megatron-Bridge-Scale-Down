@@ -24,17 +24,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 ### 4 卡 AG 与 NCCL-EP
 
-在同一台 GB200 的四张 NVLink GPU 上，对照 MoE 单跑、AG 与 dispatch 同时放行、AG 在专家计算完成后与 combine 同时放行。AG 复用本基准的对称窗口和高优先级流，固定使用 `AllGather_STMC`。NCCL-EP 在独立 communicator 和普通优先级流上运行。每个 rank 用固定 seed 生成 4096 个 BF16 token 的路由，每卡 16 个专家，共 64 个，top-k=10。专家执行 hidden=8192、FFN=2048 的 grouped SwiGLU 前向。三组复用相同的输入、路由和权重。
-
-在已激活的 TE 2.21 NCCL-EP 与 NCCL 2.32.3 环境中，从仓库根目录运行。
-
-```bash
-qos=examples/scale-down/01-analyse/04-fsdp3-comm/06-qos/03-ag-nccl-ep.sh
-bash "$qos" --profile none
-bash "$qos" --profile nsys
-```
-
-每组默认测 10 轮，AG 完整输出为每卡 1024 MiB。可用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 只打印命令。`summary.json` 汇总各组最慢 rank 的阶段耗时。对于 CUDA event 区间确实相交的样本，按同 rank、同轮与 MoE 单跑配对，`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时和各 rank 的路由计数。用 `trace.nsys-rep` 的 `nvls-moe/…/ag`、`dispatch` 和 `combine` NVTX 区间核对实际 GPU kernel 的重叠。以 `--profile none` 的结果比较耗时。
+MoE dispatch/combine 与对称 AG 的四卡对照，以及 AG 的 SM 分区配置，见 [NVLS Collective QoS](../nvls-collective-qos/README.md)。
 
 ### 4 卡 GB200 和 8 卡 Hopper 大流量实验
 

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import socket
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from statistics import median
@@ -18,20 +19,26 @@ from statistics import median
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from benchmark import (
+from torch.cuda import nvtx
+from transformer_engine.pytorch import ep
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nvls-collective-gemm-background"))
+
+from benchmark import (  # noqa: E402
     DEFAULT_ROUNDS,
     WARMUP_ROUNDS,
     LaunchGate,
     _check_distributed_devices,
     _check_nccl,
+    _default_green_ctas,
     _loaded_nccl,
     _RoundTiming,
     _SymmetricCollective,
     _validate_nccl_routing,
+    create_green_streams,
     nccl_debug_path,
 )
-from torch.cuda import nvtx
-from transformer_engine.pytorch import GroupedLinear, ep
 
 
 logger = logging.getLogger(__name__)
@@ -51,11 +58,11 @@ OPERATIONS = {
 
 
 class _MoELayer:
-    def __init__(self, device: torch.device, *, priority: int, cleanup: ExitStack) -> None:
+    def __init__(self, device: torch.device, *, stream: torch.cuda.Stream, cleanup: ExitStack) -> None:
         rank = dist.get_rank()
         num_experts = EXPERTS_PER_GPU * WORLD_SIZE
         capacity = TOKENS_PER_GPU * TOP_K * WORLD_SIZE
-        self.stream = torch.cuda.Stream(device=device, priority=priority)
+        self.stream = stream
         generator = torch.Generator(device=device).manual_seed(SEED + rank)
         self.tokens = torch.randn(
             (TOKENS_PER_GPU, HIDDEN_SIZE), dtype=torch.bfloat16, device=device, generator=generator
@@ -70,6 +77,7 @@ class _MoELayer:
         dist.all_reduce(local_counts)
         self.splits = local_counts[rank * EXPERTS_PER_GPU : (rank + 1) * EXPERTS_PER_GPU].contiguous()
         self.received_rows = int(self.splits.sum())
+        self.offsets = self.splits.cumsum(dim=0, dtype=torch.int32).to(device)
 
         # The EP communicator is distinct from the registered AllGather communicator.
         group = dist.new_group(backend="nccl", device_id=device)
@@ -95,10 +103,16 @@ class _MoELayer:
         self.recv_probs = torch.empty(capacity, dtype=torch.float32, device=device)
         self.expert_out = torch.zeros_like(self.recv_tokens)
 
-        torch.manual_seed(SEED + rank)
-        linear_options = {"bias": False, "params_dtype": torch.bfloat16, "device": device, "use_grouped_tensor": False}
-        self.up = GroupedLinear(EXPERTS_PER_GPU, HIDDEN_SIZE, 2 * FFN_HIDDEN_SIZE, **linear_options)
-        self.down = GroupedLinear(EXPERTS_PER_GPU, FFN_HIDDEN_SIZE, HIDDEN_SIZE, **linear_options)
+        self.up_weight = (
+            torch.empty((EXPERTS_PER_GPU, 2 * FFN_HIDDEN_SIZE, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+            .normal_(std=0.023, generator=generator)
+            .transpose(-2, -1)
+        )
+        self.down_weight = (
+            torch.empty((EXPERTS_PER_GPU, HIDDEN_SIZE, FFN_HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
+            .normal_(std=0.023, generator=generator)
+            .transpose(-2, -1)
+        )
 
     def dispatch(self) -> None:
         ep.ep_dispatch(
@@ -111,11 +125,12 @@ class _MoELayer:
         )
 
     def experts(self) -> None:
-        # The fixed routing provides CPU split sizes before the timed round.
-        gate, up = self.up(self.recv_tokens[: self.received_rows], self.splits).chunk(2, dim=-1)
+        # The BF16 grouped CUDA path submits both GEMMs to the current stream.
+        projected = F.grouped_mm(self.recv_tokens[: self.received_rows], self.up_weight, offs=self.offsets)
+        gate, up = projected.chunk(2, dim=-1)
         hidden = F.silu(gate) * up
         hidden.mul_(self.recv_probs[: self.received_rows, None])
-        self.expert_out[: self.received_rows].copy_(self.down(hidden, self.splits))
+        self.expert_out[: self.received_rows].copy_(F.grouped_mm(hidden, self.down_weight, offs=self.offsets))
 
     def combine(self) -> None:
         self.output = ep.ep_combine(self.buffer, self.expert_out, num_local_tokens=TOKENS_PER_GPU)
@@ -206,7 +221,13 @@ def _summary(rank_timings: list[dict[str, list[dict[str, float]]]], rounds: int)
 
 
 @torch.no_grad()
-def _benchmark(args: argparse.Namespace, device: torch.device, cleanup: ExitStack) -> None:
+def _benchmark(
+    args: argparse.Namespace,
+    device: torch.device,
+    *,
+    min_compute_capability: tuple[int, int],
+    cleanup: ExitStack,
+) -> None:
     rank = dist.get_rank()
     nccl = _loaded_nccl()
     library = Path(nccl._name).resolve()
@@ -218,7 +239,39 @@ def _benchmark(args: argparse.Namespace, device: torch.device, cleanup: ExitStac
         raise RuntimeError(f"NCCL 2.32.3 or newer is required, got version code {version.value}")
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     ag_bytes = args.size_mib * 2**20
-    ag = _SymmetricCollective(nccl, device, name="ag", size_bytes=ag_bytes, priority=high_priority, cleanup=cleanup)
+    green_streams = {}
+    partition_sms = {}
+    auto_ctas = {}
+    relaxed_coscheduling = False
+    if args.green_ag != 0:
+        if args.green_ag is None:
+            auto_ctas["ag"] = _default_green_ctas(
+                "ag",
+                world_size=WORLD_SIZE,
+                shard_bytes=ag_bytes // WORLD_SIZE,
+                min_compute_capability=min_compute_capability,
+                compute_capability=torch.cuda.get_device_capability(device),
+            )
+        green_streams, partition_sms, relaxed_coscheduling = create_green_streams(
+            device,
+            library=args.green_lib,
+            reserved_sms={"ag": args.green_ag},
+            auto_ctas=auto_ctas,
+            priorities={"ag": high_priority, "moe": low_priority},
+            cleanup=cleanup,
+        )
+        logger.info("Rank %d Green Context SM partitions %s", rank, partition_sms)
+    ag = _SymmetricCollective(
+        nccl,
+        device,
+        name="ag",
+        size_bytes=ag_bytes,
+        priority=high_priority,
+        cleanup=cleanup,
+        stream=green_streams.get("ag"),
+        cta_count=auto_ctas.get("ag"),
+        relaxed_coscheduling=relaxed_coscheduling,
+    )
     ag.launch()
     ag.stream.synchronize()
     ag.validate()
@@ -230,7 +283,10 @@ def _benchmark(args: argparse.Namespace, device: torch.device, cleanup: ExitStac
         )
     dist.barrier()
 
-    moe = _MoELayer(device, priority=low_priority, cleanup=cleanup)
+    moe_stream = green_streams.get("moe")
+    if moe_stream is None:
+        moe_stream = torch.cuda.Stream(device=device, priority=low_priority)
+    moe = _MoELayer(device, stream=moe_stream, cleanup=cleanup)
     control = torch.cuda.Stream(device=device)
     torch.cuda.synchronize(device)
     _run_round(ag, moe, control, case="moe-only", round_index=-1)
@@ -280,6 +336,10 @@ def _benchmark(args: argparse.Namespace, device: torch.device, cleanup: ExitStac
         "gpu_name": torch.cuda.get_device_name(device),
         "ag_stream_priority": high_priority,
         "moe_stream_priority": low_priority,
+        "green_ag": "auto" if args.green_ag is None else args.green_ag,
+        "green_partition_sms": partition_sms,
+        "green_ag_auto_ctas": auto_ctas.get("ag"),
+        "green_relaxed_coscheduling": relaxed_coscheduling,
     }
     rank_data = {
         **metadata,
@@ -305,19 +365,27 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     parser.add_argument("--nccl-lib", type=Path)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--green-ag", type=int, nargs="?", default=0, const=None, metavar="SMS")
+    parser.add_argument("--green-lib", type=Path)
     args = parser.parse_args()
     if args.size_mib <= 0 or args.rounds <= 0:
         parser.error("--size-mib and --rounds must be positive integers")
+    if args.green_ag is not None and args.green_ag < 0:
+        parser.error("--green-ag needs a nonnegative SM count")
+    if args.green_ag != 0 and args.green_lib is None:
+        parser.error("Run the launcher to build --green-lib for --green-ag")
 
     logging.basicConfig(level=logging.INFO)
     dist.init_process_group("gloo")
     try:
-        device, _ = _check_distributed_devices(WORLD_SIZE)
+        device, min_compute_capability = _check_distributed_devices(WORLD_SIZE)
         if int(os.environ["LOCAL_WORLD_SIZE"]) != WORLD_SIZE:
             raise RuntimeError("Launch all four ranks on one host")
         torch.cuda.set_device(device)
+        if torch.cuda.get_device_capability(device)[0] not in (9, 10):
+            raise RuntimeError("This benchmark requires the device-side BF16 grouped GEMM path on SM90 or SM10x")
         with ExitStack() as cleanup:
-            _benchmark(args, device, cleanup)
+            _benchmark(args, device, min_compute_capability=min_compute_capability, cleanup=cleanup)
     finally:
         dist.destroy_process_group()
 
