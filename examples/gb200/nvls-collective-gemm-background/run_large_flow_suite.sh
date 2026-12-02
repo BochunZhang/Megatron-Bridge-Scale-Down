@@ -30,7 +30,7 @@ usage() {
     cat <<'USAGE'
 The default collective payload is 1024 MiB per rank.
 Case directories and report names start with the two-digit case number.
-The default output directory is named after the launcher under the benchmark results root.
+The default output directory uses the launcher name with the configured GPU count.
 
 USAGE
     if [[ "$platform" == GB200 ]]; then
@@ -74,10 +74,9 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
-suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/${script_name%.sh}"
 gpus="$default_gpus"
 nnodes=1
-common_args=(--size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
+common_args=(--size-mib 1024 --metrics-set "$metrics_set")
 build_dir=build
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
@@ -141,6 +140,10 @@ if [[ "$nnodes" == 1 ]]; then
     # Single-host suites default to rank zero even inside a distributed allocation.
     common_args=(--node-rank 0 "${common_args[@]}")
 fi
+suite_name="${script_name%.sh}"
+suite_name="${suite_name/_${default_gpus}gpu_/_${gpus}gpu_}"
+suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/$suite_name"
+common_args=(--log-dir "$suite_results" "${common_args[@]}")
 
 check_nccl_library() {
     local library="$1" version="${2:-}"

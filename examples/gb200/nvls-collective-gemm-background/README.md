@@ -46,7 +46,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce
 
 3 卡可用 `--gpus 3 --size-mib 1023` 让载荷均分。1 或 2 卡只支持纯 GEMM，GEMM 套件选 `--case-id 02`，TMA RS store 和 Copy Engine 套件选 `--case-id 01`。
 
-各组默认写入 `results/gb200/nvls-collective-gemm-background/<脚本名>/<编号>-<用例>/`，其中脚本名省略 `.sh`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
+各组默认写入 `results/gb200/nvls-collective-gemm-background/<套件名>/<编号>-<用例>/`。套件名取自脚本名，省略 `.sh` 并使用配置的总卡数，例如 32 卡 CE 套件使用 `run_gb200_32gpu_ce_influnce_on_large_flow`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
 
 第 11 组在独立的 Green Context 中运行 AG 和 RS，第 12 组让相同的分区空闲。两组的 GEMM 都在剩余 SM 上执行，可在相同 SM 配额下比较有无通信的 GEMM 耗时。
 

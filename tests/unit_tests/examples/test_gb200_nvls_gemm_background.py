@@ -360,6 +360,8 @@ def test_gb200_large_flow_suites_forward_gpu_count(
     assert f"--gpu-metrics-devices={','.join(map(str, range(local_gpus)))}" in launch
     assert launch[launch.index("--gpus") + 1] == "8"
     assert "-gpu8-" in launch[launch.index("--case-name") + 1]
+    case_dir = Path(launch[launch.index("--output-dir") + 1])
+    assert f"run_gb200_8gpu_{suite}_influnce_on_large_flow" in case_dir.parts
 
 
 @pytest.mark.unit
