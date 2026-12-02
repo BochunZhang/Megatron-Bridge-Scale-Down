@@ -288,6 +288,7 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
         ("run_gb200_4gpu_gemm_influnce_on_large_flow.sh", "13"),
         ("run_hopper_8gpu.sh", "08"),
         ("run_gb200_4gpu_tma_influnce_on_large_flow.sh", "09"),
+        ("run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh", "05"),
         ("run_hopper_8gpu_tma.sh", "05"),
         ("run_gb200_4gpu_ce_influnce_on_large_flow.sh", "05"),
         ("run_hopper_8gpu_ce.sh", "03"),
@@ -325,9 +326,19 @@ def test_large_flow_suite_rejects_invalid_case_id(case_arg, error):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("platform,gpus,build", [("gb200", 4, "build"), ("hopper", 8, "build-sm_90")])
-@pytest.mark.parametrize("suite", ["tma", "ce"])
-def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path, platform, gpus, build, suite):
+@pytest.mark.parametrize(
+    ("platform", "gpus", "build", "suite", "transport_flag"),
+    [
+        ("gb200", 4, "build", "tma", "--tma-ag"),
+        ("gb200", 4, "build", "tma_rs_store", "--tma-rs"),
+        ("gb200", 4, "build", "ce", "--copy-engine"),
+        ("hopper", 8, "build-sm_90", "tma", "--tma-rs"),
+        ("hopper", 8, "build-sm_90", "ce", "--copy-engine"),
+    ],
+)
+def test_transport_suites_pair_cases_and_select_nccl_build(
+    monkeypatch, tmp_path, platform, gpus, build, suite, transport_flag
+):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     for name in ("NCCL_LIB", "LD_PRELOAD"):
         monkeypatch.delenv(name, raising=False)
@@ -337,31 +348,21 @@ def test_transport_suites_pair_cases_and_select_nccl_build(monkeypatch, tmp_path
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
     assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(launches) if platform == "gb200" else 0)
-    expected = [{"--gemm", "--no-ag", "--no-rs"}]
-    if suite == "tma":
-        expected += [
-            {"--no-ag", "--no-gemm"},
-            {"--no-ag", "--no-gemm", "--tma-rs"},
-            {"--no-ag", "--gemm"},
-            {"--no-ag", "--gemm", "--tma-rs"},
-        ]
-        if platform == "gb200":
-            expected += [
-                {"--no-rs", "--no-gemm"},
-                {"--no-rs", "--no-gemm", "--tma-ag"},
-                {"--no-rs", "--gemm"},
-                {"--no-rs", "--gemm", "--tma-ag"},
-            ]
+    disabled_collective = "--no-ag" if transport_flag == "--tma-rs" else "--no-rs"
+    expected = [
+        {disabled_collective, "--no-gemm"},
+        {disabled_collective, "--no-gemm", transport_flag},
+        {disabled_collective, "--gemm"},
+        {disabled_collective, "--gemm", transport_flag},
+    ]
+    if transport_flag == "--tma-ag":
+        case_ids = (6, 7, 8, 9)
     else:
-        expected += [
-            {"--no-rs", "--no-gemm"},
-            {"--no-rs", "--no-gemm", "--copy-engine"},
-            {"--no-rs", "--gemm"},
-            {"--no-rs", "--gemm", "--copy-engine"},
-        ]
+        case_ids = (1, 2, 3, 4, 5)
+        expected.insert(0, {"--gemm", "--no-ag", "--no-rs"})
     flags = {"--gemm", "--no-gemm", "--no-ag", "--no-rs", "--tma-rs", "--tma-ag", "--copy-engine", "--cuda-graph"}
     metrics = "gh100" if platform == "hopper" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
-    for number, (launch, case_flags) in enumerate(zip(launches, expected, strict=True), start=1):
+    for number, launch, case_flags in zip(case_ids, launches, expected, strict=True):
         assert flags.intersection(launch) == case_flags
         assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
         assert f"--gpu-metrics-set={metrics}" in launch

@@ -11,20 +11,22 @@ metrics_set="$4"
 shift 4
 suite=gemm
 case "${1:-}" in
-    tma|ce) suite="$1"; shift ;;
+    tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
 esac
 
+first_case=1
+last_case=5
 case "$suite" in
-    gemm) case_count=13 ;;
-    tma)
-        case_count=5
-        [[ "$platform" == Hopper ]] || case_count=9
+    gemm) last_case=13 ;;
+    tma-ag)
+        first_case=6
+        last_case=9
         ;;
-    ce) case_count=5 ;;
 esac
 
 usage() {
-    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host.\n' "$case_count" "$suite" "$gpus" "$platform"
+    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host.\n' \
+        "$((last_case - first_case + 1))" "$suite" "$gpus" "$platform"
     cat <<'USAGE'
 The default collective payload is 1024 MiB per rank.
 Case directories and report names start with the two-digit case number.
@@ -52,7 +54,8 @@ USAGE
   --tma-rs            Use the NCCL RS TMA store build in cases with RS
 USAGE
             ;;
-        tma) printf '  --tma-rs-nccl-lib PATH  Override libnccl.so.2 for the TMA ReduceScatter cases\n' ;;
+        tma-ag) printf 'TMA AllGather case IDs are %02d through %02d.\n' "$first_case" "$last_case" ;;
+        tma-rs-store) printf '  --tma-rs-nccl-lib PATH  Override libnccl.so.2 for the TMA ReduceScatter cases\n' ;;
     esac
 }
 
@@ -79,8 +82,8 @@ while (( $# )); do
         --dry-run) dry_run=true; common_args+=("$1"); shift ;;
         --case-id)
             [[ "${2:-}" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
-            (( 10#$2 >= 1 && 10#$2 <= case_count )) \
-                || die "--case-id must be between 01 and $(printf '%02d' "$case_count") for $platform $suite"
+            (( 10#$2 >= first_case && 10#$2 <= last_case )) \
+                || die "--case-id must be between $(printf '%02d and %02d' "$first_case" "$last_case") for $platform $suite"
             selected_case_id="$2"
             shift 2
             ;;
@@ -95,7 +98,7 @@ while (( $# )); do
             shift 2
             ;;
         --tma-rs-nccl-lib)
-            [[ "$suite" == tma ]] || die "$1 requires the TMA suite"
+            [[ "$suite" == tma-rs-store ]] || die "$1 requires the TMA RS store suite"
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             nccl_rs_tma_lib="$2"
             shift 2
@@ -108,7 +111,9 @@ while (( $# )); do
         *) die "unknown suite argument: $1 (see --help)" ;;
     esac
 done
-! $tma_ag || [[ "$platform" != Hopper ]] || die "--tma-ag requires Blackwell or newer"
+if [[ "$platform" == Hopper ]] && { $tma_ag || [[ "$suite" == tma-ag ]]; }; then
+    die "--tma-ag requires Blackwell or newer"
+fi
 
 check_nccl_library() {
     local library="$1" version="${2:-}"
@@ -118,14 +123,16 @@ check_nccl_library() {
     fi
 }
 
+stock_nccl_version=
+if [[ "$suite" == tma-ag || "$suite" == tma-rs-store ]]; then
+    stock_nccl_version=2.32.3
+fi
 if [[ "$suite" != gemm ]]; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
     if ! $dry_run && [[ -z "$selected_case_id" ]]; then
-        if [[ "$suite" == tma ]]; then
-            check_nccl_library "$nccl_lib" 2.32.3
+        check_nccl_library "$nccl_lib" "$stock_nccl_version"
+        if [[ "$suite" == tma-rs-store ]]; then
             check_nccl_library "$nccl_rs_tma_lib" 2.32.3-rs-tma-store
-        else
-            check_nccl_library "$nccl_lib"
         fi
     fi
 fi
@@ -133,7 +140,7 @@ fi
 export RUN_TIME="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
 
 run_case() {
-    local id="$1" label="$2" case_lib="$nccl_lib" case_version=
+    local id="$1" label="$2" case_lib="$nccl_lib" case_version="$stock_nccl_version"
     [[ -z "$selected_case_id" || "$id" == "$selected_case_id" ]] || return 0
     shift 2
     local -a case_args=("$@")
@@ -144,12 +151,9 @@ run_case() {
         case_args+=(--tma-rs)
         case_lib="${case_lib:-$nccl_rs_tma_lib}"
     fi
-    if [[ "$suite" == tma ]]; then
-        case_version=2.32.3
-        if [[ " $* " == *' --tma-rs '* ]]; then
-            case_lib="$nccl_rs_tma_lib"
-            case_version=2.32.3-rs-tma-store
-        fi
+    if [[ "$suite" == tma-rs-store && " $* " == *' --tma-rs '* ]]; then
+        case_lib="$nccl_rs_tma_lib"
+        case_version=2.32.3-rs-tma-store
     fi
     if ! $dry_run && [[ -n "$selected_case_id" && "$suite" != gemm ]] \
         && [[ " $* " != *' --no-ag '* || " $* " != *' --no-rs '* ]]; then
@@ -178,18 +182,18 @@ case "$suite" in
         run_case 12 'Green GEMM with idle AG and RS partitions' --gemm --no-ag --no-rs --green-ag --green-rs
         run_case 13 'GEMM delayed by 10 us + AG + RS' --gemm --delay-gemm 10
         ;;
-    tma)
+    tma-ag)
+        run_case 06 'STMC AllGather' --no-rs --no-gemm
+        run_case 07 'TmaSTMC AllGather' --no-rs --no-gemm --tma-ag
+        run_case 08 'STMC AllGather + GEMM' --no-rs --gemm
+        run_case 09 'TmaSTMC AllGather + GEMM' --no-rs --gemm --tma-ag
+        ;;
+    tma-rs-store)
         run_case 01 'GEMM' --gemm --no-ag --no-rs
         run_case 02 'Stock LDMC ReduceScatter' --no-ag --no-gemm
         run_case 03 'TMA-store LDMC ReduceScatter' --no-ag --no-gemm --tma-rs
         run_case 04 'Stock LDMC ReduceScatter + GEMM' --no-ag --gemm
         run_case 05 'TMA-store LDMC ReduceScatter + GEMM' --no-ag --gemm --tma-rs
-        if [[ "$platform" != Hopper ]]; then
-            run_case 06 'STMC AllGather' --no-rs --no-gemm
-            run_case 07 'TmaSTMC AllGather' --no-rs --no-gemm --tma-ag
-            run_case 08 'STMC AllGather + GEMM' --no-rs --gemm
-            run_case 09 'TmaSTMC AllGather + GEMM' --no-rs --gemm --tma-ag
-        fi
         ;;
     ce)
         run_case 01 'GEMM' --gemm --no-ag --no-rs

@@ -51,27 +51,29 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce
 
 ### TMA 与 Copy Engine 大流量对照
 
-四个套件沿用单机、每卡 AG 输出或 RS 输入 1024 MiB、每轮 20 次 `4096,8192,7168` BF16 GEMM、10 个计时轮和 20 kHz 采样。各组用 eager 模式从同一个 CUDA event 放行，不加启动延时或 SM 分区。可用 `--dry-run` 预览各组的参数、库路径和结果目录。
+这些套件在单台主机运行，每卡 AG 输出或 RS 输入为 1024 MiB，共 10 个计时轮，采样率为 20 kHz。启用 GEMM 时每轮执行 20 次 `4096,8192,7168` BF16 GEMM。各组用 eager 模式从同一个 CUDA event 放行，不加启动延时或 SM 分区。可用 `--dry-run` 预览各组的参数、库路径和结果目录。
 
-| 平台 | TMA 套件 | Copy Engine 套件 |
-| --- | --- | --- |
-| 4 卡 GB200 | [TMA，9 组](run_gb200_4gpu_tma_influnce_on_large_flow.sh) | [CE，5 组](run_gb200_4gpu_ce_influnce_on_large_flow.sh) |
-| 8 卡 Hopper（含 H20） | [TMA，5 组](run_hopper_8gpu_tma.sh) | [CE，5 组](run_hopper_8gpu_ce.sh) |
+| 平台 | TMA AG | TMA RS store | Copy Engine |
+| --- | --- | --- | --- |
+| 4 卡 GB200 | [4 组](run_gb200_4gpu_tma_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_ce_influnce_on_large_flow.sh) |
+| 8 卡 Hopper（含 H20） | — | [5 组](run_hopper_8gpu_tma.sh) | [5 组](run_hopper_8gpu_ce.sh) |
+
+TMA AG 运行 `06`–`09`。GB200 和 Hopper 的 TMA RS store 入口都使用 `01`–`05`。比较 TMA AG 对 GEMM 耗时的影响时，使用相同配置的 TMA RS store `01` 作为纯 GEMM 基线。
 
 | 套件 | 组号 | 负载 | 对照目的 |
 | --- | --- | --- | --- |
-| 两者 | `01` | 纯 GEMM | 基准 GEMM 耗时 |
-| TMA | `02` / `03` | stock LDMC / TMA-store LDMC，纯 RS | 各实现的独跑带宽 |
-| TMA | `04` / `05` | stock LDMC / TMA-store LDMC + GEMM | 加入 GEMM 后的 RS 带宽及其保留比例 |
-| TMA，GB200 | `06` / `07` | STMC / TmaSTMC，纯 AG | TMA 对独跑 AG 带宽的影响 |
-| TMA，GB200 | `08` / `09` | STMC / TmaSTMC + GEMM | TMA 对并发 AG 带宽的影响 |
+| TMA RS store、CE | `01` | 纯 GEMM | 基准 GEMM 耗时 |
+| TMA RS store | `02` / `03` | stock LDMC / TMA-store LDMC，纯 RS | 各实现的独跑带宽 |
+| TMA RS store | `04` / `05` | stock LDMC / TMA-store LDMC + GEMM | 加入 GEMM 后的 RS 带宽及其保留比例 |
+| TMA AG | `06` / `07` | STMC / TmaSTMC，纯 AG | TMA 对独跑 AG 带宽的影响 |
+| TMA AG | `08` / `09` | STMC / TmaSTMC + GEMM | TMA 对并发 AG 带宽的影响 |
 | CE | `02` / `03` | STMC / multicast CE，纯 AG | 两种 AG 各自的持续时间与流量 |
 | CE | `04` / `05` | STMC / multicast CE AG + GEMM | 比较 AG 对 GEMM 的减速 |
 
-TMA 套件的 `03` 和 `05` 使用 `2.32.3-rs-tma-store`，其余通信组使用同一源码版本的原版 NCCL 2.32.3。CE 套件默认也使用原版，STMC 和 CE 组共享同一个库。两个安装脚本在 GB200 使用 `--arch sm_100`，在 H20 使用 `--arch sm_90`。`--nccl-lib PATH` 或 `NCCL_LIB` 指定对照库，`--tma-rs-nccl-lib PATH` 指定 RS 补丁库。H20 的 TMA 实验包含 RS store。NCCL 2.32.3 的 `AllGather_TmaSTMC` 要求 Blackwell 或更新的 GPU。[原版 NCCL 构建](../../../install/install-nccl-2.32.3.sh) · [TMA RS 构建](../../../install/install-nccl-2.32.3-rs-tma-store.sh)
+TMA RS store 套件的 `03` 和 `05` 加载 `2.32.3-rs-tma-store`，其余通信组默认加载原版 NCCL 2.32.3。两个安装脚本在 GB200 使用 `--arch sm_100`，在 H20 使用 `--arch sm_90`。`--nccl-lib PATH` 或 `NCCL_LIB` 指定对照库，TMA RS store 的 `--tma-rs-nccl-lib PATH` 指定 RS 补丁库。原版 NCCL 的 `AllGather_TmaSTMC` 要求 Blackwell 或更新的 GPU。 [原版 NCCL 构建](../../../install/install-nccl-2.32.3.sh) · [TMA RS 构建](../../../install/install-nccl-2.32.3-rs-tma-store.sh)
 
 - **RS 带宽保留率**用 `04/02` 和 `05/03` 的逻辑带宽比值，`05/04` 给出并发时的速度比。以实测 `RS ∩ GEMM` 窗口覆盖至少 90% 的 RS kernel 时长作为充分重叠的判据。用纯 RS 的 512 / 1024 / 2048 MiB 校准带宽。若 1024 和 2048 MiB 的独跑带宽相差不超过 5%，并发达到同版独跑带宽的 95% 可视为接近独跑上限。NVLink RX/TX 和 HBM 读写分别看时序及持续吞吐，并按各机实际可用链路解释物理利用率。
-- **AG 带宽**比较 GB200 TMA 套件的 `07/06` 和 `09/08`，使用 `collective_bandwidth.json` 中完整 AG 输出除以最慢 rank 的完成时间，同时观察 GEMM 耗时和实际重叠时长。
+- **AG 带宽**比较 TMA AG 套件的 `07/06` 和 `09/08`，使用 `collective_bandwidth.json` 中完整 AG 输出除以最慢 rank 的完成时间，同时观察 GEMM 耗时和实际重叠时长。
 - **CE 对 GEMM 的影响**把 `04` 和 `05` 的 `gemm_ms` 分别与 `01` 配对，报告完整 GEMM 序列的减速。用全 rank 的 Nsight trace 核对 CE 数据拷贝覆盖了哪些 GEMM，以及拷贝结束后 GEMM 的 kernel 时长。AG 的完整完成时间包含同步，CE payload 区间用于标记 GEMM 所处的带宽压力窗口。H20 用 `gh100` 采集并查看原始 Nsight 计数和计时 JSON。
 
 每个对照在同一台机器、同一组 GPU 上复跑至少三次，报告每次中位数、配对差值和 rank 间离散程度。启动前确认 GPU 在同一个 NVLink multicast 域，结果中用 NCCL 日志和 trace 核对库版本、kernel 或 CE 拷贝路径、实际 CTA 数及重叠时间。

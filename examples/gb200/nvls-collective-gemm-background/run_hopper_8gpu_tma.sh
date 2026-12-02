@@ -5,4 +5,4 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec "$script_dir/run_large_flow_suite.sh" "${BASH_SOURCE[0]##*/}" Hopper 8 gh100 tma "$@"
+exec "$script_dir/run_large_flow_suite.sh" "${BASH_SOURCE[0]##*/}" Hopper 8 gh100 tma-rs-store "$@"
