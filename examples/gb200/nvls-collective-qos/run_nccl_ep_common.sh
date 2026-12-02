@@ -9,6 +9,11 @@ shift
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 reference_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
+total_gpus=4
+nnodes="${NNODES:-}"
+node_rank="${NODE_RANK:-${RANK:-}}"
+master_addr="${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}"
+master_port="${MASTER_PORT:-29500}"
 size_mib=1024
 rounds=10
 profile=nsys
@@ -23,11 +28,15 @@ dry_run=false
 usage() {
     printf 'Usage: %s [--size-mib N] [--rounds N] [--profile nsys|none]\n' "${0##*/}"
     cat <<'USAGE'
+       [--gpus N] [--nnodes N] [--node-rank N] [--master-addr ADDR] [--master-port PORT]
        [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
        [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone and with AG, RS, or AG+RS at dispatch or
-combine. Four local GPUs, 4096 tokens and 16 experts per GPU, fixed routing.
+combine. Default: four GPUs on one host, 4096 tokens and 16 experts per GPU.
+--gpus counts GPUs across all hosts. Above four GPUs, use four per host
+unless --nnodes or NNODES specifies a different equal split. For multi-host
+runs, launch once per host within the same NVLink multicast domain.
 The default is 1024 MiB each for full AG output and RS input per GPU and
 10 measured rounds per case. A bare --green-ag or --green-rs uses NCCL's
 CTA model. An explicit SM count selects a fixed partition.
@@ -51,9 +60,14 @@ while (( $# )); do
             fi
             if [[ "$green_option" == --green-ag ]]; then green_ag="$green_value"; else green_rs="$green_value"; fi
             shift;;
-        --size-mib|--rounds|--profile|--nccl-lib|--nccl-ep-home|--output-dir)
+        --gpus|--nnodes|--node-rank|--master-addr|--master-port|--size-mib|--rounds|--profile|--nccl-lib|--nccl-ep-home|--output-dir)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
+                --gpus) total_gpus="$2";;
+                --nnodes) nnodes="$2";;
+                --node-rank) node_rank="$2";;
+                --master-addr) master_addr="$2";;
+                --master-port) master_port="$2";;
                 --size-mib) size_mib="$2";;
                 --rounds) rounds="$2";;
                 --profile) profile="$2";;
@@ -67,24 +81,90 @@ while (( $# )); do
         *) die "Unknown argument: $1";;
     esac
 done
-[[ "$size_mib" =~ ^[1-9][0-9]*$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
+[[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
+[[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus >= 3 )) || die "NCCL multicast collectives require at least three GPUs"
+if [[ -z "$nnodes" ]]; then
+    nnodes=1
+    if (( total_gpus > 4 )); then
+        (( total_gpus % 4 == 0 )) || die "--gpus must be a multiple of four above four GPUs, or set --nnodes for an equal split"
+        nnodes=$((total_gpus / 4))
+    fi
+fi
+[[ "$nnodes" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus % nnodes == 0 )) \
+    || die "--gpus ($total_gpus) must divide evenly across the requested hosts ($nnodes)"
+gpus_per_host=$((total_gpus / nnodes))
+(( (size_mib * 1048576) % (2 * total_gpus) == 0 )) || die "--size-mib must split evenly into $total_gpus BF16 shards"
+rendezvous=(--standalone)
+if (( nnodes > 1 )); then
+    [[ -n "$node_rank" ]] || die "multi-host runs need --node-rank, NODE_RANK or RANK"
+    [[ -n "$master_addr" && "$master_addr" != localhost && "$master_addr" != 127.* && "$master_addr" != ::1 ]] \
+        || die "multi-host runs need a reachable --master-addr, MASTER_ADDR or DLC_MASTER_ADDR"
+    [[ "$master_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( master_port <= 65535 )) || die "--master-port must be in 1..65535"
+    rendezvous=(--nnodes="$nnodes" --node-rank="$node_rank" --master-addr="$master_addr" --master-port="$master_port")
+fi
+node_rank="${node_rank:-0}"
+[[ "$node_rank" =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( node_rank < nnodes )) \
+    || die "node rank must be in 0..$((nnodes - 1))"
+
+if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+    [[ -n "$CUDA_VISIBLE_DEVICES" ]] || die "Need $gpus_per_host CUDA-visible GPUs per host"
+    IFS=, read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
+    (( ${#devices[@]} >= gpus_per_host )) || die "Need $gpus_per_host CUDA-visible GPUs per host"
+else
+    devices=()
+    for (( gpu = 0; gpu < gpus_per_host; ++gpu )); do
+        devices+=("$gpu")
+    done
+fi
+visible="$(IFS=,; printf '%s' "${devices[*]:0:gpus_per_host}")"
+
+gloo_ifname="${GLOO_SOCKET_IFNAME:-${GLOO_IFNAME:-}}"
+if $dry_run; then
+    preferred=eth0
+    if (( nnodes > 1 )); then preferred=bond1; fi
+    gloo_ifname="${gloo_ifname:-$preferred}"
+else
+    # shellcheck source=../../../scripts/scale-down/common/gloo_socket_ifname.sh
+    source "$repo_root/scripts/scale-down/common/gloo_socket_ifname.sh"
+    export GLOO_SOCKET_IFNAME="$gloo_ifname"
+    resolve_gloo_socket_ifname "$nnodes" >&2
+    gloo_ifname="$GLOO_SOCKET_IFNAME"
+fi
+(( nnodes == 1 )) || [[ "$gloo_ifname" != lo ]] || die "multi-host Gloo needs a non-loopback interface"
+
 green_tag=
 if [[ "$green_ag" != 0 ]]; then green_tag+="-green-ag$green_ag"; fi
 if [[ "$green_rs" != 0 ]]; then green_tag+="-green-rs$green_rs"; fi
-output_dir="${output_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$green_tag-$(date +%y%m%d-%H%M%S)}"
+if [[ -z "$output_dir" ]]; then
+    run_time="${RUN_TIME:-}"
+    if [[ -z "$run_time" ]] && (( nnodes > 1 )) && ! $dry_run; then
+        (( master_port > 1 )) || die "default multi-host output uses master-port - 1 to agree on the run ID"
+        run_time="$(
+            # shellcheck source=../../../scripts/scale-down/common/run_timestamp_and_logs.sh
+            source "$repo_root/scripts/scale-down/common/run_timestamp_and_logs.sh"
+            export NNODES="$nnodes" NODE_RANK="$node_rank" MASTER_ADDR="$master_addr" MASTER_PORT="$((master_port - 1))"
+            # Use the same active Python environment as the benchmark.
+            if [[ -n "${VIRTUAL_ENV:-}" ]]; then export UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV"; fi
+            resolve_run_time >&2
+            printf '%s\n' "$RUN_TIME"
+        )"
+    fi
+    gpu_tag=
+    if (( total_gpus != 4 )); then gpu_tag="-gpu$total_gpus"; fi
+    output_dir="$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$green_tag$gpu_tag-${run_time:-$(date +%y%m%d-%H%M%S)}"
+fi
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
+if (( nnodes > 1 )); then
+    output_dir="$output_dir/node$node_rank"
+fi
 report_prefix="$output_dir/ag-rs-nccl-ep-${nccl_ep_version}-all-cases-${size_mib}MiB-${rounds}rounds${green_tag}"
 
-visible_devices="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
-[[ -n "$visible_devices" ]] || die "Four CUDA-visible GPUs are required"
-IFS=, read -r -a devices <<< "$visible_devices"
-(( ${#devices[@]} >= 4 )) || die "Four CUDA-visible GPUs are required"
-visible="$(IFS=,; printf '%s' "${devices[*]:0:4}")"
 worker=(
     env -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
     -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_MIN_NCHANNELS -u NCCL_MAX_NCHANNELS -u NCCL_NCHANNELS
     CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
+    "GLOO_SOCKET_IFNAME=$gloo_ifname" "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}"
     TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_SPLIT_SHARE_RESOURCES=0 NCCL_LAUNCH_ORDER_IMPLICIT=1
     NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
     # Match Bridge's fallback for collectives with unregistered buffers during NCCL-EP bootstrap.
@@ -93,9 +173,12 @@ worker=(
     NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING "NCCL_DEBUG_FILE=$output_dir/nccl-%h-%p.log"
 )
+if (( nnodes > 1 )); then
+    worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1)
+fi
 benchmark=(
     "$script_dir/benchmark_ag_nccl_ep.py" --nccl-ep-version "$nccl_ep_version"
-    --output-dir "$output_dir" --size-mib "$size_mib" --rounds "$rounds"
+    --output-dir "$output_dir" --gpus "$total_gpus" --size-mib "$size_mib" --rounds "$rounds"
 )
 if [[ -n "$nccl_ep_home" ]]; then
     [[ "$nccl_ep_home" == /* ]] || nccl_ep_home="$PWD/$nccl_ep_home"
@@ -123,7 +206,10 @@ if [[ -n "$green_tag" ]]; then
         if [[ "$green_rs" != auto ]]; then benchmark+=("$green_rs"); fi
     fi
 fi
-command=("${worker[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc-per-node=4 "${benchmark[@]}")
+command=(
+    "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run
+    "${rendezvous[@]}" --nproc-per-node="$gpus_per_host" "${benchmark[@]}"
+)
 if [[ "$profile" == nsys ]]; then
     command=(
         "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
@@ -158,5 +244,7 @@ if [[ -n "$green_tag" ]]; then
     "${green_build[@]}"
 fi
 "${command[@]}" 2>&1 | tee "$output_dir/benchmark.log"
-[[ -s "$output_dir/summary.json" ]] || die "Missing timing summary"
+if (( node_rank == 0 )); then
+    [[ -s "$output_dir/summary.json" ]] || die "Missing timing summary"
+fi
 [[ "$profile" != nsys || -s "${report_prefix}.nsys-rep" ]] || die "Missing Nsight Systems report at ${report_prefix}.nsys-rep"

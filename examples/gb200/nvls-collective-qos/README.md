@@ -1,6 +1,6 @@
-# 4 卡 AG、RS 与 NCCL-EP
+# GB200 AG、RS 与 NCCL-EP
 
-两个入口默认使用同一台 GB200 的四张 NVLink GPU。每卡用固定 seed 生成 4096 个 BF16 token 的路由，每卡 16 个专家，共 64 个，top-k=10。专家执行 hidden=8192、FFN=2048 的 grouped SwiGLU 前向。每个用例复用相同的输入、路由和权重。
+两个 NCCL-EP 入口默认使用同一台 GB200 的四张 NVLink GPU。每卡用固定 seed 生成 4096 个 BF16 token 的路由，每卡 16 个专家，top-k=10。专家执行 hidden=8192、FFN=2048 的 grouped SwiGLU 前向。每个用例复用相同的输入、路由和权重。
 
 | 用例 | 在同一个 CUDA event 放行的操作 |
 | --- | --- |
@@ -22,6 +22,23 @@ bash "$qos/run_gb200_nccl_ep_v3.sh" --profile none
 
 `run_gb200_nccl_ep_v2.sh` 默认使用 TE 2.21 附带的 NCCL-EP 0.2.0。`run_gb200_nccl_ep_v3.sh` 使用 NCCL-EP 0.3.0，优先读取已设置的 `NCCL_EP_HOME`，默认从 `nccl/nccl-extensions-v0.2.0/build/nccl-2.32.3.*` 中选择最近的完整构建。两者均可用 `--nccl-ep-home DIR` 指向指定的安装前缀。每个 rank 通过 `ncclEpGetVersion` 校验实际加载的库，记录版本和路径。为版本对照使用同一份 NCCL 2.32.3 库，可通过 `--nccl-lib PATH` 指定。[0.3.0 安装脚本](../../../install/install-nccl-2.32.3-ep-0.3.0.sh)
 
+## 多主机运行
+
+`--gpus` 指全局 GPU 数。超过 4 卡时默认每个 host 用 4 卡，`--gpus 32` 对应 8 个 host、每个 host 4 个 rank。可用 `--nnodes` 或 `NNODES` 指定其他等分方式。各 host 选取 `CUDA_VISIBLE_DEVICES` 中的前若干张卡，未设置时从本机设备 0 起选。AG 和 RS 至少需要 3 张 GPU，并要求 `--size-mib` 能按全局卡数等分 BF16 分片。
+
+在同一个 NVLink multicast 域内的每个 host 各执行一次同一版本的入口。每台的 `NODE_RANK` 分别设置为 `0` 到 `7`，`MASTER_ADDR` 使用所有 host 可访问的 rank 0 地址。
+
+```bash
+qos=examples/gb200/nvls-collective-qos
+bash "$qos/run_gb200_nccl_ep_v2.sh" --gpus 32 --profile none
+# 测 0.3.0 时在各 host 使用同一个 v3 入口。
+bash "$qos/run_gb200_nccl_ep_v3.sh" --gpus 32 --profile none
+```
+
+启动器也读取 `RANK` 和 `DLC_MASTER_ADDR`，可用 `--node-rank`、`--master-addr`、`--master-port` 覆盖环境变量。`MASTER_PORT` 默认 `29500`。自动选择结果目录时，启动器用 `MASTER_PORT - 1` 同步各 host 的运行时间戳。各 host 也可传入相同的 `--output-dir` 或设置相同的 `RUN_TIME`。
+
+Gloo 网卡由仓库的 [网卡选择脚本](../../../scripts/scale-down/common/gloo_socket_ifname.sh) 检查。优先使用 IPv4 可用的 `GLOO_SOCKET_IFNAME`，也接受 `GLOO_IFNAME`。自动选择时单机优先 `eth0`，多机优先 `bond1`，另一个作为备选。`NCCL_SOCKET_IFNAME` 默认使用同一接口。多主机运行启用 NCCL MNNVL 和 cuMem，并校验 AG 和 RS 实际使用的 multicast kernel。
+
 ## Green Context
 
 `--green-ag [SMS]` 和 `--green-rs [SMS]` 分别为 AG 和 RS 划出独立 SM 分区。MoE 使用剩余分区，每组都保留相同配额。未启用分区的 collective 也使用剩余 SM。裸开关按 NCCL CTA 模型自动选分区，显式数值使用驱动支持的 SM 数。专家 GEMM 使用 PyTorch 的 BF16 grouped GEMM，在当前 CUDA stream 上发起。
@@ -39,7 +56,7 @@ Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 too
 
 `summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。
 
-以 `--profile none` 比较耗时。`--profile nsys` 将本次全部用例采集到一份报告，文件名形如 `ag-rs-nccl-ep-0.2.0-all-cases-1024MiB-10rounds.nsys-rep`。启用 Green Context 时，名称还会带上分区选项。按 `nvls-moe/<case>/<rank>/<round>/<op>` 的 NVTX 区间核对各用例的 kernel 和重叠。
+以 `--profile none` 比较耗时。`--profile nsys` 在每个 host 将本次全部用例采集到一份报告，文件名形如 `ag-rs-nccl-ep-0.2.0-all-cases-1024MiB-10rounds.nsys-rep`。启用 Green Context 时，名称还会带上分区选项。多机运行的各 host 资料在 `node<N>` 子目录，全局汇总写到 `node0/summary.json`。按 `nvls-moe/<case>/<rank>/<round>/<op>` 的 NVTX 区间核对各用例的 kernel 和重叠。
 
 ## 4 卡 AG、RS 与 P2P push/pull
 

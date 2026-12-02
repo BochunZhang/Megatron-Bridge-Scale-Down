@@ -64,6 +64,50 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
+@pytest.mark.parametrize(("gloo_override", "gloo_interface"), [("", "bond1"), ("eth0", "eth0")])
+def test_ag_nccl_ep_launcher_uses_four_ranks_per_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    launcher: Path,
+    gloo_override: str,
+    gloo_interface: str,
+) -> None:
+    for name in ("NNODES", "NODE_RANK", "MASTER_ADDR", "GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RANK", "7")
+    monkeypatch.setenv("DLC_MASTER_ADDR", "node0.example")
+    monkeypatch.setenv("MASTER_PORT", "29700")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7,8")
+    monkeypatch.setenv("GLOO_IFNAME", gloo_override)
+    output = tmp_path / "ag-ep"
+    result = subprocess.run(
+        ["bash", str(launcher), "--gpus", "32", "--output-dir", str(output), "--dry-run"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = shlex.split(result.stdout)
+    assert not output.exists()
+    assert "--standalone" not in args
+    assert "--nnodes=8" in args
+    assert "--node-rank=7" in args
+    assert "--master-addr=node0.example" in args
+    assert "--master-port=29700" in args
+    assert "--nproc-per-node=4" in args
+    assert "CUDA_VISIBLE_DEVICES=4,5,6,7" in args
+    assert f"GLOO_SOCKET_IFNAME={gloo_interface}" in args
+    assert f"NCCL_SOCKET_IFNAME={gloo_interface}" in args
+    assert "NCCL_MNNVL_ENABLE=1" in args
+    assert args[args.index("--nccl-ep-version") + 1] == version
+    assert args[args.index("--gpus") + 1] == "32"
+    node_output = output / "node7"
+    assert args[args.index("--output-dir") + 1] == str(node_output)
+    assert f"--output={node_output}/ag-rs-nccl-ep-{version}-all-cases-1024MiB-10rounds" in args
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
 def test_ag_nccl_ep_builds_shared_green_context_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path
 ) -> None:

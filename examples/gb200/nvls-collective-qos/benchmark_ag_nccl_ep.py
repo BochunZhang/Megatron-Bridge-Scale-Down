@@ -43,7 +43,6 @@ from benchmark import (  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
-WORLD_SIZE = 4
 TOKENS_PER_GPU = 4096
 EXPERTS_PER_GPU = 16
 HIDDEN_SIZE = 8192
@@ -70,8 +69,9 @@ class _MoELayer:
 
         self.ep = ep
         rank = dist.get_rank()
-        num_experts = EXPERTS_PER_GPU * WORLD_SIZE
-        capacity = TOKENS_PER_GPU * TOP_K * WORLD_SIZE
+        world_size = dist.get_world_size()
+        num_experts = EXPERTS_PER_GPU * world_size
+        capacity = TOKENS_PER_GPU * TOP_K * world_size
         self.stream = stream
         generator = torch.Generator(device=device).manual_seed(SEED + rank)
         self.tokens = torch.randn(
@@ -83,7 +83,7 @@ class _MoELayer:
         self.probs = scores.softmax(dim=-1)
 
         local_counts = torch.bincount(indices.flatten(), minlength=num_experts).cpu()
-        self.sent_assignments = local_counts.view(WORLD_SIZE, EXPERTS_PER_GPU).sum(dim=1).tolist()
+        self.sent_assignments = local_counts.view(world_size, EXPERTS_PER_GPU).sum(dim=1).tolist()
         dist.all_reduce(local_counts)
         self.splits = local_counts[rank * EXPERTS_PER_GPU : (rank + 1) * EXPERTS_PER_GPU].contiguous()
         self.received_rows = int(self.splits.sum())
@@ -256,6 +256,8 @@ def _benchmark(
     cleanup: ExitStack,
 ) -> None:
     rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
     nccl = _loaded_nccl()
     library = Path(nccl._name).resolve()
     if args.nccl_lib is not None and library != args.nccl_lib.resolve():
@@ -268,6 +270,7 @@ def _benchmark(
     nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     size_bytes = args.size_mib * 2**20
+    shard_bytes = size_bytes // world_size
     green_streams = {}
     partition_sms = {}
     auto_ctas = {}
@@ -277,8 +280,8 @@ def _benchmark(
         auto_ctas = {
             name: _default_green_ctas(
                 name,
-                world_size=WORLD_SIZE,
-                shard_bytes=size_bytes // WORLD_SIZE,
+                world_size=world_size,
+                shard_bytes=shard_bytes,
                 min_compute_capability=min_compute_capability,
                 compute_capability=torch.cuda.get_device_capability(device),
             )
@@ -332,7 +335,7 @@ def _benchmark(
             _validate_nccl_routing(
                 nccl_log,
                 expected={function: f"Symmetric/{kernel}" for function, kernel in COLLECTIVES.values()},
-                shard_bytes=size_bytes // WORLD_SIZE,
+                shard_bytes=shard_bytes,
                 start_offset=start_offset,
             )
         except (OSError, RuntimeError) as error:
@@ -361,7 +364,7 @@ def _benchmark(
 
     cases = tuple(OPERATIONS)
     samples: dict[str, list[dict[str, float]]] = {case: [] for case in cases}
-    capture_owner = args.profile and rank == 0
+    capture_owner = args.profile and device.index == 0
     if capture_owner:
         torch.cuda.profiler.start()
     try:
@@ -375,7 +378,9 @@ def _benchmark(
             torch.cuda.profiler.stop()
 
     metadata = {
-        "world_size": WORLD_SIZE,
+        "world_size": world_size,
+        "nnodes": world_size // local_world_size,
+        "gpus_per_host": local_world_size,
         "tokens_per_gpu": TOKENS_PER_GPU,
         "experts_per_gpu": EXPERTS_PER_GPU,
         "top_k": TOP_K,
@@ -406,12 +411,14 @@ def _benchmark(
     rank_data = {
         **metadata,
         "rank": rank,
+        "local_rank": device.index,
+        "hostname": socket.gethostname(),
         "routed_assignments_per_destination_rank": moe.sent_assignments,
         "received_tokens_per_expert": moe.splits.tolist(),
         "rounds": samples,
     }
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(rank_data, indent=2) + "\n")
-    all_samples = [{} for _ in range(WORLD_SIZE)] if rank == 0 else None
+    all_samples = [{} for _ in range(world_size)] if rank == 0 else None
     dist.gather_object(samples, object_gather_list=all_samples, dst=0)
     if all_samples is not None:
         result = {**metadata, **_summary(all_samples, args.rounds)}
@@ -420,9 +427,10 @@ def _benchmark(
 
 
 def main() -> None:
-    """Run the matched four-rank experiment from torch.distributed.run."""
+    """Run the matched experiment across ranks started by torch.distributed.run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--gpus", type=int, help="Verify the total number of ranks launched by torchrun")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     parser.add_argument("--nccl-lib", type=Path)
@@ -444,15 +452,14 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     dist.init_process_group("gloo")
     try:
-        device, min_compute_capability = _check_distributed_devices(WORLD_SIZE)
-        if int(os.environ["LOCAL_WORLD_SIZE"]) != WORLD_SIZE:
-            raise RuntimeError("Launch all four ranks on one host")
-        rank = dist.get_rank()
-        selected_home = [configure_nccl_ep(args.nccl_ep_version, args.nccl_ep_home) if rank == 0 else None]
-        dist.broadcast_object_list(selected_home, src=0)
-        nccl_ep_home = selected_home[0]
-        if rank != 0:
-            configure_nccl_ep(args.nccl_ep_version, nccl_ep_home)
+        device, min_compute_capability = _check_distributed_devices(args.gpus)
+        world_size = dist.get_world_size()
+        if world_size < 3:
+            raise RuntimeError("NCCL multicast collectives require at least three GPUs")
+        if (args.size_mib * 2**20) % (2 * world_size) != 0:
+            raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
+        # Hosts can install the same EP version in different local build prefixes.
+        nccl_ep_home = configure_nccl_ep(args.nccl_ep_version, args.nccl_ep_home)
         torch.cuda.set_device(device)
         if torch.cuda.get_device_capability(device)[0] not in (9, 10):
             raise RuntimeError("This benchmark requires the device-side BF16 grouped GEMM path on SM90 or SM10x")
