@@ -6,7 +6,7 @@ set -euo pipefail
 
 nccl_ep_version="$1"
 shift
-launcher_args=("$@")
+launcher_args=("$nccl_ep_version" "$@")
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 reference_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
@@ -25,7 +25,7 @@ green_rs=0
 case_names=(moe-only ag-dispatch ag-combine rs-dispatch rs-combine ag-rs-dispatch ag-rs-combine)
 case_id=
 log_dir=
-suite=false
+suite=true
 output_dir=
 nccl_lib="${NCCL_LIB:-}"
 nccl_ep_home=
@@ -37,7 +37,7 @@ usage() {
     cat <<'USAGE'
        [--gpus N] [--nnodes N] [--node-rank N] [--master-addr ADDR] [--master-port PORT]
        [--copy-engine | --tma-ag] [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
-       [--suite] [--case-id NN] [--log-dir DIR]
+       [--suite | --all-cases] [--case-id NN] [--log-dir DIR]
        [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone and with AG, RS, or AG+RS at dispatch or
@@ -50,7 +50,8 @@ The default is 1024 MiB each for full AG output and RS input per GPU and
 CTA model. An explicit SM count selects a fixed partition.
 AG uses AllGather_STMC by default. --copy-engine selects multicast Copy Engine
 AG and supports --green-rs. --tma-ag selects AllGather_TmaSTMC.
---suite runs all numbered cases as separate jobs. --case-id selects one case.
+The default (--suite) runs all numbered cases as separate jobs.
+--case-id selects one numbered case. --all-cases puts all cases in one job.
 --log-dir sets the common parent of the case output directories.
 Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
 Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
@@ -67,6 +68,7 @@ die() { printf '%s\n' "$*" >&2; exit 2; }
 while (( $# )); do
     case "$1" in
         --suite) suite=true; shift;;
+        --all-cases) suite=false; shift;;
         --copy-engine) copy_engine=true; shift;;
         --tma-ag) tma_ag=true; shift;;
         --green-ag|--green-rs)
@@ -111,7 +113,7 @@ if [[ -n "$case_id" ]]; then
     case_name="${case_names[$((10#$case_id - 1))]}"
     case_stem="$case_id-$case_name-nccl-ep-$nccl_ep_version"
 elif $suite && [[ -n "$output_dir" ]]; then
-    die "Use --log-dir for the parent of all --suite outputs"
+    die "Use --log-dir for the suite output root, or --all-cases for a single --output-dir"
 fi
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
@@ -209,7 +211,7 @@ if [[ -z "$output_dir" ]]; then
         port="$master_port"
         for index in "${!case_names[@]}"; do
             printf -v child_id '%02d' "$((index + 1))"
-            "$BASH" "$script_dir/run_nccl_ep_common.sh" "$nccl_ep_version" "${launcher_args[@]}" \
+            "$BASH" "$script_dir/run_nccl_ep_common.sh" "${launcher_args[@]}" \
                 --case-id "$child_id" --master-port "$port"
             if (( nnodes > 1 )); then port=$((port + 1)); fi
         done
@@ -217,7 +219,7 @@ if [[ -z "$output_dir" ]]; then
     fi
     if [[ -n "$case_id" ]]; then
         # Use -tma for the suite root and retain -tma-ag in case and report names.
-        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-suite${transport_tag%-ag}}"
+        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-suite-${total_gpus}gpu${transport_tag%-ag}}"
     else
         log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version}"
     fi

@@ -16,15 +16,15 @@ NCCL-EP 先在独立 communicator 上完成初始化，使用普通优先级流�
 
 ```bash
 qos=examples/gb200/nvls-collective-qos
-bash "$qos/run_gb200_nccl_ep_v2.sh" --suite --gpus 4 --nnodes 1 --profile none
-bash "$qos/run_gb200_nccl_ep_v3.sh" --suite --gpus 4 --nnodes 1 --profile none
+bash "$qos/run_gb200_nccl_ep_v2.sh" --gpus 4 --nnodes 1 --profile none
+bash "$qos/run_gb200_nccl_ep_v3.sh" --gpus 4 --nnodes 1 --profile none
 ```
 
 `run_gb200_nccl_ep_v2.sh` 默认使用 TE 2.21 附带的 NCCL-EP 0.2.0。`run_gb200_nccl_ep_v3.sh` 使用 NCCL-EP 0.3.0，优先读取已设置的 `NCCL_EP_HOME`，默认从 `nccl/nccl-extensions-v0.2.0/build/nccl-2.32.3.*` 中选择最近的完整构建。两者均可用 `--nccl-ep-home DIR` 指向指定的安装前缀。每个 rank 通过 `ncclEpGetVersion` 校验实际加载的库，记录版本和路径。为版本对照使用同一份 NCCL 2.32.3 库，可通过 `--nccl-lib PATH` 指定。[0.3.0 安装脚本](../../../install/install-nccl-2.32.3-ep-0.3.0.sh)
 
 ### 编号用例
 
-`--suite` 依次启动下面 7 组。编号在两种 EP 版本和三种 AG 路径中通用。`--case-id NN` 可单跑一组。重叠组每轮分别计时目标用例和 `moe-only` 对照，用于计算同 rank、同轮的 EP 慢速比。
+默认依次启动下面 7 组，也可显式传 `--suite`。编号在两种 EP 版本和三种 AG 路径中通用。`--case-id NN` 可单跑一组。每组只运行自己的用例，`01` 提供独立的 `moe-only` 对照。
 
 | 编号 | 用例 |
 | --- | --- |
@@ -36,7 +36,7 @@ bash "$qos/run_gb200_nccl_ep_v3.sh" --suite --gpus 4 --nnodes 1 --profile none
 | `06` | `ag-rs-dispatch` |
 | `07` | `ag-rs-combine` |
 
-v2 和 v3 的编号结果都保存在 `results/gb200/nvls-collective-qos/` 下，STMC、Copy Engine 和 TMA 分别使用 `nccl-ep-suite/`、`nccl-ep-suite-copy-engine/` 和 `nccl-ep-suite-tma/`。可用 `--log-dir DIR` 自定义父目录。一次 `--suite` 共享一份运行时间戳。目录名和 Nsight 文件名以同一编号和用例名开头，并标出 EP 版本及所选 AG 路径。`command.txt` 记录该组的具体命令，`summary.json` 记录 `case_id` 和 `case`。
+v2 和 v3 的编号结果都保存在 `results/gb200/nvls-collective-qos/` 下。以 32 卡为例，STMC、Copy Engine 和 TMA 分别使用 `nccl-ep-suite-32gpu/`、`nccl-ep-suite-32gpu-copy-engine/` 和 `nccl-ep-suite-32gpu-tma/`。可用 `--log-dir DIR` 自定义父目录。一次套件运行共享一份时间戳。目录名和 Nsight 文件名以同一编号和用例名开头，并标出 EP 版本及所选 AG 路径。`command.txt` 记录该组的具体命令，`summary.json` 记录 `case_id` 和 `case`。
 
 ```bash
 bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 06 --copy-engine --profile nsys --dry-run
@@ -44,7 +44,7 @@ bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 06 --copy-engine --profile nsys --
 
 ### AllGather 路径对照
 
-两个版本都支持以下三种 AG 路径。固定 EP 版本、GPU 数、数据量和 SM 分区，分别运行三种路径，再按用例比较 `summary.json` 的 `ep_comparison`。
+两个版本都支持以下三种 AG 路径。固定 EP 版本、GPU 数、数据量和 SM 分区，分别运行三种路径，再按用例比较各组的 `summary.json`。
 
 | 参数 | AllGather | `ag_transport` |
 | --- | --- | --- |
@@ -53,8 +53,8 @@ bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 06 --copy-engine --profile nsys --
 | `--tma-ag` | `AllGather_TmaSTMC` | `tma-stmc` |
 
 ```bash
-bash "$qos/run_gb200_nccl_ep_v2.sh" --suite --profile none --copy-engine
-bash "$qos/run_gb200_nccl_ep_v2.sh" --suite --profile none --tma-ag
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile none --copy-engine
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile none --tma-ag
 ```
 
 两种可选路径都要求所有 rank 具有至少 10.0 的 compute capability。Copy Engine AG 可配合 `--green-rs`，`--green-ag` 用于 CUDA kernel 版 AG。结果目录和 Nsight 报告名带 `copy-engine` 或 `tma-ag`。
@@ -67,12 +67,12 @@ bash "$qos/run_gb200_nccl_ep_v2.sh" --suite --profile none --tma-ag
 
 ```bash
 qos=examples/gb200/nvls-collective-qos
-bash "$qos/run_gb200_nccl_ep_v2.sh" --suite --gpus 32 --nnodes 8 \
+bash "$qos/run_gb200_nccl_ep_v2.sh" --gpus 32 --nnodes 8 \
     --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port 29500 \
     --profile none --log-dir "$LOG_DIR"
 ```
 
-将 `--suite` 换为 `--case-id 06` 即可单跑第 6 组。将 `--profile none` 换为 `--profile nsys` 可在每台 host 采集报告。启动器也读取 `RANK` 和 `DLC_MASTER_ADDR`，命令行参数可覆盖环境变量。多机套件用起始端口减 1 同步时间戳，7 组从起始端口依次使用 7 个端口。上面的命令使用 `29499` 至 `29506`。所有 host 设置相同的 `RUN_TIME` 时可省去时间戳同步。
+加上 `--case-id 06` 即可单跑第 6 组。将 `--profile none` 换为 `--profile nsys` 可在每台 host 采集报告。启动器也读取 `RANK` 和 `DLC_MASTER_ADDR`，命令行参数可覆盖环境变量。多机套件用起始端口减 1 同步时间戳，7 组从起始端口依次使用 7 个端口。上面的命令使用 `29499` 至 `29506`。所有 host 设置相同的 `RUN_TIME` 时可省去时间戳同步。
 
 Gloo 网卡由仓库的 [网卡选择脚本](../../../scripts/scale-down/common/gloo_socket_ifname.sh) 检查。优先使用 IPv4 可用的 `GLOO_SOCKET_IFNAME`，也接受 `GLOO_IFNAME`。自动选择时单机优先 `eth0`，多机优先 `bond1`，另一个作为备选。`NCCL_SOCKET_IFNAME` 默认使用同一接口。多主机运行启用 NCCL MNNVL 和 cuMem，并校验 AG 和 RS 实际使用的 multicast 路径。
 
@@ -89,9 +89,9 @@ Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 too
 
 ## 结果
 
-每组默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。直接启动且省略 `--suite` 和 `--case-id` 时，7 个用例会在同一次启动的每轮分别计时，默认结果位于 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`。可用 `--output-dir` 指定单次启动的目录。
+每组默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。显式传 `--all-cases` 可在一次启动的每轮分别计时全部 7 个用例，默认结果位于 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`。可用 `--output-dir` 指定单次启动的目录。
 
-`summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。
+`summary.json` 的 `median_max_rank_ms` 汇总各组最慢 rank 的阶段耗时。默认套件可用重叠组的阶段耗时除以 `01` 组对应阶段的耗时，比较独立作业的中位数。`ep_comparison` 记录实测重叠次数。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`--all-cases` 还会用有重叠的样本与同 rank、同轮的 MoE 单跑配对，计算 `median_paired_slowdown`。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。
 
 以 `--profile none` 比较耗时。`--profile nsys` 在每个 host 为本组采集一份报告，编号用例的报告名形如 `06-ag-rs-dispatch-nccl-ep-0.2.0-1024MiB-10rounds-copy-engine-gpu32-node0.nsys-rep`。启用 Green Context 时，名称还会带上分区选项。多机运行的各 host 资料在编号目录的 `node<N>` 子目录，全局汇总写到该组的 `node0/summary.json`。按 `nvls-moe/<case>/<rank>/<round>/<op>` 的 NVTX 区间核对目标用例和对照。
 

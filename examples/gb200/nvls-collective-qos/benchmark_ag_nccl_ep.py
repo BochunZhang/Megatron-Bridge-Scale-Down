@@ -216,6 +216,7 @@ def _event_overlap_ms(sample: dict[str, float], *operations: str) -> float:
 
 def _summary(rank_timings: list[dict[str, list[dict[str, float]]]], rounds: int) -> dict[str, object]:
     cases = rank_timings[0]
+    has_paired_baseline = "moe-only" in cases
     medians = {
         case: {
             f"{operation}_ms": median(
@@ -233,16 +234,18 @@ def _summary(rank_timings: list[dict[str, list[dict[str, float]]]], rounds: int)
         overlap_key = case.replace("-", "_") + "_event_overlap_ms"
         ratios = []
         overlapping_rounds = 0
+        overlapping_rank_rounds = 0
         for i in range(rounds):
-            paired = [
-                rank[case][i][f"{phase}_ms"] / rank["moe-only"][i][f"{phase}_ms"]
-                for rank in rank_timings
-                if rank[case][i][overlap_key] > 0
-            ]
-            overlapping_rounds += bool(paired)
-            ratios.extend(paired)
+            overlapping = [rank for rank in rank_timings if rank[case][i][overlap_key] > 0]
+            overlapping_rounds += bool(overlapping)
+            overlapping_rank_rounds += len(overlapping)
+            if has_paired_baseline:
+                ratios.extend(
+                    rank[case][i][f"{phase}_ms"] / rank["moe-only"][i][f"{phase}_ms"] for rank in overlapping
+                )
         comparisons[case] = {
             "rounds_with_event_overlap": overlapping_rounds,
+            "rank_rounds_with_event_overlap": overlapping_rank_rounds,
             "rank_round_pairs": len(ratios),
             "median_paired_slowdown": median(ratios) if ratios else None,
         }
@@ -261,9 +264,7 @@ def _benchmark(
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
-    cases = tuple(OPERATIONS)
-    if args.case is not None:
-        cases = ("moe-only",) if args.case == "moe-only" else ("moe-only", args.case)
+    cases = tuple(OPERATIONS) if args.case is None else (args.case,)
     collective_names = tuple(name for name in ("ag", "rs") if any(name in OPERATIONS[case] for case in cases))
     nccl = _loaded_nccl()
     library = Path(nccl._name).resolve()
@@ -361,10 +362,12 @@ def _benchmark(
 
     control = torch.cuda.Stream(device=device)
     torch.cuda.synchronize(device)
-    _run_round(collectives, moe, control, case="moe-only", round_index=-1)
-    moe.validate()
-    reference = moe.output.clone()
-    torch.cuda.synchronize(device)
+    reference = None
+    if "moe-only" in cases:
+        _run_round(collectives, moe, control, case="moe-only", round_index=-1)
+        moe.validate()
+        reference = moe.output.clone()
+        torch.cuda.synchronize(device)
 
     gate = LaunchGate(timeout_s=30.0)
     cleanup.callback(gate.close)
@@ -372,7 +375,8 @@ def _benchmark(
         for _ in range(WARMUP_ROUNDS):
             _run_round(collectives, moe, control, case=case, round_index=-1, gate=gate)
         moe.validate()
-        torch.testing.assert_close(moe.output, reference, rtol=0.02, atol=0.005)
+        if reference is not None:
+            torch.testing.assert_close(moe.output, reference, rtol=0.02, atol=0.005)
     for collective in collectives.values():
         collective.validate()
     dist.barrier()
@@ -450,7 +454,7 @@ def main() -> None:
     parser.add_argument("--gpus", type=int, help="Verify the total number of ranks launched by torchrun")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
-    parser.add_argument("--case", choices=tuple(OPERATIONS), help="Measure one case and its paired MoE-only control")
+    parser.add_argument("--case", choices=tuple(OPERATIONS), help="Measure one case")
     parser.add_argument("--case-id", help="Case number assigned by the launcher")
     parser.add_argument("--nccl-lib", type=Path)
     parser.add_argument("--nccl-ep-version", choices=EP_VERSIONS, required=True)

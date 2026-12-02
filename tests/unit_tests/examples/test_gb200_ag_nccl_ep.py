@@ -40,6 +40,7 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
         [
             "bash",
             str(launcher),
+            "--all-cases",
             "--profile",
             profile,
             "--size-mib",
@@ -96,6 +97,7 @@ def test_ag_nccl_ep_launcher_selects_ag_transport(
         [
             "bash",
             str(launcher),
+            "--all-cases",
             "--gpus",
             "32",
             "--nnodes",
@@ -167,7 +169,7 @@ def test_ag_nccl_ep_launcher_uses_four_ranks_per_host(
     monkeypatch.setenv("GLOO_IFNAME", gloo_override)
     output = tmp_path / "ag-ep"
     result = subprocess.run(
-        ["bash", str(launcher), "--gpus", "32", "--output-dir", str(output), "--dry-run"],
+        ["bash", str(launcher), "--all-cases", "--gpus", "32", "--output-dir", str(output), "--dry-run"],
         check=True,
         capture_output=True,
         text=True,
@@ -203,7 +205,6 @@ def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
         [
             "bash",
             str(LAUNCHERS[0][1]),
-            "--suite",
             "--copy-engine",
             "--gpus",
             "32",
@@ -238,25 +239,48 @@ def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
+@pytest.mark.parametrize(("gpus", "hosts"), [("4", "1"), ("32", "8")])
 @pytest.mark.parametrize(
-    ("flags", "root_name"),
-    [((), "nccl-ep-suite"), (("--copy-engine",), "nccl-ep-suite-copy-engine"), (("--tma-ag",), "nccl-ep-suite-tma")],
+    ("flags", "suffix"),
+    [((), ""), (("--copy-engine",), "-copy-engine"), (("--tma-ag",), "-tma")],
 )
 def test_nccl_ep_numbered_results_default_to_transport_root(
-    monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path, flags: tuple[str, ...], root_name: str
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    launcher: Path,
+    gpus: str,
+    hosts: str,
+    flags: tuple[str, ...],
+    suffix: str,
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("NCCL_LIB", "")
     result = subprocess.run(
-        ["bash", str(launcher), "--case-id", "06", "--nnodes", "1", "--node-rank", "0", "--dry-run", *flags],
+        [
+            "bash",
+            str(launcher),
+            "--case-id",
+            "06",
+            "--gpus",
+            gpus,
+            "--nnodes",
+            hosts,
+            "--node-rank",
+            "0",
+            "--master-addr",
+            "node0.example",
+            "--dry-run",
+            *flags,
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
     args = shlex.split(result.stdout)
     output = Path(args[args.index("--output-dir") + 1])
-    assert output.parent.name == root_name
-    assert output.name.startswith(f"06-ag-rs-dispatch-nccl-ep-{version}-")
+    case_dir = output if hosts == "1" else output.parent
+    assert case_dir.parent.name == f"nccl-ep-suite-{gpus}gpu{suffix}"
+    assert case_dir.name.startswith(f"06-ag-rs-dispatch-nccl-ep-{version}-")
 
 
 @pytest.mark.unit
@@ -313,6 +337,7 @@ def test_ag_nccl_ep_builds_shared_green_context_helper(
     command = [
         "bash",
         str(launcher),
+        "--all-cases",
         "--profile",
         "none",
         "--output-dir",
