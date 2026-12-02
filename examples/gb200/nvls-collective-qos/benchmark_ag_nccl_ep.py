@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Measure NCCL-EP dispatch and combine with concurrent symmetric multicast AllGather."""
+"""Measure NCCL-EP dispatch and combine with concurrent symmetric AG and RS."""
 
 from __future__ import annotations
 
@@ -19,14 +19,15 @@ from statistics import median
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from nccl_ep_loader import EP_VERSIONS, configure_nccl_ep, require_loaded_nccl_ep
 from torch.cuda import nvtx
-from transformer_engine.pytorch import ep
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nvls-collective-gemm-background"))
 
 from benchmark import (  # noqa: E402
     DEFAULT_ROUNDS,
+    RS_KERNEL,
     WARMUP_ROUNDS,
     LaunchGate,
     _check_distributed_devices,
@@ -50,15 +51,24 @@ FFN_HIDDEN_SIZE = 2048
 TOP_K = 10
 SEED = 2026
 AG_KERNEL = "AllGather_STMC"
+COLLECTIVES = {"ag": ("AllGather", AG_KERNEL), "rs": ("ReduceScatter", RS_KERNEL)}
+MOE_PHASES = ("dispatch", "experts", "combine")
 OPERATIONS = {
-    "moe-only": ("dispatch", "experts", "combine"),
-    "ag-dispatch": ("ag", "dispatch", "experts", "combine"),
+    "moe-only": MOE_PHASES,
+    "ag-dispatch": ("ag", *MOE_PHASES),
     "ag-combine": ("dispatch", "experts", "ag", "combine"),
+    "rs-dispatch": ("rs", *MOE_PHASES),
+    "rs-combine": ("dispatch", "experts", "rs", "combine"),
+    "ag-rs-dispatch": ("ag", "rs", *MOE_PHASES),
+    "ag-rs-combine": ("dispatch", "experts", "ag", "rs", "combine"),
 }
 
 
 class _MoELayer:
     def __init__(self, device: torch.device, *, stream: torch.cuda.Stream, cleanup: ExitStack) -> None:
+        from transformer_engine.pytorch import ep
+
+        self.ep = ep
         rank = dist.get_rank()
         num_experts = EXPERTS_PER_GPU * WORLD_SIZE
         capacity = TOKENS_PER_GPU * TOP_K * WORLD_SIZE
@@ -115,7 +125,7 @@ class _MoELayer:
         )
 
     def dispatch(self) -> None:
-        ep.ep_dispatch(
+        self.ep.ep_dispatch(
             self.buffer,
             self.tokens,
             self.indices,
@@ -133,7 +143,7 @@ class _MoELayer:
         self.expert_out[: self.received_rows].copy_(F.grouped_mm(hidden, self.down_weight, offs=self.offsets))
 
     def combine(self) -> None:
-        self.output = ep.ep_combine(self.buffer, self.expert_out, num_local_tokens=TOKENS_PER_GPU)
+        self.output = self.ep.ep_combine(self.buffer, self.expert_out, num_local_tokens=TOKENS_PER_GPU)
 
     def validate(self) -> None:
         torch.testing.assert_close(self.buffer.tokens_per_expert.cpu(), self.splits, rtol=0, atol=0)
@@ -142,7 +152,7 @@ class _MoELayer:
 
 
 def _run_round(
-    ag: _SymmetricCollective,
+    collectives: dict[str, _SymmetricCollective],
     moe: _MoELayer,
     control: torch.cuda.Stream,
     *,
@@ -150,8 +160,10 @@ def _run_round(
     round_index: int,
     gate: LaunchGate | None = None,
 ) -> dict[str, float]:
-    launches = {"ag": ag.launch, "dispatch": moe.dispatch, "experts": moe.experts, "combine": moe.combine}
-    operations = [(name, ag.stream if name == "ag" else moe.stream, (launches[name],)) for name in OPERATIONS[case]]
+    streams = {name: collective.stream for name, collective in collectives.items()}
+    launches = {name: collective.launch for name, collective in collectives.items()}
+    launches.update(dispatch=moe.dispatch, experts=moe.experts, combine=moe.combine)
+    operations = [(name, streams.get(name, moe.stream), (launches[name],)) for name in OPERATIONS[case]]
     timing = _RoundTiming(operations, capture=False)
     rank = dist.get_rank()
     if gate is not None:
@@ -159,7 +171,9 @@ def _run_round(
     try:
         timing.origin.record(control)
         for name, stream, (launch,) in operations:
-            ready = timing.intervals["experts"][1] if name == "ag" and case == "ag-combine" else timing.origin
+            ready = (
+                timing.intervals["experts"][1] if name in collectives and case.endswith("-combine") else timing.origin
+            )
             start, end = timing.intervals[name]
             with torch.cuda.stream(stream):
                 stream.wait_event(ready)
@@ -181,38 +195,50 @@ def _run_round(
     dist.barrier()
 
     sample = timing.read()
-    if "ag" in timing.intervals:
-        ag_end = sample["ag_completion_ms"]
-        ag_start = ag_end - sample["ag_ms"]
-        for phase in ("dispatch", "experts", "combine"):
-            phase_end = sample[f"{phase}_completion_ms"]
-            phase_start = phase_end - sample[f"{phase}_ms"]
-            sample[f"ag_{phase}_event_overlap_ms"] = max(0.0, min(ag_end, phase_end) - max(ag_start, phase_start))
+    active = tuple(name for name in collectives if name in timing.intervals)
+    for name in active:
+        for phase in MOE_PHASES:
+            sample[f"{name}_{phase}_event_overlap_ms"] = _event_overlap_ms(sample, name, phase)
+    if len(active) == 2:
+        sample["ag_rs_event_overlap_ms"] = _event_overlap_ms(sample, *active)
+        for phase in MOE_PHASES:
+            sample[f"ag_rs_{phase}_event_overlap_ms"] = _event_overlap_ms(sample, *active, phase)
     return sample
+
+
+def _event_overlap_ms(sample: dict[str, float], *operations: str) -> float:
+    end = min(sample[f"{operation}_completion_ms"] for operation in operations)
+    begin = max(sample[f"{operation}_completion_ms"] - sample[f"{operation}_ms"] for operation in operations)
+    return max(0.0, end - begin)
 
 
 def _summary(rank_timings: list[dict[str, list[dict[str, float]]]], rounds: int) -> dict[str, object]:
     medians = {
         case: {
-            key: median(max(rank[case][i][key] for rank in rank_timings) for i in range(rounds))
-            for key in ("dispatch_ms", "experts_ms", "combine_ms", "makespan_ms")
+            f"{operation}_ms": median(
+                max(rank[case][i][f"{operation}_ms"] for rank in rank_timings) for i in range(rounds)
+            )
+            for operation in (*operations, "makespan")
         }
-        for case in OPERATIONS
+        for case, operations in OPERATIONS.items()
     }
     comparisons = {}
-    for phase in ("dispatch", "combine"):
-        case = f"ag-{phase}"
+    for case in OPERATIONS:
+        if case == "moe-only":
+            continue
+        phase = case.rsplit("-", 1)[1]
+        overlap_key = case.replace("-", "_") + "_event_overlap_ms"
         ratios = []
         overlapping_rounds = 0
         for i in range(rounds):
             paired = [
                 rank[case][i][f"{phase}_ms"] / rank["moe-only"][i][f"{phase}_ms"]
                 for rank in rank_timings
-                if rank[case][i][f"ag_{phase}_event_overlap_ms"] > 0
+                if rank[case][i][overlap_key] > 0
             ]
             overlapping_rounds += bool(paired)
             ratios.extend(paired)
-        comparisons[phase] = {
+        comparisons[case] = {
             "rounds_with_event_overlap": overlapping_rounds,
             "rank_round_pairs": len(ratios),
             "median_paired_slowdown": median(ratios) if ratios else None,
@@ -226,6 +252,7 @@ def _benchmark(
     device: torch.device,
     *,
     min_compute_capability: tuple[int, int],
+    nccl_ep_home: Path | None,
     cleanup: ExitStack,
 ) -> None:
     rank = dist.get_rank()
@@ -237,49 +264,61 @@ def _benchmark(
     _check_nccl(nccl, nccl.ncclGetVersion(ctypes.byref(version)), "ncclGetVersion")
     if version.value < 23203:
         raise RuntimeError(f"NCCL 2.32.3 or newer is required, got version code {version.value}")
+    ag_signature = nccl.ncclAllGather.argtypes
+    nccl.ncclReduceScatter.argtypes = [*ag_signature[:4], ctypes.c_int, *ag_signature[4:]]
     low_priority, high_priority = torch.cuda.Stream.priority_range()
-    ag_bytes = args.size_mib * 2**20
+    size_bytes = args.size_mib * 2**20
     green_streams = {}
     partition_sms = {}
     auto_ctas = {}
     relaxed_coscheduling = False
-    if args.green_ag != 0:
-        if args.green_ag is None:
-            auto_ctas["ag"] = _default_green_ctas(
-                "ag",
+    reserved = {name: sms for name, sms in (("ag", args.green_ag), ("rs", args.green_rs)) if sms != 0}
+    if reserved:
+        auto_ctas = {
+            name: _default_green_ctas(
+                name,
                 world_size=WORLD_SIZE,
-                shard_bytes=ag_bytes // WORLD_SIZE,
+                shard_bytes=size_bytes // WORLD_SIZE,
                 min_compute_capability=min_compute_capability,
                 compute_capability=torch.cuda.get_device_capability(device),
             )
+            for name, sms in reserved.items()
+            if sms is None
+        }
         green_streams, partition_sms, relaxed_coscheduling = create_green_streams(
             device,
             library=args.green_lib,
-            reserved_sms={"ag": args.green_ag},
+            reserved_sms=reserved,
             auto_ctas=auto_ctas,
-            priorities={"ag": high_priority, "moe": low_priority},
+            priorities={"ag": high_priority, "rs": high_priority, "moe": low_priority},
             cleanup=cleanup,
         )
         logger.info("Rank %d Green Context SM partitions %s", rank, partition_sms)
-    ag = _SymmetricCollective(
-        nccl,
-        device,
-        name="ag",
-        size_bytes=ag_bytes,
-        priority=high_priority,
-        cleanup=cleanup,
-        stream=green_streams.get("ag"),
-        cta_count=auto_ctas.get("ag"),
-        relaxed_coscheduling=relaxed_coscheduling,
-    )
-    ag.launch()
-    ag.stream.synchronize()
-    ag.validate()
+    collectives = {
+        name: _SymmetricCollective(
+            nccl,
+            device,
+            name=name,
+            size_bytes=size_bytes,
+            priority=high_priority,
+            cleanup=cleanup,
+            stream=green_streams.get(name),
+            cta_count=auto_ctas.get(name),
+            relaxed_coscheduling=relaxed_coscheduling,
+        )
+        for name in COLLECTIVES
+    }
+    for collective in collectives.values():
+        collective.launch()
+        collective.stream.synchronize()
+        collective.validate()
     if rank == 0:
-        # Verify the registered AG path before adding the EP communicator to the log.
+        # Verify both registered paths before adding the EP communicator to the log.
         nccl_log = nccl_debug_path(os.environ["NCCL_DEBUG_FILE"], hostname=socket.gethostname(), pid=os.getpid())
         _validate_nccl_routing(
-            nccl_log, expected={"AllGather": f"Symmetric/{AG_KERNEL}"}, shard_bytes=ag_bytes // WORLD_SIZE
+            nccl_log,
+            expected={function: f"Symmetric/{kernel}" for function, kernel in COLLECTIVES.values()},
+            shard_bytes=size_bytes // WORLD_SIZE,
         )
     dist.barrier()
 
@@ -287,9 +326,11 @@ def _benchmark(
     if moe_stream is None:
         moe_stream = torch.cuda.Stream(device=device, priority=low_priority)
     moe = _MoELayer(device, stream=moe_stream, cleanup=cleanup)
+    ep_library, ep_version = require_loaded_nccl_ep(args.nccl_ep_version, home=nccl_ep_home)
+    logger.info("Rank %d loaded NCCL-EP %s from %s", rank, ep_version, ep_library)
     control = torch.cuda.Stream(device=device)
     torch.cuda.synchronize(device)
-    _run_round(ag, moe, control, case="moe-only", round_index=-1)
+    _run_round(collectives, moe, control, case="moe-only", round_index=-1)
     moe.validate()
     reference = moe.output.clone()
     torch.cuda.synchronize(device)
@@ -298,10 +339,11 @@ def _benchmark(
     cleanup.callback(gate.close)
     for case in OPERATIONS:
         for _ in range(WARMUP_ROUNDS):
-            _run_round(ag, moe, control, case=case, round_index=-1, gate=gate)
+            _run_round(collectives, moe, control, case=case, round_index=-1, gate=gate)
         moe.validate()
         torch.testing.assert_close(moe.output, reference, rtol=0.02, atol=0.005)
-    ag.validate()
+    for collective in collectives.values():
+        collective.validate()
     dist.barrier()
 
     cases = tuple(OPERATIONS)
@@ -314,7 +356,7 @@ def _benchmark(
         for i in range(args.rounds):
             offset = i % len(cases)
             for case in cases[offset:] + cases[:offset]:
-                samples[case].append(_run_round(ag, moe, control, case=case, round_index=i, gate=gate))
+                samples[case].append(_run_round(collectives, moe, control, case=case, round_index=i, gate=gate))
     finally:
         if capture_owner:
             torch.cuda.profiler.stop()
@@ -327,18 +369,25 @@ def _benchmark(
         "hidden_size": HIDDEN_SIZE,
         "ffn_hidden_size": FFN_HIDDEN_SIZE,
         "seed": SEED,
-        "ag_output_bytes_per_gpu": ag_bytes,
+        "ag_output_bytes_per_gpu": size_bytes,
+        "rs_input_bytes_per_gpu": size_bytes,
         "ag_kernel": AG_KERNEL,
+        "rs_kernel": RS_KERNEL,
         "profiled": args.profile,
         "nccl_library": str(library),
         "nccl_version_code": version.value,
-        "nccl_ep_home": os.environ.get("NCCL_EP_HOME"),
+        "nccl_ep_home": str(nccl_ep_home) if nccl_ep_home is not None else None,
+        "nccl_ep_library": str(ep_library),
+        "nccl_ep_version": ep_version,
         "gpu_name": torch.cuda.get_device_name(device),
         "ag_stream_priority": high_priority,
+        "rs_stream_priority": high_priority,
         "moe_stream_priority": low_priority,
         "green_ag": "auto" if args.green_ag is None else args.green_ag,
+        "green_rs": "auto" if args.green_rs is None else args.green_rs,
         "green_partition_sms": partition_sms,
         "green_ag_auto_ctas": auto_ctas.get("ag"),
+        "green_rs_auto_ctas": auto_ctas.get("rs"),
         "green_relaxed_coscheduling": relaxed_coscheduling,
     }
     rank_data = {
@@ -364,16 +413,20 @@ def main() -> None:
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     parser.add_argument("--nccl-lib", type=Path)
+    parser.add_argument("--nccl-ep-version", choices=EP_VERSIONS, required=True)
+    parser.add_argument("--nccl-ep-home", type=Path)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--green-ag", type=int, nargs="?", default=0, const=None, metavar="SMS")
+    parser.add_argument("--green-rs", type=int, nargs="?", default=0, const=None, metavar="SMS")
     parser.add_argument("--green-lib", type=Path)
     args = parser.parse_args()
     if args.size_mib <= 0 or args.rounds <= 0:
         parser.error("--size-mib and --rounds must be positive integers")
-    if args.green_ag is not None and args.green_ag < 0:
-        parser.error("--green-ag needs a nonnegative SM count")
-    if args.green_ag != 0 and args.green_lib is None:
-        parser.error("Run the launcher to build --green-lib for --green-ag")
+    green_counts = (args.green_ag, args.green_rs)
+    if any(count is not None and count < 0 for count in green_counts):
+        parser.error("Green Context SM counts must be nonnegative")
+    if any(count != 0 for count in green_counts) and args.green_lib is None:
+        parser.error("Run the launcher to build --green-lib")
 
     logging.basicConfig(level=logging.INFO)
     dist.init_process_group("gloo")
@@ -381,11 +434,19 @@ def main() -> None:
         device, min_compute_capability = _check_distributed_devices(WORLD_SIZE)
         if int(os.environ["LOCAL_WORLD_SIZE"]) != WORLD_SIZE:
             raise RuntimeError("Launch all four ranks on one host")
+        rank = dist.get_rank()
+        selected_home = [configure_nccl_ep(args.nccl_ep_version, args.nccl_ep_home) if rank == 0 else None]
+        dist.broadcast_object_list(selected_home, src=0)
+        nccl_ep_home = selected_home[0]
+        if rank != 0:
+            configure_nccl_ep(args.nccl_ep_version, nccl_ep_home)
         torch.cuda.set_device(device)
         if torch.cuda.get_device_capability(device)[0] not in (9, 10):
             raise RuntimeError("This benchmark requires the device-side BF16 grouped GEMM path on SM90 or SM10x")
         with ExitStack() as cleanup:
-            _benchmark(args, device, min_compute_capability=min_compute_capability, cleanup=cleanup)
+            _benchmark(
+                args, device, min_compute_capability=min_compute_capability, nccl_ep_home=nccl_ep_home, cleanup=cleanup
+            )
     finally:
         dist.destroy_process_group()
 

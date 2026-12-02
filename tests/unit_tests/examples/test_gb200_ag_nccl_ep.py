@@ -1,30 +1,34 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib.util
+import os
 import shlex
 import subprocess
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 
 GB200_EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "gb200"
 QOS = GB200_EXAMPLES / "nvls-collective-qos"
-LAUNCHER = QOS / "03-ag-nccl-ep.sh"
+LAUNCHERS = (("0.2.0", QOS / "run_gb200_nccl_ep_v2.sh"), ("0.3.0", QOS / "run_gb200_nccl_ep_v3.sh"))
 BENCHMARK = QOS / "benchmark_ag_nccl_ep.py"
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("profile", ["none", "nsys"])
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
 def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str, version: str, launcher: Path
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7,8")
     monkeypatch.setenv("NCCL_LIB", "")
     monkeypatch.setenv("NSYS_BIN", "/opt/nsight/bin/nsys")
     output = tmp_path / "ag-ep"
     result = subprocess.run(
-        ["bash", str(LAUNCHER), "--profile", profile, "--size-mib", "512", "--output-dir", str(output), "--dry-run"],
+        ["bash", str(launcher), "--profile", profile, "--size-mib", "512", "--output-dir", str(output), "--dry-run"],
         check=True,
         capture_output=True,
         text=True,
@@ -32,27 +36,40 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
     args = shlex.split(result.stdout)
     assert not output.exists()
     assert args[:3] == ["env", "CUDA_DEVICE_ORDER=PCI_BUS_ID", "CUDA_VISIBLE_DEVICES=4,5,6,7"]
-    assert "NCCL_SYM_KERNEL=allgather:AllGather_STMC" in args
+    assert "NCCL_SYM_KERNEL=allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC" in args
     assert "NCCL_SYM_TMA_ENABLE=0" in args
     assert "--nproc-per-node=4" in args
     assert str(BENCHMARK) in args
+    assert args[args.index("--nccl-ep-version") + 1] == version
     assert args[args.index("--size-mib") + 1] == "512"
     assert ("--profile" in args) == (profile == "nsys")
     assert ("--gpu-metrics-devices=cuda-visible" in args) == (profile == "nsys")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("sms", [None, "8"])
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
 def test_ag_nccl_ep_builds_shared_green_context_helper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sms: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("CUDA_HOME", "/opt/cuda")
     monkeypatch.setenv("CXX", "c++")
     output = tmp_path / "green"
-    command = ["bash", str(LAUNCHER), "--profile", "none", "--output-dir", str(output), "--dry-run", "--green-ag"]
-    if sms is not None:
-        command.append(sms)
+    ep_home = tmp_path / "ep build"
+    command = [
+        "bash",
+        str(launcher),
+        "--profile",
+        "none",
+        "--output-dir",
+        str(output),
+        "--nccl-ep-home",
+        str(ep_home),
+        "--dry-run",
+        "--green-ag",
+        "--green-rs",
+        "8",
+    ]
     result = subprocess.run(command, check=True, capture_output=True, text=True)
     build, launch = map(shlex.split, result.stdout.splitlines())
     assert not output.exists()
@@ -62,4 +79,73 @@ def test_ag_nccl_ep_builds_shared_green_context_helper(
     assert str(GB200_EXAMPLES / "nvls-collective-gemm-background/green_context.cc") in build
     assert build[-2:] == ["-o", lib]
     assert launch[launch.index("--green-lib") + 1] == lib
-    assert launch[launch.index("--green-ag") + 1 :] == ([] if sms is None else [sms])
+    assert launch[launch.index("--green-ag") :] == ["--green-ag", "--green-rs", "8"]
+    assert launch[launch.index("--nccl-ep-version") + 1] == version
+    assert launch[launch.index("--nccl-ep-home") + 1] == str(ep_home)
+
+
+@pytest.fixture
+def ep_loader() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("qos_nccl_ep_loader", QOS / "nccl_ep_loader.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _installed_ep(home: Path, *, mtime: int) -> Path:
+    library = home / "lib/libnccl_ep.so.0.3.0"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"stub")
+    os.utime(library, ns=(mtime, mtime))
+    (library.parent / "libnccl_ep.so").symlink_to(library.name)
+    header = home / "include/nccl_ep/device/ht_ep.cuh"
+    header.parent.mkdir(parents=True)
+    header.touch()
+    return library
+
+
+@pytest.mark.unit
+def test_v3_uses_latest_complete_installer_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ep_loader: ModuleType
+) -> None:
+    monkeypatch.setenv("NCCL_EP_HOME", "")
+    monkeypatch.setenv("NCCL_EP_JIT_SOURCE_DIR", str(tmp_path / "previous"))
+    monkeypatch.setattr(ep_loader, "EP_V3_BUILD_ROOT", tmp_path)
+    older = tmp_path / "nccl-2.32.3.older"
+    latest = tmp_path / "nccl-2.32.3.latest"
+    _installed_ep(older, mtime=1_000_000_000)
+    _installed_ep(latest, mtime=2_000_000_000)
+    (tmp_path / "nccl-2.32.3.incomplete").mkdir()
+    assert ep_loader.configure_nccl_ep("0.3.0", None) == latest.resolve()
+    assert os.environ["NCCL_EP_HOME"] == str(latest.resolve())
+
+
+@pytest.mark.unit
+def test_v2_uses_bundled_build_when_the_shell_has_a_v3_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ep_loader: ModuleType
+) -> None:
+    monkeypatch.setenv("NCCL_EP_HOME", str(tmp_path))
+    monkeypatch.setenv("NCCL_EP_JIT_SOURCE_DIR", str(tmp_path))
+    assert ep_loader.configure_nccl_ep("0.2.0", None) is None
+    assert "NCCL_EP_HOME" not in os.environ
+    assert "NCCL_EP_JIT_SOURCE_DIR" not in os.environ
+
+
+@pytest.mark.unit
+def test_nccl_ep_checks_actual_native_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ep_loader: ModuleType
+) -> None:
+    library = _installed_ep(tmp_path, mtime=1_000_000_000).resolve()
+
+    def get_version(pointer):
+        pointer._obj.value = 300
+        return 0
+
+    monkeypatch.setattr(ep_loader, "_loaded_libraries", lambda: {library})
+    monkeypatch.setattr(
+        ep_loader.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(ncclEpGetVersion=get_version)
+    )
+    assert ep_loader.require_loaded_nccl_ep("0.3.0", home=tmp_path) == (library, "0.3.0")
+    with pytest.raises(RuntimeError, match=r"Expected NCCL-EP 0\.2\.0, but .* reports 0\.3\.0"):
+        ep_loader.require_loaded_nccl_ep("0.2.0", home=None)

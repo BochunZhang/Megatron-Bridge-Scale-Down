@@ -1,28 +1,40 @@
-# 4 卡 AG 与 NCCL-EP
+# 4 卡 AG、RS 与 NCCL-EP
 
-在同一台 GB200 的四张 NVLink GPU 上，对照 MoE 单跑、AG 与 dispatch 同时放行、AG 在专家计算完成后与 combine 同时放行。AG 使用对称窗口和高优先级流，固定运行 `AllGather_STMC`。NCCL-EP 使用独立 communicator 和普通优先级流。每卡用固定 seed 生成 4096 个 BF16 token 的路由，每卡 16 个专家，共 64 个，top-k=10。专家执行 hidden=8192、FFN=2048 的 grouped SwiGLU 前向。三组复用相同的输入、路由和权重。
+两个入口默认使用同一台 GB200 的四张 NVLink GPU。每卡用固定 seed 生成 4096 个 BF16 token 的路由，每卡 16 个专家，共 64 个，top-k=10。专家执行 hidden=8192、FFN=2048 的 grouped SwiGLU 前向。每个用例复用相同的输入、路由和权重。
 
-激活 PyTorch 2.13、启用了 NCCL-EP 的 TE 2.21 和 NCCL 2.32.3 环境，在仓库根目录运行。
+| 用例 | 在同一个 CUDA event 放行的操作 |
+| --- | --- |
+| `moe-only` | MoE 前向单跑 |
+| `ag-dispatch`、`rs-dispatch`、`ag-rs-dispatch` | AG、RS 或 AG+RS 与 dispatch |
+| `ag-combine`、`rs-combine`、`ag-rs-combine` | 专家计算结束后，AG、RS 或 AG+RS 与 combine |
+
+AG 和 RS 各使用独立 communicator、对称窗口和高优先级流，分别固定为 `AllGather_STMC` 和 `ReduceScatter_LDMC`。NCCL-EP 使用第三个 communicator 和普通优先级流。
+
+## 运行与版本选择
+
+激活 PyTorch 2.13、启用了 NCCL-EP 的 TE 2.21 和 NCCL 2.32.3 环境，从仓库根目录运行。
 
 ```bash
-qos=examples/gb200/nvls-collective-qos/03-ag-nccl-ep.sh
-bash "$qos" --profile none
-bash "$qos" --profile nsys
+qos=examples/gb200/nvls-collective-qos
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile none
+bash "$qos/run_gb200_nccl_ep_v3.sh" --profile none
 ```
+
+`run_gb200_nccl_ep_v2.sh` 默认使用 TE 2.21 附带的 NCCL-EP 0.2.0。`run_gb200_nccl_ep_v3.sh` 使用 NCCL-EP 0.3.0，优先读取已设置的 `NCCL_EP_HOME`，默认从 `nccl/nccl-extensions-v0.2.0/build/nccl-2.32.3.*` 中选择最近的完整构建。两者均可用 `--nccl-ep-home DIR` 指向指定的安装前缀。每个 rank 通过 `ncclEpGetVersion` 校验实际加载的库，记录版本和路径。为版本对照使用同一份 NCCL 2.32.3 库，可通过 `--nccl-lib PATH` 指定。[0.3.0 安装脚本](../../../install/install-nccl-2.32.3-ep-0.3.0.sh)
 
 ## Green Context
 
-加 `--green-ag` 后，AG 使用独立 SM 分区，dispatch、专家 GEMM 和 combine 都使用剩余 SM 分区。MoE 单跑时 AG 分区空闲，因此三组的 MoE SM 配额一致。专家 GEMM 使用 PyTorch 的 BF16 grouped GEMM，在当前 CUDA stream 上发起。裸 `--green-ag` 按 NCCL CTA 模型自动选择分区，也可以显式指定驱动支持的 SM 数。
+`--green-ag [SMS]` 和 `--green-rs [SMS]` 分别为 AG 和 RS 划出独立 SM 分区。MoE 使用剩余分区，每组都保留相同配额。未启用分区的 collective 也使用剩余 SM。裸开关按 NCCL CTA 模型自动选分区，显式数值使用驱动支持的 SM 数。专家 GEMM 使用 PyTorch 的 BF16 grouped GEMM，在当前 CUDA stream 上发起。
 
 ```bash
-bash "$qos" --profile none --green-ag
-bash "$qos" --profile nsys --green-ag 8
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile nsys --green-ag --green-rs
+bash "$qos/run_gb200_nccl_ep_v3.sh" --profile nsys --green-ag 8 --green-rs 8
 ```
 
-Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 toolkit 和驱动以及 C++ 编译器。可用 `CUDA_HOME` 和 `CXX` 指定工具链。每个 rank 的 `green_partition_sms` 记录实际分区，`ag` 和 `remaining` 分别对应 AG 和 MoE。两个分区仍共享 HBM 和 NVLink。[Green Context 实现说明](../nvls-collective-gemm-background/README.md#green-context-通信隔离)
+Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 toolkit 和驱动以及 C++ 编译器。可用 `CUDA_HOME` 和 `CXX` 指定工具链。每个 rank 的 `green_partition_sms` 记录实际分区。各分区共享 HBM 和 NVLink。[Green Context 实现说明](../nvls-collective-gemm-background/README.md#green-context-通信隔离)
 
 ## 结果
 
-每组默认测 10 轮，AG 完整输出为每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。结果默认写入 `results/gb200/nvls-collective-qos/03-ag-nccl-ep/`，可用 `--output-dir` 指定。
+每组默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。结果默认写入 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`，可用 `--output-dir` 指定。
 
-`summary.json` 汇总各组最慢 rank 的阶段耗时。对于 CUDA event 区间相交的样本，按同 rank、同轮与 MoE 单跑配对，`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。以 `--profile none` 比较耗时，用 `trace.nsys-rep` 的 `nvls-moe/…/ag`、`dispatch`、`experts` 和 `combine` NVTX 区间核对 kernel 的执行 context 和重叠。
+`summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。以 `--profile none` 比较耗时，用 `trace.nsys-rep` 的 `nvls-moe/…/ag`、`rs`、`dispatch`、`experts` 和 `combine` 区间核对 kernel 的执行 context 和重叠。
