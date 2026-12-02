@@ -189,9 +189,9 @@ wait for all hosts to finish between runs.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
-topology=(--nnodes 16 --gpu-ids 1)
-bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --megatron-lm "$MEGATRON_LM_CPU_PRIORITY_SOURCE"
-bash "$case_dir/run_tests.sh" --case 29 "${topology[@]}" --megatron-lm "$MEGATRON_LM_GPU_PRIORITY_SOURCE"
+topology=(--nnodes 16 --gpu-ids 1 --megatron-lm "$MEGATRON_LM_SOURCE")
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}"
+bash "$case_dir/run_tests.sh" --case 29 "${topology[@]}"
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --profile none
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 32 --profile none
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 64 --profile none
@@ -199,11 +199,10 @@ bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 128 --pr
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 --train-iters 5
 ```
 
-Use Megatron-LM branch `layer-by-layer-1129` for Case 28 and
-`codex/layer-by-layer-gpu-priority` for Case 29 on every tray. Case 28
-selects `layer_by_layer.copy_priority_backend=cpu` and Case 29 selects
-`gpu`. The CPU worker chooses the next ready chunk with one DMA chunk
-in flight per direction. The GPU backend prequeues the copy commands in
+Use the same Megatron-LM checkout of `layer-by-layer-1129` for both
+cases on every tray. Case 28 selects `layer_by_layer.copy_priority_backend=cpu`
+and Case 29 selects `gpu`. The CPU worker chooses the next ready chunk
+with one DMA chunk in flight per direction. The GPU backend prequeues the copy commands in
 per-priority FIFO streams and uses a GPU kernel to choose the highest
 priority ready queue head. A `cuStreamWaitValue32` gates each copy and
 a `cuStreamWriteValue32` reports its completion. Both use 4 MiB chunks and set

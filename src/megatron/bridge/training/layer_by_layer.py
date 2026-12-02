@@ -308,7 +308,7 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         if hasattr(ddp, "fsdp_layer_by_layer_copy_priority_backend"):
             ddp.fsdp_layer_by_layer_copy_priority_backend = offload.copy_priority_backend
         elif offload.copy_priority_backend == "gpu":
-            raise ValueError("GPU DMA priority scheduling requires the GPU priority Megatron-LM branch.")
+            raise ValueError("GPU DMA priority scheduling requires a Megatron-LM build with GPU DMA priority support.")
     if hasattr(ddp, "fsdp_nvme_weights_only"):
         ddp.fsdp_nvme_weights_only = nvme_weights_only
     config.checkpoint.ckpt_format = "fsdp_dtensor"
