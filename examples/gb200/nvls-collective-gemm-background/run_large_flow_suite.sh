@@ -6,7 +6,7 @@ set -euo pipefail
 
 script_name="$1"
 platform="$2"
-gpus="$3"
+default_gpus="$3"
 metrics_set="$4"
 shift 4
 suite=gemm
@@ -25,13 +25,24 @@ case "$suite" in
 esac
 
 usage() {
-    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host.\n' \
-        "$((last_case - first_case + 1))" "$suite" "$gpus" "$platform"
+    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host by default.\n' \
+        "$((last_case - first_case + 1))" "$suite" "$default_gpus" "$platform"
     cat <<'USAGE'
 The default collective payload is 1024 MiB per rank.
 Case directories and report names start with the two-digit case number.
 The default output directory is named after the launcher under the benchmark results root.
 
+USAGE
+    if [[ "$platform" == GB200 ]]; then
+        cat <<USAGE
+  --gpu, --gpus N     Total GPU count (default: $default_gpus)
+  --nnodes N         Host count (default: 1)
+  --node-rank N      Host index (default: NODE_RANK or RANK for multi-host runs)
+  --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
+  --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
+USAGE
+    fi
+    cat <<'USAGE'
   --case-id NN        Run only the case with this two-digit ID
   --log-dir DIR       Parent directory for all case outputs
   --size-mib N        Full AG output and full RS input per rank
@@ -64,7 +75,9 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/${script_name%.sh}"
-common_args=(--gpus "$gpus" --nnodes 1 --node-rank 0 --size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
+gpus="$default_gpus"
+nnodes=1
+common_args=(--size-mib 1024 --log-dir "$suite_results" --metrics-set "$metrics_set")
 build_dir=build
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
@@ -103,6 +116,16 @@ while (( $# )); do
             nccl_rs_tma_lib="$2"
             shift 2
             ;;
+        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port)
+            [[ "$platform" == GB200 ]] || die "unknown suite argument: $1 (see --help)"
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            case "$1" in
+                --gpu|--gpus) gpus="$2" ;;
+                --nnodes) nnodes="$2" ;;
+                *) common_args+=("$1" "$2") ;;
+            esac
+            shift 2
+            ;;
         --log-dir|--size-mib|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             common_args+=("$1" "$2")
@@ -113,6 +136,10 @@ while (( $# )); do
 done
 if [[ "$platform" == Hopper ]] && { $tma_ag || [[ "$suite" == tma-ag ]]; }; then
     die "--tma-ag requires Blackwell or newer"
+fi
+if [[ "$nnodes" == 1 ]]; then
+    # Single-host suites default to rank zero even inside a distributed allocation.
+    common_args=(--node-rank 0 "${common_args[@]}")
 fi
 
 check_nccl_library() {
@@ -163,7 +190,8 @@ run_case() {
         case_args+=(--nccl-lib "$case_lib")
     fi
     printf '\n%s %s\n' "$id" "$label"
-    "$script_dir/run_benchmark.sh" "${common_args[@]}" --case-id "$id" "${case_args[@]}"
+    "$script_dir/run_benchmark.sh" --gpus "$gpus" --nnodes "$nnodes" \
+        "${common_args[@]}" --case-id "$id" "${case_args[@]}"
 }
 
 case "$suite" in

@@ -26,16 +26,25 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 MoE dispatch/combine 与对称 AG 的四卡对照，以及 AG 的 SM 分区配置，见 [NVLS Collective QoS](../nvls-collective-qos/README.md)。
 
-### 4 卡 GB200 和 8 卡 Hopper 大流量实验
+### GB200 和 Hopper 大流量 GEMM 实验
 
-两个脚本各在单台主机上按相同顺序运行 13 组。每卡的 AG 输出和 RS 输入默认均为 1024 MiB。同一次运行的各组共享一个时间戳。Hopper 默认使用 Nsight 的 `gh100` 指标集，可用 `--metrics-set` 覆盖。
+两个 GEMM 套件按相同顺序运行 13 组。GB200 的 GEMM、TMA 和 Copy Engine 套件默认在单台主机使用 4 张 GPU，可用 `--gpus N`（别名 `--gpu`）设置总卡数。Hopper 使用单机 8 卡和 Nsight 的 `gh100` 指标集，可用 `--metrics-set` 覆盖指标集。每卡的 AG 输出和 RS 输入默认均为 1024 MiB。同一次运行的各组共享一个时间戳。
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
-    --log-dir ./logs/gb200-large-flow --dry-run
+    --gpus 8 --log-dir ./logs/gb200-large-flow --dry-run
 bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu.sh \
     --log-dir ./logs/hopper-large-flow --dry-run
 ```
+
+GB200 跨主机运行时用 `--nnodes` 指定主机数，总卡数需要能均分。下例在两台主机各运行一次，`NODE_RANK` 分别为 `0` 和 `1`，`MASTER_ADDR` 指向 rank 0 所在主机。各主机使用相同的实验参数和 rendezvous 端口，可用 `--master-port` 指定基准端口。
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
+    --gpus 8 --nnodes 2 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR"
+```
+
+3 卡可用 `--gpus 3 --size-mib 1023` 让载荷均分。1 或 2 卡只支持纯 GEMM，GEMM 套件选 `--case-id 02`，TMA RS store 和 Copy Engine 套件选 `--case-id 01`。
 
 各组默认写入 `results/gb200/nvls-collective-gemm-background/<脚本名>/<编号>-<用例>/`，其中脚本名省略 `.sh`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
 
@@ -51,11 +60,11 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce
 
 ### TMA 与 Copy Engine 大流量对照
 
-这些套件在单台主机运行，每卡 AG 输出或 RS 输入为 1024 MiB，共 10 个计时轮，采样率为 20 kHz。启用 GEMM 时每轮执行 20 次 `4096,8192,7168` BF16 GEMM。各组用 eager 模式从同一个 CUDA event 放行，不加启动延时或 SM 分区。可用 `--dry-run` 预览各组的参数、库路径和结果目录。
+这些套件默认单机运行，每卡 AG 输出或 RS 输入为 1024 MiB，共 10 个计时轮，采样率为 20 kHz。启用 GEMM 时每轮执行 20 次 `4096,8192,7168` BF16 GEMM。各组用 eager 模式从同一个 CUDA event 放行，不加启动延时或 SM 分区。可用 `--dry-run` 预览各组的参数、库路径和结果目录。
 
 | 平台 | TMA AG | TMA RS store | Copy Engine |
 | --- | --- | --- | --- |
-| 4 卡 GB200 | [4 组](run_gb200_4gpu_tma_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_ce_influnce_on_large_flow.sh) |
+| GB200（默认 4 卡） | [4 组](run_gb200_4gpu_tma_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_ce_influnce_on_large_flow.sh) |
 | 8 卡 Hopper（含 H20） | — | [5 组](run_hopper_8gpu_tma.sh) | [5 组](run_hopper_8gpu_ce.sh) |
 
 TMA AG 运行 `06`–`09`。GB200 和 Hopper 的 TMA RS store 入口都使用 `01`–`05`。比较 TMA AG 对 GEMM 耗时的影响时，使用相同配置的 TMA RS store `01` 作为纯 GEMM 基线。

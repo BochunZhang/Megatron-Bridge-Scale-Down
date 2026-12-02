@@ -327,6 +327,43 @@ def test_large_flow_suite_runs_only_selected_case(monkeypatch, tmp_path, script_
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("suite", "case_id", "gpu_flag", "local_gpus", "host_args", "rendezvous"),
+    [
+        ("gemm", "05", "--gpus", 8, (), ("--standalone",)),
+        ("tma", "09", "--gpu", 8, (), ("--standalone",)),
+        ("tma_rs_store", "05", "--gpus", 8, (), ("--standalone",)),
+        (
+            "ce",
+            "05",
+            "--gpus",
+            4,
+            ("--nnodes", "2", "--node-rank", "1", "--master-addr", "node0.example", "--master-port", "29700"),
+            ("--nnodes=2", "--node_rank=1", "--master_addr=node0.example", "--master_port=29701"),
+        ),
+    ],
+)
+def test_gb200_large_flow_suites_forward_gpu_count(
+    monkeypatch, suite, case_id, gpu_flag, local_gpus, host_args, rendezvous
+):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    script = EXAMPLE / f"run_gb200_4gpu_{suite}_influnce_on_large_flow.sh"
+    result = subprocess.run(
+        ["bash", str(script), gpu_flag, "8", *host_args, "--dry-run", "--case-id", case_id],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    launch = shlex.split(result.stdout.splitlines()[-1])
+    assert set(rendezvous).issubset(launch)
+    assert f"--nproc_per_node={local_gpus}" in launch
+    assert f"--gpu-metrics-devices={','.join(map(str, range(local_gpus)))}" in launch
+    assert launch[launch.index("--gpus") + 1] == "8"
+    assert "-gpu8-" in launch[launch.index("--case-name") + 1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     ("case_arg", "error"),
     [
         ([], "--case-id needs two digits"),
