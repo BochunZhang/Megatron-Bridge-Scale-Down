@@ -8,6 +8,7 @@ shift 2
 
 # Match the GPU arbitration run's distinct CUDA copy-queue requirements on both backends.
 export CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_DEVICE_MAX_COPY_CONNECTIONS=32
+export LAYER_BY_LAYER_NSYS_CPU_CTXSW=none
 
 exec bash "${script_dir}/implementation_common.sh" "${case_name}" - benchmark \
     --full-size --layers 64 --microbatches 16 --recompute-group-size 8 --cuda-graph-level 2 --profile nsys \

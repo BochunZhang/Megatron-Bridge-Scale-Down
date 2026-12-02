@@ -214,6 +214,9 @@ that can make progress. C2C, HBM and NCCL traffic shares hardware.
 The GPU backend requires Triton and CUDA stream-memory operations. Its
 forward progress with this workload remains to be checked on GB200.
 
+Cases 28 and 29 collect CUDA API, NVTX ranges and CUDA Graph nodes.
+CPU sampling and OS thread context-switch tracing are disabled.
+
 Copy the original `.nsys-rep` files to the analysis machine. Open them in
 Nsight Systems to inspect the graph nodes. To check copy placement and
 online casting, export and analyze each report locally. Use the configured

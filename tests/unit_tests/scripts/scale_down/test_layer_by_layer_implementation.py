@@ -31,6 +31,7 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
                 "--nproc-per-node=4",
                 "model.num_layers=8",
                 "train.global_batch_size=64",
+                "--cpuctxsw=system-wide",
                 "profiling.profile_step_start=7",
                 "profiling.profile_step_end=8",
             },
@@ -52,6 +53,7 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
                     "profiling.profile_step_end=5",
                     "layer_by_layer.recompute_group_size=8",
                     "layer_by_layer.prefetch_nvme_groups=true",
+                    "--cpuctxsw=none",
                     f"layer_by_layer.copy_priority_backend={backend}",
                     'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
                 },
@@ -64,6 +66,7 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
     output = tmp_path / "benchmark outputs"
     env = {**os.environ, "PYTHON": sys.executable, "NSYS_BIN": "/example/NsightSystems-2026.6.1/bin/nsys"}
     env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("LAYER_BY_LAYER_NSYS_CPU_CTXSW", None)
     result = subprocess.run(
         [
             "bash",
@@ -93,6 +96,8 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
         "model.cuda_graph_warmup_steps=3",
         env["NSYS_BIN"],
         "--capture-range=cudaProfilerApi",
+        "--trace=cuda,nvtx",
+        "--sample=none",
         "--cuda-graph-trace=node",
         "profiling.use_nsys_profiler=true",
     } <= command

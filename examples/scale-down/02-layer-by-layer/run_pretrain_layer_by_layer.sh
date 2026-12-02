@@ -19,7 +19,8 @@ case "${1:-}" in
         case "$1" in
             --nsys-command)
                 printf '%s\0' "${nsys_bin}" profile --trace=cuda,nvtx --sample=none \
-                    --cpuctxsw=system-wide --capture-range=cudaProfilerApi --capture-range-end=stop \
+                    "--cpuctxsw=${LAYER_BY_LAYER_NSYS_CPU_CTXSW:-system-wide}" \
+                    --capture-range=cudaProfilerApi --capture-range-end=stop \
                     "--output=$3" --gpu-metrics-devices=none;;
             --nsys-binary)
                 printf '%s\n' "${nsys_bin}";;
