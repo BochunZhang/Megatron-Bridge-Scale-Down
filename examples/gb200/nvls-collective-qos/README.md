@@ -36,7 +36,7 @@ bash "$qos/run_gb200_nccl_ep_v3.sh" --suite --gpus 4 --nnodes 1 --profile none
 | `06` | `ag-rs-dispatch` |
 | `07` | `ag-rs-combine` |
 
-所有编号目录位于 `results/gb200/nvls-collective-qos/nccl-ep-suite/` 下，可用 `--log-dir DIR` 指定共同的父目录。一次 `--suite` 共享一份运行时间戳。目录名和 Nsight 文件名以同一编号和用例名开头，并标出 EP 版本及所选 AG 路径。`command.txt` 记录该组的具体命令，`summary.json` 记录 `case_id` 和 `case`。
+v2 和 v3 的编号结果都保存在 `results/gb200/nvls-collective-qos/` 下，STMC、Copy Engine 和 TMA 分别使用 `nccl-ep-suite/`、`nccl-ep-suite-copy-engine/` 和 `nccl-ep-suite-tma/`。可用 `--log-dir DIR` 自定义父目录。一次 `--suite` 共享一份运行时间戳。目录名和 Nsight 文件名以同一编号和用例名开头，并标出 EP 版本及所选 AG 路径。`command.txt` 记录该组的具体命令，`summary.json` 记录 `case_id` 和 `case`。
 
 ```bash
 bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 06 --copy-engine --profile nsys --dry-run

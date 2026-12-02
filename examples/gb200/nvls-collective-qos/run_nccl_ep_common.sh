@@ -216,7 +216,8 @@ if [[ -z "$output_dir" ]]; then
         exit 0
     fi
     if [[ -n "$case_id" ]]; then
-        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-suite}"
+        # Use -tma for the suite root and retain -tma-ag in case and report names.
+        log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-suite${transport_tag%-ag}}"
     else
         log_dir="${log_dir:-$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version}"
     fi

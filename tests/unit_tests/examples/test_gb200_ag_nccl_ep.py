@@ -238,6 +238,29 @@ def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
+@pytest.mark.parametrize(
+    ("flags", "root_name"),
+    [((), "nccl-ep-suite"), (("--copy-engine",), "nccl-ep-suite-copy-engine"), (("--tma-ag",), "nccl-ep-suite-tma")],
+)
+def test_nccl_ep_numbered_results_default_to_transport_root(
+    monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path, flags: tuple[str, ...], root_name: str
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("NCCL_LIB", "")
+    result = subprocess.run(
+        ["bash", str(launcher), "--case-id", "06", "--nnodes", "1", "--node-rank", "0", "--dry-run", *flags],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = shlex.split(result.stdout)
+    output = Path(args[args.index("--output-dir") + 1])
+    assert output.parent.name == root_name
+    assert output.name.startswith(f"06-ag-rs-dispatch-nccl-ep-{version}-")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
 def test_nccl_ep_case_id_selects_one_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, launcher: Path
 ) -> None:
