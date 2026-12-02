@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/../../../../.." && pwd)"
+benchmark_dir="$repo_root/examples/gb200/nvls-collective-gemm-background"
+size_mib=1024
+rounds=10
+profile=nsys
+output_dir=
+nccl_lib="${NCCL_LIB:-}"
+nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
+dry_run=false
+
+usage() {
+    cat <<'USAGE'
+Usage: 03-ag-nccl-ep.sh [--size-mib N] [--rounds N] [--profile nsys|none]
+                       [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
+
+Compare a BF16 MoE forward alone, with STMC AllGather at dispatch, and with
+STMC AllGather at combine. Four local GPUs, 4096 tokens and 16 experts
+per GPU, hidden size 8192, FFN size 2048, top-k 10, fixed routing seed.
+The default is 1024 MiB AllGather output per GPU and 10 measured rounds per case.
+Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
+Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
+USAGE
+}
+
+die() { printf '%s\n' "$*" >&2; exit 2; }
+
+while (( $# )); do
+    case "$1" in
+        --size-mib|--rounds|--profile|--nccl-lib|--output-dir)
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            case "$1" in
+                --size-mib) size_mib="$2";;
+                --rounds) rounds="$2";;
+                --profile) profile="$2";;
+                --nccl-lib) nccl_lib="$2";;
+                --output-dir) output_dir="$2";;
+            esac
+            shift 2;;
+        --dry-run) dry_run=true; shift;;
+        -h|--help) usage; exit 0;;
+        *) die "Unknown argument: $1";;
+    esac
+done
+[[ "$size_mib" =~ ^[1-9][0-9]*$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
+[[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
+output_dir="${output_dir:-$repo_root/results/01-analyse/04-fsdp3-comm/06-qos/03-ag-nccl-ep/$profile-${size_mib}MiB-$(date +%y%m%d-%H%M%S)}"
+[[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
+
+visible_devices="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
+[[ -n "$visible_devices" ]] || die "Four CUDA-visible GPUs are required"
+IFS=, read -r -a devices <<< "$visible_devices"
+(( ${#devices[@]} >= 4 )) || die "Four CUDA-visible GPUs are required"
+visible="$(IFS=,; printf '%s' "${devices[*]:0:4}")"
+worker=(
+    env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
+    -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_MIN_NCHANNELS -u NCCL_MAX_NCHANNELS -u NCCL_NCHANNELS
+    CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
+    TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_SPLIT_SHARE_RESOURCES=0 NCCL_LAUNCH_ORDER_IMPLICIT=1
+    NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
+    NCCL_SYM_CE_THRESHOLD=9223372036854775807 NCCL_SYM_KERNEL=allgather:AllGather_STMC
+    NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
+    NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING "NCCL_DEBUG_FILE=$output_dir/nccl-%h-%p.log"
+)
+benchmark=("$benchmark_dir/benchmark_ag_nccl_ep.py" --output-dir "$output_dir" --size-mib "$size_mib" --rounds "$rounds")
+if [[ -n "$nccl_lib" ]]; then
+    [[ "$nccl_lib" == /* ]] || nccl_lib="$PWD/$nccl_lib"
+    worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
+    benchmark+=(--nccl-lib "$nccl_lib")
+fi
+command=("${worker[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc-per-node=4 "${benchmark[@]}")
+if [[ "$profile" == nsys ]]; then
+    command=(
+        "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --export=none --stats=false
+        --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$benchmark_dir/gb200-hbm-nvlink.config"
+        --gpu-metrics-frequency=20000 --capture-range=cudaProfilerApi --capture-range-end=stop
+        --output="$output_dir/trace" "${command[@]}" --profile
+    )
+fi
+command=(env CUDA_DEVICE_ORDER=PCI_BUS_ID "CUDA_VISIBLE_DEVICES=$visible" "${command[@]}")
+
+if $dry_run; then
+    printf '%q ' "${command[@]}"
+    printf '\n'
+    exit 0
+fi
+if [[ "$profile" == nsys ]]; then
+    command -v "$nsys" >/dev/null || die "Set NSYS_BIN to the Nsight Systems executable"
+fi
+[[ -z "$nccl_lib" || -r "$nccl_lib" ]] || die "NCCL library not readable: $nccl_lib"
+mkdir -p -- "$(dirname -- "$output_dir")"
+mkdir -- "$output_dir"
+{ printf '%q ' "${command[@]}"; printf '\n'; } >"$output_dir/command.txt"
+"${command[@]}" 2>&1 | tee "$output_dir/benchmark.log"
+[[ -s "$output_dir/summary.json" ]] || die "Missing timing summary"
+[[ "$profile" != nsys || -s "$output_dir/trace.nsys-rep" ]] || die "Missing Nsight Systems report"
