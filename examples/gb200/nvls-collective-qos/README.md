@@ -42,6 +42,19 @@ v2 和 v3 的编号结果都保存在 `results/gb200/nvls-collective-qos/` 下�
 bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 06 --copy-engine --profile nsys --dry-run
 ```
 
+### EP 调用模式
+
+默认直接调用 TE 的 `ep_dispatch` 和 `ep_combine`，按表中的时点放行背景通信。`--fused` 使用相同入口，并在各 rank 设置 `NVTE_EP_FUSED_PREPARE_DISPATCH=1`。融合模式要求 EP group 位于同一个 NVLink 域内。预先设置该环境变量也会选中融合模式。
+
+`--wait` 把 dispatch 拆成 `ep_prepare` 和 `_ep_dispatch_raw`。对 AG 与 dispatch 的用例，每个 rank 在元数据 AG 和接收布局完成后放行背景通信，再用 NCCL 的 AG 启动完成事件放行 token dispatch。对 AG 与 combine 的用例，背景通信在专家计算完成后放行，combine 等待 AG 启动事件。无背景 AG 的用例也记录拆分后的 dispatch 时长，可用 `01 --wait` 做配对对照。有背景 AG 的 `--wait` 用例支持 STMC 和 TMA STMC，需要 CUDA 12.3 或更新版本的启动事件支持。实际 kernel 重叠以 trace 为准。
+
+```bash
+bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 02 --fused --profile nsys
+bash "$qos/run_gb200_nccl_ep_v2.sh" --case-id 02 --wait --profile nsys
+```
+
+`--fused` 和 `--wait` 互斥。结果目录和 Nsight 报告名分别以 `-fused` 或 `-wait` 结尾，JSON 记录 `ep_mode`。在 `--wait` 中，`dispatch_ms` 覆盖 prepare 到 token dispatch 的完整阶段，`prepare_ms` 和 `dispatch_payload_ms` 记录各段时长。dispatch 的重叠和同轮慢速比使用 `dispatch_payload` 区间。Nsight 里可用 `prepare`、`ag` 和 `dispatch_payload` 的 NVTX 区间定位对应 kernel。
+
 ### AllGather 路径对照
 
 两个版本都支持以下三种 AG 路径。固定 EP 版本、GPU 数、数据量和 SM 分区，分别运行三种路径，再按用例比较各组的 `summary.json`。

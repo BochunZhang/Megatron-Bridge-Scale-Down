@@ -50,6 +50,41 @@ _NCCL_SUM = 0
 _Operation = tuple[str, torch.cuda.Stream, tuple[Callable[[], None], ...]]
 
 
+class _NcclCollConfig(ctypes.Structure):
+    # The append-only ncclCollConfig_v23200 layout in NCCL's public header.
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("magic", ctypes.c_uint),
+        ("version", ctypes.c_uint),
+        ("ext", ctypes.c_void_p),
+        ("min_ctas", ctypes.c_int),
+        ("max_ctas", ctypes.c_int),
+        ("nvls_ctas", ctypes.c_int),
+        ("cga_cluster_size", ctypes.c_int),
+        ("alg_selection", ctypes.c_char_p),
+        ("force_alg_selection", ctypes.c_int),
+        ("cta_policy", ctypes.c_int),
+        ("user_profiler_tag", ctypes.c_uint64),
+        ("launch_completion_event", ctypes.c_void_p),
+    ]
+
+    def __init__(self, *, launch_completion_event: int) -> None:
+        # Initialize tuning fields to NCCL_COLLCONFIG_INITIALIZER defaults.
+        undefined = -(2**31)
+        super().__init__(
+            size=ctypes.sizeof(type(self)),
+            magic=0xCAFEBEEF,
+            version=23200,
+            min_ctas=undefined,
+            max_ctas=undefined,
+            nvls_ctas=undefined,
+            cga_cluster_size=undefined,
+            force_alg_selection=1,
+            cta_policy=undefined,
+            launch_completion_event=launch_completion_event,
+        )
+
+
 class _SymmetricCollective:
     def __init__(
         self,
@@ -100,10 +135,21 @@ class _SymmetricCollective:
         backend.register_mem_pool(pool, symm=True)
         cleanup.callback(backend.deregister_mem_pool, pool)
 
-    def launch(self) -> None:
+    def launch(self, *, launch_completion: torch.cuda.Event | None = None) -> None:
         """Enqueue the native collective on this communicator's high-priority stream."""
         args = (self._input.data_ptr(), self.output.data_ptr(), self._shard, _NCCL_BFLOAT16)
-        if self._name == "ag":
+        if launch_completion is not None:
+            if self._name != "ag":
+                raise ValueError("The launch event is only wired for AllGather")
+            if not launch_completion.cuda_event:
+                raise ValueError("Record the launch-completion event once to initialize it")
+            all_gather = self._nccl.ncclAllGatherConfig
+            if all_gather.argtypes is None:
+                all_gather.argtypes = [*self._nccl.ncclAllGather.argtypes, ctypes.POINTER(_NcclCollConfig)]
+            config = _NcclCollConfig(launch_completion_event=launch_completion.cuda_event)
+            result = all_gather(*args, self._comm, self.stream.cuda_stream, ctypes.byref(config))
+            _check_nccl(self._nccl, result, "ncclAllGatherConfig")
+        elif self._name == "ag":
             result = self._nccl.ncclAllGather(*args, self._comm, self.stream.cuda_stream)
             _check_nccl(self._nccl, result, "ncclAllGather")
         else:

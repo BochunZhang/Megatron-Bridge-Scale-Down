@@ -9,7 +9,7 @@ import sys
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -27,6 +27,11 @@ NUMBERED_CASES = (
     "ag-rs-dispatch",
     "ag-rs-combine",
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_inherited_ep_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NVTE_EP_FUSED_PREPARE_DISPATCH", raising=False)
 
 
 @pytest.mark.unit
@@ -142,6 +147,8 @@ def test_ag_nccl_ep_launcher_selects_ag_transport(
     [
         (["--copy-engine", "--tma-ag"], "are mutually exclusive"),
         (["--copy-engine", "--green-ag"], "--green-ag needs the AllGather CUDA kernel path"),
+        (["--fused", "--wait"], "are mutually exclusive"),
+        (["--wait", "--copy-engine"], "--wait requires a kernel-based AllGather"),
     ],
 )
 def test_ag_nccl_ep_launcher_rejects_incompatible_ag_modes(flags: list[str], message: str) -> None:
@@ -197,8 +204,16 @@ def test_ag_nccl_ep_launcher_uses_four_ranks_per_host(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("flags", "transport_tag", "mode_tag"),
+    [
+        (("--copy-engine",), "-copy-engine", ""),
+        (("--copy-engine", "--fused"), "-copy-engine", "-fused"),
+        (("--tma-ag", "--wait"), "-tma-ag", "-wait"),
+    ],
+)
 def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...], transport_tag: str, mode_tag: str
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setenv("NCCL_LIB", "")
@@ -208,7 +223,7 @@ def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
         [
             "bash",
             str(LAUNCHERS[0][1]),
-            "--copy-engine",
+            *flags,
             "--gpus",
             "32",
             "--nnodes",
@@ -232,12 +247,33 @@ def test_nccl_ep_suite_has_numbered_siblings_and_a_port_for_each_case(
     for index, (case, command) in enumerate(zip(NUMBERED_CASES, commands, strict=True)):
         case_id = f"{index + 1:02d}"
         stem = f"{case_id}-{case}-nccl-ep-0.2.0"
-        output = root / f"{stem}-nsys-1024MiB-copy-engine-gpu32-261202-123456" / "node7"
+        output = root / f"{stem}-nsys-1024MiB{transport_tag}-gpu32-261202-123456{mode_tag}" / "node7"
         assert command[command.index("--case-id") + 1] == case_id
         assert command[command.index("--case") + 1] == case
         assert command[command.index("--output-dir") + 1] == str(output)
-        assert f"--output={output}/{stem}-1024MiB-10rounds-copy-engine-gpu32-node7" in command
-        assert {"--copy-engine", "--nproc-per-node=4", "--nnodes=8", f"--master-port={29700 + index}"} <= set(command)
+        assert f"--output={output}/{stem}-1024MiB-10rounds{transport_tag}-gpu32-node7{mode_tag}" in command
+        assert {*flags, "--nproc-per-node=4", "--nnodes=8", f"--master-port={29700 + index}"} <= set(command)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("flags", "inherited", "mode"), [((), "1", "fused"), (("--wait",), "1", "wait")])
+def test_nccl_ep_mode_suffix_applies_to_explicit_output_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...], inherited: str, mode: str
+) -> None:
+    monkeypatch.setenv("NVTE_EP_FUSED_PREPARE_DISPATCH", inherited)
+    output = tmp_path / "case"
+    result = subprocess.run(
+        ["bash", str(LAUNCHERS[1][1]), "--case-id", "02", "--output-dir", str(output), "--dry-run", *flags],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    argv = shlex.split(result.stdout)
+    mode_output = tmp_path / f"case-{mode}"
+    assert argv[argv.index("--output-dir") + 1] == str(mode_output)
+    assert f"--{mode}" in argv
+    assert f"--output={mode_output}/02-ag-dispatch-nccl-ep-0.3.0-1024MiB-10rounds-{mode}" in argv
+    assert not mode_output.exists()
 
 
 @pytest.mark.unit
@@ -380,9 +416,39 @@ def ep_benchmark(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("case", [None, "moe-only", "ag-rs-dispatch", "ag-rs-combine"])
+@pytest.mark.parametrize(
+    ("flag", "inherited", "expected"),
+    [([], "0", "0"), (["--fused"], "0", "1"), (["--wait"], "1", "0")],
+)
+def test_nccl_ep_configures_fusion_before_initializing_workers(
+    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, flag: list[str], inherited: str, expected: str
+) -> None:
+    monkeypatch.setenv("NVTE_EP_FUSED_PREPARE_DISPATCH", inherited)
+    monkeypatch.setattr(sys, "argv", [str(BENCHMARK), "--output-dir", "/tmp/qos", "--nccl-ep-version", "0.2.0", *flag])
+
+    def check_fusion(backend):
+        assert backend == "gloo"
+        assert os.environ["NVTE_EP_FUSED_PREPARE_DISPATCH"] == expected
+        raise RuntimeError("stop before distributed initialization")
+
+    monkeypatch.setattr(ep_benchmark.dist, "init_process_group", check_fusion)
+    with pytest.raises(RuntimeError, match="stop before distributed initialization"):
+        ep_benchmark.main()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "ep_mode"),
+    [
+        (None, "default"),
+        ("moe-only", "wait"),
+        ("ag-dispatch", "wait"),
+        ("ag-rs-dispatch", "fused"),
+        ("ag-rs-combine", "default"),
+    ],
+)
 def test_nccl_ep_prewarms_on_the_measured_stream_before_creating_the_gate(
-    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, case: str | None
+    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, case: str | None, ep_mode: str
 ) -> None:
     def get_version(pointer):
         pointer._obj.value = 23203
@@ -400,6 +466,10 @@ def test_nccl_ep_prewarms_on_the_measured_stream_before_creating_the_gate(
     monkeypatch.setattr(ep_benchmark.dist, "broadcast_object_list", Mock())
     monkeypatch.setattr(ep_benchmark.torch.cuda, "Stream", Mock(priority_range=Mock(return_value=(0, -1))))
     monkeypatch.setattr(ep_benchmark.torch.cuda, "synchronize", Mock())
+    launch_event = Mock()
+    monkeypatch.setattr(ep_benchmark.torch.cuda, "Event", Mock(return_value=launch_event))
+    require_events = Mock()
+    monkeypatch.setattr(ep_benchmark, "_require_ag_launch_events", require_events)
     monkeypatch.setattr(ep_benchmark, "_loaded_nccl", lambda: nccl)
     monkeypatch.setattr(ep_benchmark, "require_loaded_nccl_ep", lambda *args, **kwargs: ("libnccl_ep.so", "0.2.0"))
     moe = Mock()
@@ -411,6 +481,7 @@ def test_nccl_ep_prewarms_on_the_measured_stream_before_creating_the_gate(
 
     args = SimpleNamespace(
         case=case,
+        ep_mode=ep_mode,
         copy_engine=False,
         tma_ag=False,
         green_ag=0,
@@ -429,11 +500,109 @@ def test_nccl_ep_prewarms_on_the_measured_stream_before_creating_the_gate(
         )
 
     assert preflight.call_count == 2
-    for call in preflight.call_args_list:
-        assert call.args[1] is moe
-        assert call.kwargs["case"] == (case or "moe-only")
-        assert call.kwargs["round_index"] < 0
-        assert call.kwargs.get("gate") is None
+    order_ag = ep_mode == "wait" and case == "ag-dispatch"
+    assert require_events.call_count == int(order_ag)
+    for run in preflight.call_args_list:
+        assert run.args[1] is moe
+        assert run.kwargs["case"] == (case or "moe-only")
+        assert run.kwargs["wait"] == (ep_mode == "wait")
+        assert run.kwargs["ag_launch_event"] is (launch_event if order_ag else None)
+        assert run.kwargs["round_index"] < 0
+        assert run.kwargs.get("gate") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["ag-dispatch", "ag-rs-dispatch", "ag-combine", "ag-rs-combine"])
+def test_wait_orders_ag_before_the_target_ep_phase(
+    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    timeline = Mock()
+    moe = SimpleNamespace(
+        stream=timeline.moe_stream,
+        prepare=timeline.prepare,
+        dispatch=Mock(),
+        dispatch_prepared=timeline.dispatch_payload,
+        experts=timeline.experts,
+        combine=timeline.combine,
+    )
+    at_combine = case.endswith("-combine")
+    phase = "combine" if at_combine else "dispatch"
+    dependency = "experts" if at_combine else "prepare"
+    target = "combine" if at_combine else "dispatch_payload"
+    collectives = {"ag": SimpleNamespace(stream=timeline.ag_stream, launch=timeline.ag)}
+    if case.startswith("ag-rs"):
+        collectives["rs"] = SimpleNamespace(stream=timeline.rs_stream, launch=timeline.rs)
+    stages = (
+        ("prepare", "dispatch_payload", "experts", *collectives, "combine")
+        if at_combine
+        else ("prepare", *collectives, "dispatch_payload", "experts", "combine")
+    )
+    intervals = {stage: (Mock(), Mock()) for stage in stages}
+    intervals["prepare"] = (Mock(elapsed_time=Mock(return_value=0.8)), timeline.prepare_done)
+    intervals["experts"] = (Mock(), timeline.experts_done)
+    timing = Mock(
+        intervals=intervals,
+        read=Mock(
+            return_value={
+                "prepare_ms": 0.2,
+                "prepare_completion_ms": 0.2,
+                "ag_ms": 0.1 if at_combine else 0.75,
+                "ag_completion_ms": 1.0,
+                "rs_ms": 0.1 if at_combine else 0.75,
+                "rs_completion_ms": 1.0,
+                "dispatch_payload_ms": 0.5,
+                "dispatch_payload_completion_ms": 0.8,
+                "experts_ms": 0.1,
+                "experts_completion_ms": 0.9,
+                "combine_ms": 0.1,
+                "combine_completion_ms": 1.0,
+                "makespan_ms": 1.0,
+            }
+        ),
+    )
+    round_timing = Mock(return_value=timing)
+    monkeypatch.setattr(ep_benchmark, "_RoundTiming", round_timing)
+    monkeypatch.setattr(ep_benchmark.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(ep_benchmark.dist, "barrier", Mock())
+    monkeypatch.setattr(ep_benchmark.torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(ep_benchmark.nvtx, "range", lambda label: nullcontext())
+
+    ag_launch_event = Mock()
+    sample = ep_benchmark._run_round(
+        collectives, moe, Mock(), case=case, round_index=0, wait=True, ag_launch_event=ag_launch_event
+    )
+
+    assert [name for name, _, _ in round_timing.call_args.args[0]] == list(stages)
+    dependency_done = intervals[dependency][1]
+    calls = timeline.mock_calls
+    ordered_calls = [
+        call.prepare(),
+        call.prepare_done.record(moe.stream),
+    ]
+    if at_combine:
+        ordered_calls.extend((call.dispatch_payload(), call.experts(), call.experts_done.record(moe.stream)))
+    ordered_calls.extend(
+        (
+            call.ag_stream.wait_event(dependency_done),
+            call.ag(launch_completion=ag_launch_event),
+            call.moe_stream.wait_event(ag_launch_event),
+            getattr(call, target)(),
+        )
+    )
+    indices = [calls.index(item) for item in ordered_calls]
+    assert indices == sorted(indices)
+    if "rs" in collectives:
+        timeline.rs_stream.wait_event.assert_called_once_with(dependency_done)
+        assert sample[f"ag_rs_{phase}_event_overlap_ms"] == pytest.approx(0.1 if at_combine else 0.5)
+    moe.dispatch.assert_not_called()
+    assert sample["dispatch_ms"] == 0.8
+    assert sample[f"ag_{phase}_event_overlap_ms"] == pytest.approx(0.1 if at_combine else 0.5)
+    baseline = {**sample, "dispatch_payload_ms": 0.4}
+    report = ep_benchmark._summary([{case: [sample], "moe-only": [baseline]}], 1)
+    summary = report["median_max_rank_ms"][case]
+    assert summary["prepare_ms"] == 0.2
+    assert summary["dispatch_payload_ms"] == 0.5
+    assert report["ep_comparison"][case]["median_paired_slowdown"] == pytest.approx(1 if at_combine else 1.25)
 
 
 @pytest.mark.unit
@@ -456,10 +625,14 @@ def test_nccl_ep_discards_round_on_any_rank_gate_timeout(
     timing = Mock(intervals={name: (Mock(), Mock()) for name in ep_benchmark.MOE_PHASES})
     monkeypatch.setattr(ep_benchmark, "_RoundTiming", Mock(return_value=timing))
     gate = Mock(watchdog_fired=Mock(return_value=local_timeout))
+    moe = Mock()
 
     with pytest.raises(RuntimeError, match=r"case=moe-only, round=3, rank 2"):
-        ep_benchmark._run_round({}, Mock(), Mock(), case="moe-only", round_index=3, gate=gate)
+        ep_benchmark._run_round({}, moe, Mock(), case="moe-only", round_index=3, gate=gate)
 
+    moe.dispatch.assert_called_once_with()
+    moe.prepare.assert_not_called()
+    moe.dispatch_prepared.assert_not_called()
     gate.release.assert_called_once()
     timing.done.synchronize.assert_called_once()
     timing.read.assert_not_called()

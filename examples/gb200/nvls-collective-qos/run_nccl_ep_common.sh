@@ -20,6 +20,7 @@ rounds=10
 profile=nsys
 copy_engine=false
 tma_ag=false
+ep_mode=default
 green_ag=0
 green_rs=0
 case_names=(moe-only ag-dispatch ag-combine rs-dispatch rs-combine ag-rs-dispatch ag-rs-combine)
@@ -37,7 +38,7 @@ usage() {
     cat <<'USAGE'
        [--gpus N] [--nnodes N] [--node-rank N] [--master-addr ADDR] [--master-port PORT]
        [--copy-engine | --tma-ag] [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
-       [--suite | --all-cases] [--case-id NN] [--log-dir DIR]
+       [--suite | --all-cases] [--case-id NN] [--fused | --wait] [--log-dir DIR]
        [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone and with AG, RS, or AG+RS at dispatch or
@@ -52,6 +53,9 @@ AG uses AllGather_STMC by default. --copy-engine selects multicast Copy Engine
 AG and supports --green-rs. --tma-ag selects AllGather_TmaSTMC.
 The default (--suite) runs all numbered cases as separate jobs.
 --case-id selects one numbered case. --all-cases puts all cases in one job.
+--fused selects TE fused prepare and dispatch in one NVLink domain.
+--wait splits EP prepare and dispatch and orders the target EP phase after AG launch.
+--wait requires a kernel-based AllGather for cases with AG.
 --log-dir sets the common parent of the case output directories.
 Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
 Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
@@ -71,6 +75,11 @@ while (( $# )); do
         --all-cases) suite=false; shift;;
         --copy-engine) copy_engine=true; shift;;
         --tma-ag) tma_ag=true; shift;;
+        --fused|--wait)
+            selected_mode="${1#--}"
+            [[ "$ep_mode" == default || "$ep_mode" == "$selected_mode" ]] || die "--fused and --wait are mutually exclusive"
+            ep_mode="$selected_mode"
+            shift;;
         --green-ag|--green-rs)
             green_option="$1"
             green_value=auto
@@ -106,6 +115,10 @@ while (( $# )); do
         *) die "Unknown argument: $1";;
     esac
 done
+if [[ "$ep_mode" == default && "${NVTE_EP_FUSED_PREPARE_DISPATCH:-}" == 1* ]]; then
+    ep_mode=fused
+fi
+case_name=
 case_stem=
 if [[ -n "$case_id" ]]; then
     [[ "$case_id" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
@@ -119,6 +132,9 @@ fi
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
 ! $copy_engine || ! $tma_ag || die "--copy-engine and --tma-ag are mutually exclusive"
 ! $copy_engine || [[ "$green_ag" == 0 ]] || die "--green-ag needs the AllGather CUDA kernel path"
+if [[ "$ep_mode" == wait && "$copy_engine" == true && ( -z "$case_id" || "$case_name" == ag-* ) ]]; then
+    die "--wait requires a kernel-based AllGather when the case includes AG"
+fi
 [[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus >= 3 )) || die "NCCL multicast collectives require at least three GPUs"
 if [[ -z "$nnodes" ]]; then
     nnodes=1
@@ -188,6 +204,8 @@ fi
 green_tag=
 if [[ "$green_ag" != 0 ]]; then green_tag+="-green-ag$green_ag"; fi
 if [[ "$green_rs" != 0 ]]; then green_tag+="-green-rs$green_rs"; fi
+mode_tag=
+if [[ "$ep_mode" != default ]]; then mode_tag="-$ep_mode"; fi
 gpu_tag=
 if (( total_gpus != 4 )); then gpu_tag="-gpu$total_gpus"; fi
 if [[ -z "$output_dir" ]]; then
@@ -225,6 +243,10 @@ if [[ -z "$output_dir" ]]; then
     fi
     output_dir="$log_dir/${case_stem:+$case_stem-}$profile-${size_mib}MiB$transport_tag$green_tag$gpu_tag-$run_time"
 fi
+if [[ -n "$mode_tag" ]]; then
+    output_dir="${output_dir%/}"
+    if [[ "$output_dir" != *"$mode_tag" ]]; then output_dir+="$mode_tag"; fi
+fi
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
 node_tag=
 if (( nnodes > 1 )); then
@@ -232,7 +254,7 @@ if (( nnodes > 1 )); then
     if [[ -n "$case_id" ]]; then node_tag="-node$node_rank"; fi
 fi
 report_stem="${case_stem:-ag-rs-nccl-ep-${nccl_ep_version}-all-cases}"
-report_prefix="$output_dir/$report_stem-${size_mib}MiB-${rounds}rounds$transport_tag$green_tag${case_stem:+$gpu_tag}$node_tag"
+report_prefix="$output_dir/$report_stem-${size_mib}MiB-${rounds}rounds$transport_tag$green_tag${case_stem:+$gpu_tag}$node_tag$mode_tag"
 
 worker=(
     env -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
@@ -256,6 +278,9 @@ benchmark=(
 )
 if [[ -n "$case_id" ]]; then
     benchmark+=(--case-id "$case_id" --case "$case_name")
+fi
+if [[ "$ep_mode" != default ]]; then
+    benchmark+=("--$ep_mode")
 fi
 if $copy_engine; then
     worker+=("NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=$((size_mib * 1048576 / total_gpus))" NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1)
