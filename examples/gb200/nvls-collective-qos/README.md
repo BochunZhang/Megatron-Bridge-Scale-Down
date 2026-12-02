@@ -38,3 +38,19 @@ Green Context 复用 GEMM 对照的 CUDA helper，需 CUDA 13.0 或更新的 too
 每组默认测 10 轮，完整 AG 输出和完整 RS 输入都是每卡 1024 MiB。使用 `--rounds` 和 `--size-mib` 调整，`--dry-run` 可预览命令。结果默认写入 `results/gb200/nvls-collective-qos/nccl-ep-<版本>/`，可用 `--output-dir` 指定。
 
 `summary.json` 汇总各组最慢 rank 的阶段耗时，`ep_comparison` 按用例记录 EP 慢速比。只有 CUDA event 区间相交的样本才与同 rank、同轮的 MoE 单跑配对。AG+RS 用例要求 AG、RS 和目标 EP 阶段三方相交。`median_paired_slowdown` 大于 1 表示变慢。`timings.rank*.json` 保存逐轮耗时、路由计数和 SM 分区。以 `--profile none` 比较耗时，用 `trace.nsys-rep` 的 `nvls-moe/…/ag`、`rs`、`dispatch`、`experts` 和 `combine` 区间核对 kernel 的执行 context 和重叠。
+
+## 4 卡 AG、RS 与 P2P push/pull
+
+`run_gb200_p2p.sh` 分别启动 push 和 pull。每个 rank 都与另外三个 rank 交换数据，默认每条有向边传 64 MiB BF16。push 由发送端 SM 发起 NVLink 写，pull 由接收端 SM 发起 NVLink 读。两组都使用 NCCL SIMPLE P2P，并逐 rank 检查实际连接的传输方向。AG 和 RS 继续使用 `AllGather_STMC` 和 `ReduceScatter_LDMC`。[P2P 读写基准](../nvls-collective/p2p_push_pull_benchmark.py)
+
+每个方向跑 P2P、AG、RS、AG+RS 的单独对照，以及 AG+P2P、RS+P2P、AG+RS+P2P。并发操作由同一个 CUDA event 放行。完整 AG 输出和 RS 输入默认每卡 1024 MiB，可用 `--size-mib` 调整。每条 P2P 边的负载由 `--p2p-size-mib` 设置。
+
+```bash
+p2p=examples/gb200/nvls-collective-qos/run_gb200_p2p.sh
+bash "$p2p" --profile none --green-ag --green-rs
+bash "$p2p" --profile nsys --workload pull --green-ag --green-rs
+```
+
+`--green-ag` 和 `--green-rs` 用当前负载在未分区的 NCCL 2.32.3 上预跑，以 TUNING 日志里**实际 launch** 的 `nchannels` 为 CTA 数，再按驱动粒度划分 SM。4 卡 GB200、1024 MiB 的 GEMM 背景参考运行记录了 AG 4 CTA、RS 6 CTA。新脚本在分区后和计时后都核对实际 CTA 数，记录 `unpartitioned_collective_ctas`、`collective_ctas` 和 `green_partition_sms`。P2P 使用剩余 SM，所有单跑和并发用例保留相同分区。[参考基准](../nvls-collective-gemm-background/README.md#green-context-通信隔离)
+
+结果写入 `results/gb200/nvls-collective-qos/p2p/` 下对应运行的 `push/` 和 `pull/`。`summary.json` 的慢速比用同 rank、同轮的样本配对，AG+RS+P2P 要求三个 CUDA event 区间相交。使用 `--profile none` 的时间比较性能，用 `--profile nsys` 的 trace 核对 kernel 重叠、分区和 NVLink 计数。
