@@ -26,6 +26,7 @@ _POLICIES = {
     "fsdp_nvme_backend": "native",
 }
 _EXPLICIT_POLICIES = {
+    "copy_priority_backend": str,
     "gpu_optimizer_layers": int,
     "gpu_optimizer_embedding": lambda value: {"true": True, "false": False}[value],
     "prefetch_nvme_groups": lambda value: {"true": True, "false": False}[value],

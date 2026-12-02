@@ -12,7 +12,7 @@ Usage: run_tests.sh [--case NN|NAME ...] [OPTIONS]
 Run numbered cases in order, including the references they need. Completed
 result directories are reused. Failures are saved with a Hong Kong timestamp.
 Each case defaults to 8 layers, 4096 tokens and 10 optimizer steps.
-The full-width throughput cases 27 and 28 run only when selected explicitly.
+The full-width throughput cases 27–29 run only when selected explicitly.
 
   --case NN|NAME          Select a case by number or name; repeat to select more
   --list                  Show numbered cases and storage requirements

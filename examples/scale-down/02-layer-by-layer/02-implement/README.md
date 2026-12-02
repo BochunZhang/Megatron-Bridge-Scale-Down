@@ -29,11 +29,12 @@ The Bash launcher looks for `<Bridge root>/NsightSystems-2026.6.1/bin/nsys` for 
 | 21–22 | RDMA activation and optimizer swap |
 | 23–26 | Matched eager and CUDA Graph levels 1–3 with native NVMe activations |
 | 27 | Full-width CPU offload throughput with online cast and a GPU optimizer tail |
-| 28 | Full-width grouped NVMe activation offload and 16× sample capacity |
+| 28 | Full-width grouped NVMe activation offload with CPU copy priority |
+| 29 | Case 28's matched workload with GPU copy priority |
 
 Cases 01–26 default to eight Transformer layers, a sequence length of 4096 tokens, one sample per microbatch, four microbatches per GPU and ten optimizer steps. Case 11 uses two layers per group. Use `--full-size` to run the recipe at full width. Nsight Systems captures just the eighth training iteration, using the same zero-based window `[7, 8)` as the FSDP3 communication study. Runs shorter than eight steps capture their last step by default. The runner includes base cases by default and adds local NVMe or RDMA cases when their corresponding options are supplied. `--case` accepts a number or script name and runs the required references in order. To invoke a numbered script directly, run its reference first.
 
-Each numbered experiment writes to `results/02-layer-by-layer/02-implement/<NN-case>/model_<configuration>/node<N>/`. The model folder identifies the workload and profiling mode, and each node folder contains that node's run artifacts. For cases 01–26, the runner reuses a configuration when its `node0/run_info.txt` reports `status=0` and `node0/case_passed` exists. The marker is written after policy, per-step loss and selected trace checks succeed. In these cases failed or interrupted attempts are archived as `model_<configuration>-fail-YYMMDD-HHMMSS/node0/`, with a Hong Kong timestamp, launcher log and exit status. Cases 27 and 28 are explicit benchmarks with fresh result directories on every launch. Use `--output-dir DIR` to keep separate attempts and result sets for different builds or devices.
+Each numbered experiment writes to `results/02-layer-by-layer/02-implement/<NN-case>/model_<configuration>/node<N>/`. The model folder identifies the workload and profiling mode, and each node folder contains that node's run artifacts. For cases 01–26, the runner reuses a configuration when its `node0/run_info.txt` reports `status=0` and `node0/case_passed` exists. The marker is written after policy, per-step loss and selected trace checks succeed. In these cases failed or interrupted attempts are archived as `model_<configuration>-fail-YYMMDD-HHMMSS/node0/`, with a Hong Kong timestamp, launcher log and exit status. Cases 27–29 are explicit benchmarks with fresh result directories on every launch. Use `--output-dir DIR` to keep separate attempts and result sets for different builds or devices.
 
 Each case records the command, resolved config, train and launcher logs, source hashes, and `parity.json`. The loss tolerance defaults to `0.002 + 0.001 * abs(reference)`. Use `--loss-atol 0 --loss-rtol 0` to request deterministic execution and equality at log precision.
 
@@ -50,7 +51,7 @@ The four cases use CPU weights, native NVMe activations, GPU AdamW, direct DMA a
 
 ## Full-width Qwen3.8-27B offload throughput
 
-Cases 27 and 28 use the full-width Qwen3.8-27B text geometry (mock data, BF16,
+Cases 27–29 use the full-width Qwen3.8-27B text geometry (mock data, BF16,
 4,096 tokens, MBS 1, full attention on every decoder layer). They use the
 Qwen3.5-shaped Bridge layer-by-layer recipe with the Qwen3.8 model ID and the
 same sigmoid gate adaptation as the Qwen3.8 FSDP1 recipe. Use both updated
@@ -83,8 +84,8 @@ gradient shards before queue wait.
 | Case | Samples/rank | Global batch | Decoder layers | GPU optimizer tail | Estimated CPU GiB/host |
 |---|---:|---:|---:|---|---:|
 | 27, four GPUs on one host | 16 | 64 | 8 | layer 0 and embedding | 95.3 |
-| 28, one GPU on each of 16 hosts | 16 | 256 | 64 | layer 0 and embedding | 36.2 |
-| 28, 16× samples | 256 | 4,096 | 64 | layer 0 and embedding | 83.0 |
+| 28–29, one GPU on each of 16 hosts | 16 | 256 | 64 | layer 0 and embedding | 36.2 |
+| 28–29, 16× samples | 256 | 4,096 | 64 | layer 0 and embedding | 83.0 |
 
 For case 27, a CPU optimizer window is `(71.1 + 2.0) / 10.70 = 6.8`
 samples. Rounding up to a power of two and doubling gives 16. One GPU
@@ -102,9 +103,17 @@ same CPU-only formula tops out at `L=23, N=22`. Use
 `--cpu-optimizer-embedding` to leave the input embedding on GraceAdam,
 which adds 18.95 GiB per host in this case.
 
-For case 28, 40 MiB at 2 GiB/s takes 19.53 ms each way. Nine layers
-give 21.1 ms/sample of forward compute between checkpoints at 2.35 ms/layer.
-The backward window is longer. Raising batch improves amortization of
+Cases 28 and 29 use eight layers per checkpoint group. In the archived
+four-node Case 28 trace, eight adjacent forward graphs spanned 354–377 ms.
+A 640 MiB decoder checkpoint drained in 266–340 ms from first D2H chunk
+submission through the final NVMe write. The eight backward graphs alone
+had 1.00–1.06 s of GPU work and the native read-ahead of one group took
+183–195 ms. These measurements support using eight as the matched default.
+The old sizing estimate at 2 GiB/s takes 312.5 ms to move 640 MiB, and
+eight layers at 2.35 ms per sample per layer give 301 ms of forward
+compute for 16 samples. The archived trace uses the previous nine-layer
+schedule and DP4. Retest overlap on the requested topology, especially
+forward writes, the cold backward read, and the output head. Raising batch improves amortization of
 parameter collective startup. It scales NVMe bytes and layer compute together.
 The local trace cannot measure DP16 network time. Starting from a 14.6 ms
 median all-gather in one four-tray capture and about 0.5 ms of projected
@@ -115,21 +124,20 @@ still has a demand read. The CPU estimate is
 `[5.55 × (L − N) + 18.95] / 16 + 5 × B × 40/1024 + 10 GiB`
 for `B` samples per rank. It budgets two write-staging batches, a read-ahead
 batch and two boundary-gradient batches. The CPU-only layer bounds are
-248 at `B=16` and 112 at `B=256` for `N=1`. The benchmark uses depth 64
-in both runs. Disk space per host is about 5.63 GiB and 90 GiB respectively.
-The 16× run can also hold about 90 GiB of reconstructed boundary inputs
-for a 9-layer group on GPU, in addition to per-layer autograd state and
+248 at `B=16` and 112 at `B=256` for `N=1`. The NVMe benchmarks use depth 64. Disk space per host is about 5.63 GiB and 90 GiB respectively.
+The 16× run can also hold about 80 GiB of reconstructed boundary inputs
+for an eight-layer group on GPU, in addition to per-layer autograd state and
 FSDP buffers. Its completion is an HBM as well as storage capacity test.
 
 The GPU-compute model gives about 101k global tokens/s for case 27 and
-82k for case 28 at their default depths. It includes the vocabulary head,
+82k for cases 28–29 at their default depths. It includes the vocabulary head,
 embedding and grouped recompute work. The measured throughput includes
 collectives, I/O, optimizer tail and scheduling. Run with `--profile none`
 to measure steady-state throughput. The leader writes `node0/throughput.json`
 with the median and fastest measured steps, tokens/s per GPU, and any
 per-rank peak RSS recorded in the node logs.
 
-Both benchmarks default to CUDA Graph L2 and Nsight Systems profiling.
+All three benchmarks default to CUDA Graph L2 and Nsight Systems profiling.
 They warm up for three steps and capture the CUDA graphs on iteration 4.
 Nsight Systems captures iteration 8 by default, or the last iteration
 for shorter runs. It uses `--cuda-graph-trace=node` to show individual
@@ -138,12 +146,12 @@ node's result directory. A `--profile none` run measures throughput from
 iteration 5. Use `--cuda-graph-level 0` for an eager comparison. Case 27
 also accepts Graph L3 with one layer per checkpoint.
 
-Case 28 uses the same 9-layer NVMe checkpoint groups with L2. Disk writes,
+Cases 28 and 29 use eight-layer NVMe checkpoint groups with Graph L2. Disk writes,
 read-ahead, DMA and optimizer scheduling run between the layer graphs. Each
 decoder layer has a forward and a recompute/backward graph. Each non-final
 layer in a checkpoint group also has a forward graph to reconstruct the next
 layer's input during backward. The default depths give 16 replays per GPU per
-step for case 27 and 184 for case 28. At 10 steps, `summary.csv` must
+step for case 27 and 184 for cases 28–29. At 10 steps, `summary.csv` must
 report 112 and 1,288 replays, respectively.
 
 Case 27 defaults to one host with four GPUs. Use `--nnodes N` to set the
@@ -169,12 +177,12 @@ bash "$case_dir/run_tests.sh" --case 27 --profile none
 bash "$case_dir/run_tests.sh" --case 27 --layers 9 --gpu-optimizer-layers 2 --profile none
 ```
 
-Case 28 defaults to **16 hosts and one GPU per host**. Set `--nnodes` to
+Cases 28 and 29 default to **16 hosts and one GPU per host**. Set `--nnodes` to
 change its total GPU count. Start the command on every participating host
 with a unique `NODE_RANK` from 0 to `nnodes - 1`, the same `MASTER_ADDR`
 for host 0, and the same `MASTER_PORT` (default 29500). Multi-host case 27
-uses the same rendezvous settings. Case 28 defaults to GPU ordinal 0 and
-uses `/tmp` for the selected GPU's NVMe file. Mount each host's own disk
+uses the same rendezvous settings. Cases 28 and 29 default to GPU ordinal 0 and
+use `/tmp` for the selected GPU's NVMe file. Mount each host's own disk
 there. The launcher saves filesystem and free-space evidence to
 `host_info.txt`. Use the same GPU count, batch and depth on all hosts, and
 wait for all hosts to finish between runs.
@@ -182,7 +190,8 @@ wait for all hosts to finish between runs.
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
 topology=(--nnodes 16 --gpu-ids 1)
-bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}"
+bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --megatron-lm "$MEGATRON_LM_CPU_PRIORITY_SOURCE"
+bash "$case_dir/run_tests.sh" --case 29 "${topology[@]}" --megatron-lm "$MEGATRON_LM_GPU_PRIORITY_SOURCE"
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --profile none
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 32 --profile none
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 64 --profile none
@@ -190,15 +199,26 @@ bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --microbatches 128 --pr
 bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 --train-iters 5
 ```
 
-The priority copy queue lets ready activation H2D pass weight prefetch and
-weight demand at the next DMA chunk boundary. The cases use 4 MiB chunks
-and one in-flight chunk per direction. Other C2C, HBM and NCCL traffic still
-shares hardware with the copies.
+Use Megatron-LM branch `layer-by-layer-1129` for Case 28 and
+`codex/layer-by-layer-gpu-priority` for Case 29 on every tray. Case 28
+selects `layer_by_layer.copy_priority_backend=cpu` and Case 29 selects
+`gpu`. The CPU worker chooses the next ready chunk with one DMA chunk
+in flight per direction. The GPU backend prequeues the copy commands in
+per-priority FIFO streams and uses a GPU kernel to choose the highest
+priority ready queue head. A `cuStreamWaitValue32` gates each copy and
+a `cuStreamWriteValue32` reports its completion. Both use 4 MiB chunks and set
+`CUDA_DEVICE_MAX_CONNECTIONS=32` and `CUDA_DEVICE_MAX_COPY_CONNECTIONS=32`
+for matched CUDA queue settings. The GPU backend needs independent
+queues so that a stream waiting for a grant can coexist with a stream
+that can make progress. C2C, HBM and NCCL traffic shares hardware.
+The GPU backend requires Triton and CUDA stream-memory operations. Its
+forward progress with this workload remains to be checked on GB200.
 
 Copy the original `.nsys-rep` files to the analysis machine. Open them in
 Nsight Systems to inspect the graph nodes. To check copy placement and
 online casting, export and analyze each report locally. Use the configured
-`--copy-chunk-bytes` value if it differs from 4194304.
+`--copy-chunk-bytes` value if it differs from 4194304. The example below
+checks the shared H2D stream of Case 28. Omit `--shared-h2d` for Case 29.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
@@ -214,7 +234,7 @@ python3 "$case_dir/analyse_copy_trace.py" "$sqlite" \
 
 Offline is the default. AdamW updates the FP32 master shard, then publishes a BF16 compute shard. Online keeps the FP32 master, copies that shard into HBM, converts it to BF16 in the local gather buffer and submits BF16 all-gather. `post_step` is a compatibility alias for offline. Cases 02 and 03 use the same CPU Torch Adam, weight placement and training geometry. With profiling enabled they export the trace, check the corresponding cast NVTX marker and require H2D activity. Case 05 checks the 64 KiB transfer bound, includes dx/dy and main-gradient DMA, and reports the copy activity in `trace.copy.csv`.
 
-The copy queue issues one DMA chunk at a time per direction. Activation and boundary gradients can pass bulk work at chunk boundaries. Greedy activation release uses producer and consumer ordering and CUDA allocator stream tracking. With prioritized weight staging, a successor's H2D can start early and NCCL all-gather starts when that layer requests the weights. Measure the H2D and all-gather intervals separately.
+The copy queue issues one DMA chunk at a time per direction. Activation and boundary gradients can pass bulk work at chunk boundaries. Greedy activation release uses producer and consumer ordering and CUDA allocator stream tracking. With prioritized weight staging, a successor's H2D can start early. Measure the H2D and all-gather intervals separately.
 
 ## NVMe and RDMA
 

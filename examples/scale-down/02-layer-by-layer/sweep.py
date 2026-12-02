@@ -83,6 +83,7 @@ _LM_SOURCE_FILES = (
 )
 _LM_IMPLEMENT_SOURCE_FILES = (
     "megatron/core/distributed/fsdp/src/megatron_fsdp/priority_copy.py",
+    "megatron/core/distributed/fsdp/src/megatron_fsdp/gpu_priority_copy.py",
     "megatron/core/distributed/fsdp/src/megatron_fsdp/storage_queue.py",
     "megatron/core/pipeline_parallel/rdma_ssd.py",
     "megatron/core/transformer/moe/moe_layer.py",
@@ -137,6 +138,7 @@ _RESULT_COLUMNS = (
     "peak_reserved_bytes",
     "schedule",
     "parameter_backend",
+    "copy_priority_backend",
     "fsdp_strategy",
     "fsdp_cpu_offload",
     "world_size",
@@ -288,6 +290,9 @@ def _arguments() -> argparse.Namespace:
         args.recompute_group_size = _positive(overrides.get("layer_by_layer.recompute_group_size", "1"))
     except (ValueError, argparse.ArgumentTypeError):
         parser.error("layer_by_layer.recompute_group_size must be a positive integer")
+    args.copy_priority_backend = overrides.get("layer_by_layer.copy_priority_backend")
+    if args.copy_priority_backend not in (None, "cpu", "gpu"):
+        parser.error("layer_by_layer.copy_priority_backend must be cpu or gpu")
     if args.recompute_group_size > 1 and args.cuda_graph_level in (1, 3):
         parser.error("Grouped checkpoints support eager or CUDA Graph level 2")
     args.optimizer_backend = None if args.optimizer_tier == "gpu" else args.cpu_optimizer
@@ -550,6 +555,7 @@ def _read_result(
     cuda_graph_level: int = 0,
     microbatches: int = 1,
     recompute_group_size: int = 1,
+    copy_priority_backend: str | None = None,
 ) -> dict:
     result = {
         "layers": layers,
@@ -589,6 +595,7 @@ def _read_result(
     if len(records) != 1 or not isinstance(records[0], dict):
         return result
     metrics = records[0]
+    actual_copy_backend = metrics.get("copy_priority_backend")
     replay_steps = metrics.get("cuda_graph_replay_steps", 0)
     replays = metrics.get("cuda_graph_replays", 0)
     warmup_steps = metrics.get("cuda_graph_warmup_steps", 0)
@@ -630,6 +637,7 @@ def _read_result(
         and metrics.get("steps") == steps
         and metrics.get("cuda_graph_level", 0) == cuda_graph_level
         and metrics.get("recompute_group_size", 1) == recompute_group_size
+        and (copy_priority_backend is None or actual_copy_backend == copy_priority_backend)
         and valid_replays
         and metrics.get("parameter_tier") == parameter_tier
         and metrics.get("activation_tier") == activation_tier
@@ -659,6 +667,7 @@ def _read_result(
             optimizer_backend=actual_optimizer,
             schedule=metrics["schedule"],
             parameter_backend=metrics["parameter_backend"],
+            copy_priority_backend=actual_copy_backend,
             fsdp_strategy=metrics["fsdp_strategy"],
             fsdp_cpu_offload=",".join(expected_offload),
             world_size=world_size,
@@ -735,6 +744,7 @@ def _write_launch(
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "recipe_overrides": args.override,
         "recompute_group_size": args.recompute_group_size,
+        "copy_priority_backend": getattr(args, "copy_priority_backend", None),
         "cpu_threads": args.cpu_threads if args.optimizer_backend is not None else None,
         "nvme_path": str(nvme_dir) if nvme_dir is not None else None,
         "profile": args.profile,
@@ -744,6 +754,8 @@ def _write_launch(
         "nsys_cuda_graph_trace": args.nsys_cuda_graph_trace,
         "nsys_report": _profile_report(args, args.layers[0], results).name if nsys_version else None,
         "gpu_metrics_hz": None,
+        "cuda_device_max_connections": worker_overrides.get("CUDA_DEVICE_MAX_CONNECTIONS"),
+        "cuda_device_max_copy_connections": worker_overrides.get("CUDA_DEVICE_MAX_COPY_CONNECTIONS"),
         "gloo_socket_ifname": worker_overrides["GLOO_SOCKET_IFNAME"],
         "nccl_socket_ifname": worker_overrides["NCCL_SOCKET_IFNAME"],
         "cuda_graph": f"level{args.cuda_graph_level}" if args.cuda_graph_level else "off",
@@ -815,6 +827,7 @@ def _collect_case(args: argparse.Namespace, layers: int, results: Path, log_path
         cuda_graph_level=args.cuda_graph_level,
         microbatches=args.microbatches,
         recompute_group_size=args.recompute_group_size,
+        copy_priority_backend=getattr(args, "copy_priority_backend", None),
     )
     if args.profile == "nsys" and case["status"] in ("passed", "worker_completed"):
         report = _profile_report(args, layers, results)
@@ -881,6 +894,7 @@ def _prepare_case(
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "cuda_graph_level": args.cuda_graph_level,
         "recompute_group_size": args.recompute_group_size,
+        "copy_priority_backend": getattr(args, "copy_priority_backend", None),
         "profile": args.profile,
         "worker_overrides": worker_overrides,
         "nsys_version": nsys_version,
@@ -962,6 +976,10 @@ def main() -> int:
     if nsys_version:
         _LOG.info("%s", nsys_version)
         worker_overrides["NCCL_NVTX_DISABLE"] = "0"
+    if args.copy_priority_backend is not None:
+        for key in ("CUDA_DEVICE_MAX_CONNECTIONS", "CUDA_DEVICE_MAX_COPY_CONNECTIONS"):
+            if key in os.environ:
+                worker_overrides[key] = os.environ[key]
     if args.results_dir is None:
         root = Path("results").resolve()
         root.mkdir(parents=True, exist_ok=True)

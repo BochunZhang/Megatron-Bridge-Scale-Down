@@ -91,6 +91,10 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
     offload.weight_cast = _canonical_weight_cast(offload.weight_cast)
     if offload.weight_cast not in ("offline", "online") or offload.copy_chunk_bytes < 0:
         raise ValueError("Layer-by-layer requires a valid cast policy and non-negative copy chunk size.")
+    if offload.copy_priority_backend not in (None, "cpu", "gpu"):
+        raise ValueError("The layer-by-layer DMA priority backend must be cpu or gpu.")
+    if offload.copy_priority_backend == "gpu" and (not offload.copy_chunk_bytes or graph_level == 1):
+        raise ValueError("GPU DMA priority scheduling requires chunked copies outside Graph L1.")
     if offload.cpu_optimizer not in ("grace_adam", "torch") or offload.cpu_threads < 1:
         raise ValueError("Layer-by-layer requires a valid CPU optimizer and a positive CPU thread count.")
 
@@ -300,6 +304,11 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
             setattr(ddp, name, value)
         elif requires_update:
             raise ValueError(f"{name} requires the updated Megatron-LM layer-by-layer branch.")
+    if offload.copy_priority_backend is not None:
+        if hasattr(ddp, "fsdp_layer_by_layer_copy_priority_backend"):
+            ddp.fsdp_layer_by_layer_copy_priority_backend = offload.copy_priority_backend
+        elif offload.copy_priority_backend == "gpu":
+            raise ValueError("GPU DMA priority scheduling requires the GPU priority Megatron-LM branch.")
     if hasattr(ddp, "fsdp_nvme_weights_only"):
         ddp.fsdp_nvme_weights_only = nvme_weights_only
     config.checkpoint.ckpt_format = "fsdp_dtensor"
@@ -415,6 +424,11 @@ def log_layer_by_layer_result(
                     getattr(config.ddp, "fsdp_layer_by_layer_weight_cast", "offline")
                 ),
                 "copy_chunk_bytes": getattr(config.ddp, "fsdp_layer_by_layer_copy_chunk_bytes", 0),
+                "copy_priority_backend": (
+                    getattr(config.ddp, "fsdp_layer_by_layer_copy_priority_backend", "cpu")
+                    if getattr(config.ddp, "fsdp_layer_by_layer_copy_chunk_bytes", 0)
+                    else "direct"
+                ),
                 "fsdp_layer_by_layer_cpu_optimizer": getattr(config.ddp, "fsdp_layer_by_layer_cpu_optimizer", False),
                 "fsdp_layer_by_layer_overlap_cpu_optimizer": getattr(
                     config.ddp, "fsdp_layer_by_layer_overlap_cpu_optimizer", False

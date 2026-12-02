@@ -35,25 +35,29 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
                 "profiling.profile_step_end=8",
             },
         ),
-        (
-            "28",
-            ("--node-rank", "15", "--master-addr", "leader.example", "--sample-multiplier", "16", "--train-iters", "5"),
-            {
-                "--nnodes=16",
-                "--nproc-per-node=1",
-                "--node-rank=15",
-                "--master-addr=leader.example",
-                "CUDA_VISIBLE_DEVICES=0",
-                "model.num_layers=64",
-                "train.global_batch_size=4096",
-                "train.train_iters=5",
-                "profiling.profile_step_start=4",
-                "profiling.profile_step_end=5",
-                "layer_by_layer.recompute_group_size=9",
-                "layer_by_layer.prefetch_nvme_groups=true",
-                'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
-            },
-        ),
+        *[
+            (
+                case,
+                ("--node-rank", "15", "--master-addr", "leader.example", "--sample-multiplier", "16", "--train-iters", "5"),
+                {
+                    "--nnodes=16",
+                    "--nproc-per-node=1",
+                    "--node-rank=15",
+                    "--master-addr=leader.example",
+                    "CUDA_VISIBLE_DEVICES=0",
+                    "model.num_layers=64",
+                    "train.global_batch_size=4096",
+                    "train.train_iters=5",
+                    "profiling.profile_step_start=4",
+                    "profiling.profile_step_end=5",
+                    "layer_by_layer.recompute_group_size=8",
+                    "layer_by_layer.prefetch_nvme_groups=true",
+                    f"layer_by_layer.copy_priority_backend={backend}",
+                    'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
+                },
+            )
+            for case, backend in (("28", "cpu"), ("29", "gpu"))
+        ],
     ],
 )
 def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case, options, expected):
@@ -104,6 +108,7 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
         ("27", "1,3", None, "1,3", 2, 96),
         ("28", "1", None, "1", 1, 48),
         ("28", "1", "2,5", "5", 1, 48),
+        ("29", "1", "2,5", "5", 1, 48),
     ],
 )
 def test_offload_benchmarks_select_devices_per_host(

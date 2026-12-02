@@ -1004,6 +1004,8 @@ class LayerByLayerRecipeConfig:
     """Publish BF16 after the FP32 optimizer update or cast FP32 on GPU before all-gather."""
     copy_chunk_bytes: int = 4 * 1024**2
     """Maximum bytes in one priority-scheduled copy; 0 reverts to direct copies."""
+    copy_priority_backend: Literal["cpu", "gpu"] | None = None
+    """DMA priority arbiter. Defaults to the installed Megatron-LM backend."""
     fsdp_nvme_backend: Literal["native", "rdma"] = "native"
     """Storage backend for FSDP weights and optimizer state assigned to the SSD tier."""
     optimizer_tier: Literal["gpu", "cpu", "nvme"] | None = None

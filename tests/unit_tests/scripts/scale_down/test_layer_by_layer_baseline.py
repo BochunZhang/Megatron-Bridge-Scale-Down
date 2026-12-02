@@ -651,6 +651,13 @@ def test_case_08_validates_activation_nvme_backend(tmp_path: Path, backend: str,
     )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(("actual", "status"), [("gpu", "passed"), ("cpu", "invalid_result"), (None, "invalid_result")])
+def test_sweep_requires_selected_copy_priority_backend(tmp_path: Path, actual: str | None, status: str) -> None:
+    metrics = {} if actual is None else {"copy_priority_backend": actual}
+    verify_baseline_result(tmp_path, "gpu", "gpu", metrics, status, launch_copy_priority_backend="gpu")
+
+
 def verify_baseline_result(
     tmp_path: Path,
     parameter_tier: str,
@@ -664,6 +671,7 @@ def verify_baseline_result(
     launch_expert_config: dict | None = None,
     launch_cuda_graph_level: int = 0,
     launch_recompute_group_size: int = 1,
+    launch_copy_priority_backend: str | None = None,
 ) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -694,6 +702,8 @@ def verify_baseline_result(
         state["world_size"] = launch_world_size
     if launch_activation_nvme_backend is not None:
         state["activation_nvme_backend"] = launch_activation_nvme_backend
+    if launch_copy_priority_backend is not None:
+        state["copy_priority_backend"] = launch_copy_priority_backend
     if launch_expert_config is not None:
         state["expert_config"] = launch_expert_config
     if launch_cuda_graph_level:
