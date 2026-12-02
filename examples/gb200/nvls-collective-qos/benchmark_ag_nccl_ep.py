@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Measure NCCL-EP dispatch and combine with concurrent symmetric AG and RS."""
+"""Measure NCCL-EP dispatch and combine with concurrent AG and RS."""
 
 from __future__ import annotations
 
@@ -26,12 +26,15 @@ from torch.cuda import nvtx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nvls-collective-gemm-background"))
 
 from benchmark import (  # noqa: E402
+    COPY_ENGINE_NVLS_SYNC,
     DEFAULT_ROUNDS,
     RS_KERNEL,
+    TMA_AG_KERNEL,
     WARMUP_ROUNDS,
     LaunchGate,
     _check_distributed_devices,
     _check_nccl,
+    _check_nccl_env,
     _default_green_ctas,
     _loaded_nccl,
     _RoundTiming,
@@ -50,7 +53,6 @@ FFN_HIDDEN_SIZE = 2048
 TOP_K = 10
 SEED = 2026
 AG_KERNEL = "AllGather_STMC"
-COLLECTIVES = {"ag": ("AllGather", AG_KERNEL), "rs": ("ReduceScatter", RS_KERNEL)}
 MOE_PHASES = ("dispatch", "experts", "combine")
 OPERATIONS = {
     "moe-only": MOE_PHASES,
@@ -271,6 +273,9 @@ def _benchmark(
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     size_bytes = args.size_mib * 2**20
     shard_bytes = size_bytes // world_size
+    ag_kernel = TMA_AG_KERNEL if args.tma_ag else AG_KERNEL
+    if args.copy_engine or args.tma_ag:
+        _check_nccl_env(shard_bytes if args.copy_engine else None, ag_kernel=ag_kernel)
     green_streams = {}
     partition_sms = {}
     auto_ctas = {}
@@ -317,7 +322,7 @@ def _benchmark(
             cta_count=auto_ctas.get(name),
             relaxed_coscheduling=relaxed_coscheduling,
         )
-        for name in COLLECTIVES
+        for name in ("ag", "rs")
     }
     nccl_log = None
     start_offset = 0
@@ -334,7 +339,10 @@ def _benchmark(
         try:
             _validate_nccl_routing(
                 nccl_log,
-                expected={function: f"Symmetric/{kernel}" for function, kernel in COLLECTIVES.values()},
+                expected={
+                    "AllGather": COPY_ENGINE_NVLS_SYNC if args.copy_engine else f"Symmetric/{ag_kernel}",
+                    "ReduceScatter": f"Symmetric/{RS_KERNEL}",
+                },
                 shard_bytes=shard_bytes,
                 start_offset=start_offset,
             )
@@ -389,7 +397,8 @@ def _benchmark(
         "seed": SEED,
         "ag_output_bytes_per_gpu": size_bytes,
         "rs_input_bytes_per_gpu": size_bytes,
-        "ag_kernel": AG_KERNEL,
+        "ag_kernel": None if args.copy_engine else ag_kernel,
+        "ag_transport": "ce-multicast" if args.copy_engine else ("tma-stmc" if args.tma_ag else "stmc"),
         "rs_kernel": RS_KERNEL,
         "profiled": args.profile,
         "nccl_library": str(library),
@@ -437,6 +446,9 @@ def main() -> None:
     parser.add_argument("--nccl-ep-version", choices=EP_VERSIONS, required=True)
     parser.add_argument("--nccl-ep-home", type=Path)
     parser.add_argument("--profile", action="store_true")
+    ag_mode = parser.add_mutually_exclusive_group()
+    ag_mode.add_argument("--copy-engine", action="store_true", help="Use multicast Copy Engine AllGather")
+    ag_mode.add_argument("--tma-ag", action="store_true", help="Use AllGather_TmaSTMC")
     parser.add_argument("--green-ag", type=int, nargs="?", default=0, const=None, metavar="SMS")
     parser.add_argument("--green-rs", type=int, nargs="?", default=0, const=None, metavar="SMS")
     parser.add_argument("--green-lib", type=Path)
@@ -446,6 +458,8 @@ def main() -> None:
     green_counts = (args.green_ag, args.green_rs)
     if any(count is not None and count < 0 for count in green_counts):
         parser.error("Green Context SM counts must be nonnegative")
+    if args.copy_engine and args.green_ag != 0:
+        parser.error("--green-ag needs the AllGather CUDA kernel path")
     if any(count != 0 for count in green_counts) and args.green_lib is None:
         parser.error("Run the launcher to build --green-lib")
 
@@ -456,6 +470,9 @@ def main() -> None:
         world_size = dist.get_world_size()
         if world_size < 3:
             raise RuntimeError("NCCL multicast collectives require at least three GPUs")
+        if (args.copy_engine or args.tma_ag) and min_compute_capability < (10, 0):
+            flag = "--copy-engine" if args.copy_engine else "--tma-ag"
+            raise RuntimeError(f"{flag} requires compute capability 10.0 or newer on every rank")
         if (args.size_mib * 2**20) % (2 * world_size) != 0:
             raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
         # Hosts can install the same EP version in different local build prefixes.

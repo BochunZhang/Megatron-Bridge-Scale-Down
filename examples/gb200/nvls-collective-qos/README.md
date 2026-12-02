@@ -8,7 +8,7 @@
 | `ag-dispatch`、`rs-dispatch`、`ag-rs-dispatch` | AG、RS 或 AG+RS 与 dispatch |
 | `ag-combine`、`rs-combine`、`ag-rs-combine` | 专家计算结束后，AG、RS 或 AG+RS 与 combine |
 
-NCCL-EP 先在独立 communicator 上完成初始化，使用普通优先级流。启动器为初始化中使用未注册缓冲区的普通 collective 保留 Ring 回退。随后 AG 和 RS 各创建独立 communicator、注册对称窗口并使用高优先级流。计时前校验测量用的 AG 和 RS 分别命中 `AllGather_STMC` 和 `ReduceScatter_LDMC`。
+NCCL-EP 先在独立 communicator 上完成初始化，使用普通优先级流。启动器为初始化中使用未注册缓冲区的普通 collective 保留 Ring 回退。随后 AG 和 RS 各创建独立 communicator、注册对称窗口并使用高优先级流。计时前校验 AG 命中指定的路径，RS 命中 `ReduceScatter_LDMC`。
 
 ## 运行与版本选择
 
@@ -21,6 +21,23 @@ bash "$qos/run_gb200_nccl_ep_v3.sh" --profile none
 ```
 
 `run_gb200_nccl_ep_v2.sh` 默认使用 TE 2.21 附带的 NCCL-EP 0.2.0。`run_gb200_nccl_ep_v3.sh` 使用 NCCL-EP 0.3.0，优先读取已设置的 `NCCL_EP_HOME`，默认从 `nccl/nccl-extensions-v0.2.0/build/nccl-2.32.3.*` 中选择最近的完整构建。两者均可用 `--nccl-ep-home DIR` 指向指定的安装前缀。每个 rank 通过 `ncclEpGetVersion` 校验实际加载的库，记录版本和路径。为版本对照使用同一份 NCCL 2.32.3 库，可通过 `--nccl-lib PATH` 指定。[0.3.0 安装脚本](../../../install/install-nccl-2.32.3-ep-0.3.0.sh)
+
+### AllGather 路径对照
+
+两个版本都支持以下三种 AG 路径。固定 EP 版本、GPU 数、数据量和 SM 分区，分别运行三种路径，再按用例比较 `summary.json` 的 `ep_comparison`。
+
+| 参数 | AllGather | `ag_transport` |
+| --- | --- | --- |
+| 默认 | `AllGather_STMC` | `stmc` |
+| `--copy-engine` | Multicast Copy Engine AG | `ce-multicast` |
+| `--tma-ag` | `AllGather_TmaSTMC` | `tma-stmc` |
+
+```bash
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile none --copy-engine
+bash "$qos/run_gb200_nccl_ep_v2.sh" --profile none --tma-ag
+```
+
+两种可选路径都要求所有 rank 具有至少 10.0 的 compute capability。Copy Engine AG 可配合 `--green-rs`，`--green-ag` 用于 CUDA kernel 版 AG。结果目录和 Nsight 报告名带 `copy-engine` 或 `tma-ag`。
 
 ## 多主机运行
 
@@ -37,7 +54,7 @@ bash "$qos/run_gb200_nccl_ep_v3.sh" --gpus 32 --profile none
 
 启动器也读取 `RANK` 和 `DLC_MASTER_ADDR`，可用 `--node-rank`、`--master-addr`、`--master-port` 覆盖环境变量。`MASTER_PORT` 默认 `29500`。自动选择结果目录时，启动器用 `MASTER_PORT - 1` 同步各 host 的运行时间戳。各 host 也可传入相同的 `--output-dir` 或设置相同的 `RUN_TIME`。
 
-Gloo 网卡由仓库的 [网卡选择脚本](../../../scripts/scale-down/common/gloo_socket_ifname.sh) 检查。优先使用 IPv4 可用的 `GLOO_SOCKET_IFNAME`，也接受 `GLOO_IFNAME`。自动选择时单机优先 `eth0`，多机优先 `bond1`，另一个作为备选。`NCCL_SOCKET_IFNAME` 默认使用同一接口。多主机运行启用 NCCL MNNVL 和 cuMem，并校验 AG 和 RS 实际使用的 multicast kernel。
+Gloo 网卡由仓库的 [网卡选择脚本](../../../scripts/scale-down/common/gloo_socket_ifname.sh) 检查。优先使用 IPv4 可用的 `GLOO_SOCKET_IFNAME`，也接受 `GLOO_IFNAME`。自动选择时单机优先 `eth0`，多机优先 `bond1`，另一个作为备选。`NCCL_SOCKET_IFNAME` 默认使用同一接口。多主机运行启用 NCCL MNNVL 和 cuMem，并校验 AG 和 RS 实际使用的 multicast 路径。
 
 ## Green Context
 

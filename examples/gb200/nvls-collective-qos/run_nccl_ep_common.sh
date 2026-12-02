@@ -17,6 +17,8 @@ master_port="${MASTER_PORT:-29500}"
 size_mib=1024
 rounds=10
 profile=nsys
+copy_engine=false
+tma_ag=false
 green_ag=0
 green_rs=0
 output_dir=
@@ -29,7 +31,7 @@ usage() {
     printf 'Usage: %s [--size-mib N] [--rounds N] [--profile nsys|none]\n' "${0##*/}"
     cat <<'USAGE'
        [--gpus N] [--nnodes N] [--node-rank N] [--master-addr ADDR] [--master-port PORT]
-       [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
+       [--copy-engine | --tma-ag] [--green-ag [SMS]] [--green-rs [SMS]] [--nccl-ep-home DIR]
        [--nccl-lib PATH] [--output-dir DIR] [--dry-run]
 
 Compare a BF16 MoE forward alone and with AG, RS, or AG+RS at dispatch or
@@ -40,6 +42,8 @@ runs, launch once per host within the same NVLink multicast domain.
 The default is 1024 MiB each for full AG output and RS input per GPU and
 10 measured rounds per case. A bare --green-ag or --green-rs uses NCCL's
 CTA model. An explicit SM count selects a fixed partition.
+AG uses AllGather_STMC by default. --copy-engine selects multicast Copy Engine
+AG and supports --green-rs. --tma-ag selects AllGather_TmaSTMC.
 Use the active CUDA environment with Transformer Engine 2.21 NCCL-EP support.
 Set NSYS_BIN to select Nsight Systems or use --profile none for timing.
 USAGE
@@ -50,6 +54,8 @@ die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while (( $# )); do
     case "$1" in
+        --copy-engine) copy_engine=true; shift;;
+        --tma-ag) tma_ag=true; shift;;
         --green-ag|--green-rs)
             green_option="$1"
             green_value=auto
@@ -83,6 +89,8 @@ while (( $# )); do
 done
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ && "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--size-mib and --rounds must be positive integers"
 [[ "$profile" == nsys || "$profile" == none ]] || die "--profile must be nsys or none"
+! $copy_engine || ! $tma_ag || die "--copy-engine and --tma-ag are mutually exclusive"
+! $copy_engine || [[ "$green_ag" == 0 ]] || die "--green-ag needs the AllGather CUDA kernel path"
 [[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] && (( total_gpus >= 3 )) || die "NCCL multicast collectives require at least three GPUs"
 if [[ -z "$nnodes" ]]; then
     nnodes=1
@@ -133,6 +141,19 @@ else
 fi
 (( nnodes == 1 )) || [[ "$gloo_ifname" != lo ]] || die "multi-host Gloo needs a non-loopback interface"
 
+transport_tag=
+sym_kernel='allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
+sym_tma_enable=0
+ce_threshold=9223372036854775807
+if $copy_engine; then
+    transport_tag=-copy-engine
+    sym_kernel='reducescatter:ReduceScatter_LDMC'
+    ce_threshold=0
+elif $tma_ag; then
+    transport_tag=-tma-ag
+    sym_kernel='allgather:AllGather_TmaSTMC;reducescatter:ReduceScatter_LDMC'
+    sym_tma_enable=1
+fi
 green_tag=
 if [[ "$green_ag" != 0 ]]; then green_tag+="-green-ag$green_ag"; fi
 if [[ "$green_rs" != 0 ]]; then green_tag+="-green-rs$green_rs"; fi
@@ -152,13 +173,13 @@ if [[ -z "$output_dir" ]]; then
     fi
     gpu_tag=
     if (( total_gpus != 4 )); then gpu_tag="-gpu$total_gpus"; fi
-    output_dir="$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$green_tag$gpu_tag-${run_time:-$(date +%y%m%d-%H%M%S)}"
+    output_dir="$repo_root/results/gb200/nvls-collective-qos/nccl-ep-$nccl_ep_version/$profile-${size_mib}MiB$transport_tag$green_tag$gpu_tag-${run_time:-$(date +%y%m%d-%H%M%S)}"
 fi
 [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
 if (( nnodes > 1 )); then
     output_dir="$output_dir/node$node_rank"
 fi
-report_prefix="$output_dir/ag-rs-nccl-ep-${nccl_ep_version}-all-cases-${size_mib}MiB-${rounds}rounds${green_tag}"
+report_prefix="$output_dir/ag-rs-nccl-ep-${nccl_ep_version}-all-cases-${size_mib}MiB-${rounds}rounds${transport_tag}${green_tag}"
 
 worker=(
     env -u NCCL_PROTO -u NCCL_CTA_POLICY -u NCCL_SYM_CTAS
@@ -166,10 +187,10 @@ worker=(
     CUDA_DEVICE_MAX_CONNECTIONS=8 CUDA_LAUNCH_BLOCKING=0
     "GLOO_SOCKET_IFNAME=$gloo_ifname" "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}"
     TORCH_NCCL_USE_COMM_NONBLOCKING=0 NCCL_COMM_SPLIT_SHARE_RESOURCES=0 NCCL_LAUNCH_ORDER_IMPLICIT=1
-    NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 NCCL_SYM_TMA_ENABLE=0
+    NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 "NCCL_SYM_TMA_ENABLE=$sym_tma_enable"
     # Match Bridge's fallback for collectives with unregistered buffers during NCCL-EP bootstrap.
     'NCCL_ALGO=AllGather:Ring;ReduceScatter:Ring'
-    NCCL_SYM_CE_THRESHOLD=9223372036854775807 'NCCL_SYM_KERNEL=allgather:AllGather_STMC;reducescatter:ReduceScatter_LDMC'
+    "NCCL_SYM_CE_THRESHOLD=$ce_threshold" "NCCL_SYM_KERNEL=$sym_kernel"
     NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING "NCCL_DEBUG_FILE=$output_dir/nccl-%h-%p.log"
 )
@@ -180,6 +201,12 @@ benchmark=(
     "$script_dir/benchmark_ag_nccl_ep.py" --nccl-ep-version "$nccl_ep_version"
     --output-dir "$output_dir" --gpus "$total_gpus" --size-mib "$size_mib" --rounds "$rounds"
 )
+if $copy_engine; then
+    worker+=("NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=$((size_mib * 1048576 / total_gpus))" NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1)
+    benchmark+=(--copy-engine)
+elif $tma_ag; then
+    benchmark+=(--tma-ag)
+fi
 if [[ -n "$nccl_ep_home" ]]; then
     [[ "$nccl_ep_home" == /* ]] || nccl_ep_home="$PWD/$nccl_ep_home"
     benchmark+=(--nccl-ep-home "$nccl_ep_home")

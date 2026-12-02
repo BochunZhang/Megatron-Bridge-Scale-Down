@@ -64,6 +64,82 @@ def test_ag_nccl_ep_launcher_selects_stmc_on_four_gpus(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
+@pytest.mark.parametrize(
+    ("flag", "sym_kernel", "tma_enable", "ce_threshold"),
+    [
+        ("--copy-engine", "reducescatter:ReduceScatter_LDMC", 0, 0),
+        ("--tma-ag", "allgather:AllGather_TmaSTMC;reducescatter:ReduceScatter_LDMC", 1, 9223372036854775807),
+    ],
+)
+def test_ag_nccl_ep_launcher_selects_ag_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    launcher: Path,
+    flag: str,
+    sym_kernel: str,
+    tma_enable: int,
+    ce_threshold: int,
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("NCCL_LIB", "")
+    monkeypatch.setenv("RUN_TIME", "261202-123456")
+    result = subprocess.run(
+        [
+            "bash",
+            str(launcher),
+            "--gpus",
+            "32",
+            "--nnodes",
+            "8",
+            "--node-rank",
+            "7",
+            "--master-addr",
+            "node0.example",
+            "--profile",
+            "nsys",
+            "--size-mib",
+            "512",
+            "--dry-run",
+            flag,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = shlex.split(result.stdout)
+    assert flag in args[args.index(str(BENCHMARK)) + 1 :]
+    assert "NCCL_ALGO=AllGather:Ring;ReduceScatter:Ring" in args
+    assert f"NCCL_SYM_KERNEL={sym_kernel}" in args
+    assert f"NCCL_SYM_TMA_ENABLE={tma_enable}" in args
+    assert f"NCCL_SYM_CE_THRESHOLD={ce_threshold}" in args
+    if flag == "--copy-engine":
+        assert "NCCL_CE_INTRA_GPU_MEMCPY_ENABLE=1" in args
+        assert "NCCL_CE_COLL_AG_MULTICAST_THRESHOLD=16777216" in args  # 512 MiB / 32 ranks.
+    tag = flag.removeprefix("--")
+    output = Path(args[args.index("--output-dir") + 1])
+    assert output.parent.name == f"nsys-512MiB-{tag}-gpu32-261202-123456"
+    assert output.name == "node7"
+    assert f"--output={output}/ag-rs-nccl-ep-{version}-all-cases-512MiB-10rounds-{tag}" in args
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--copy-engine", "--tma-ag"], "are mutually exclusive"),
+        (["--copy-engine", "--green-ag"], "--green-ag needs the AllGather CUDA kernel path"),
+    ],
+)
+def test_ag_nccl_ep_launcher_rejects_incompatible_ag_modes(flags: list[str], message: str) -> None:
+    result = subprocess.run(
+        ["bash", str(QOS / "run_gb200_nccl_ep_v2.sh"), "--dry-run", *flags], capture_output=True, text=True
+    )
+    assert result.returncode == 2
+    assert message in result.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("version", "launcher"), LAUNCHERS)
 @pytest.mark.parametrize(("gloo_override", "gloo_interface"), [("", "bond1"), ("eth0", "eth0")])
 def test_ag_nccl_ep_launcher_uses_four_ranks_per_host(
     tmp_path: Path,
