@@ -5,8 +5,11 @@ import importlib.util
 import os
 import shlex
 import subprocess
+import sys
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -361,6 +364,110 @@ def test_ag_nccl_ep_builds_shared_green_context_helper(
     assert launch[launch.index("--green-ag") :] == ["--green-ag", "--green-rs", "8"]
     assert launch[launch.index("--nccl-ep-version") + 1] == version
     assert launch[launch.index("--nccl-ep-home") + 1] == str(ep_home)
+
+
+@pytest.fixture
+def ep_benchmark(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    pytest.importorskip("torch.distributed")
+    monkeypatch.syspath_prepend(str(QOS))
+    spec = importlib.util.spec_from_file_location("gb200_ag_nccl_ep", BENCHMARK)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules):
+        sys.modules.pop("benchmark", None)
+        spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", [None, "moe-only", "ag-rs-dispatch", "ag-rs-combine"])
+def test_nccl_ep_prewarms_on_the_measured_stream_before_creating_the_gate(
+    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, case: str | None
+) -> None:
+    def get_version(pointer):
+        pointer._obj.value = 23203
+        return 0
+
+    nccl = SimpleNamespace(
+        _name="libnccl.so.2",
+        ncclGetVersion=get_version,
+        ncclAllGather=SimpleNamespace(argtypes=[None] * 6),
+        ncclReduceScatter=SimpleNamespace(),
+    )
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setattr(ep_benchmark.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(ep_benchmark.dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(ep_benchmark.dist, "broadcast_object_list", Mock())
+    monkeypatch.setattr(ep_benchmark.torch.cuda, "Stream", Mock(priority_range=Mock(return_value=(0, -1))))
+    monkeypatch.setattr(ep_benchmark.torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(ep_benchmark, "_loaded_nccl", lambda: nccl)
+    monkeypatch.setattr(ep_benchmark, "require_loaded_nccl_ep", lambda *args, **kwargs: ("libnccl_ep.so", "0.2.0"))
+    moe = Mock()
+    monkeypatch.setattr(ep_benchmark, "_MoELayer", Mock(return_value=moe))
+    monkeypatch.setattr(ep_benchmark, "_SymmetricCollective", Mock())
+    preflight = Mock()
+    monkeypatch.setattr(ep_benchmark, "_run_round", preflight)
+    monkeypatch.setattr(ep_benchmark, "LaunchGate", Mock(side_effect=RuntimeError("stop at gate creation")))
+
+    args = SimpleNamespace(
+        case=case,
+        copy_engine=False,
+        tma_ag=False,
+        green_ag=0,
+        green_rs=0,
+        size_mib=1024,
+        nccl_ep_version="0.2.0",
+        nccl_lib=None,
+    )
+    with ExitStack() as cleanup, pytest.raises(RuntimeError, match="stop at gate creation"):
+        ep_benchmark._benchmark(
+            args,
+            ep_benchmark.torch.device("cuda:1"),
+            min_compute_capability=(10, 0),
+            nccl_ep_home=None,
+            cleanup=cleanup,
+        )
+
+    assert preflight.call_count == 2
+    for call in preflight.call_args_list:
+        assert call.args[1] is moe
+        assert call.kwargs["case"] == (case or "moe-only")
+        assert call.kwargs["round_index"] < 0
+        assert call.kwargs.get("gate") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("local_timeout", [False, True])
+def test_nccl_ep_discards_round_on_any_rank_gate_timeout(
+    ep_benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, local_timeout: bool
+) -> None:
+    def report_timeout(flag, *, op):
+        assert flag.device.type == "cpu"
+        assert flag.item() == (1 if local_timeout else -1)
+        assert op == ep_benchmark.dist.ReduceOp.MAX
+        flag.fill_(2)
+
+    monkeypatch.setattr(ep_benchmark.dist, "get_rank", lambda: 1)
+    barrier = Mock()
+    monkeypatch.setattr(ep_benchmark.dist, "barrier", barrier)
+    monkeypatch.setattr(ep_benchmark.dist, "all_reduce", report_timeout)
+    monkeypatch.setattr(ep_benchmark.torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(ep_benchmark.nvtx, "range", lambda label: nullcontext())
+    timing = Mock(intervals={name: (Mock(), Mock()) for name in ep_benchmark.MOE_PHASES})
+    monkeypatch.setattr(ep_benchmark, "_RoundTiming", Mock(return_value=timing))
+    gate = Mock(watchdog_fired=Mock(return_value=local_timeout))
+
+    with pytest.raises(RuntimeError, match=r"case=moe-only, round=3, rank 2"):
+        ep_benchmark._run_round({}, Mock(), Mock(), case="moe-only", round_index=3, gate=gate)
+
+    gate.release.assert_called_once()
+    timing.done.synchronize.assert_called_once()
+    timing.read.assert_not_called()
+    barrier.assert_called_once()
+    assert "Rank 1" in caplog.text
+    assert f"local_watchdog_fired={local_timeout}" in caplog.text
+    assert "dispatch=" in caplog.text
+    assert "gloo-barrier=" in caplog.text
 
 
 @pytest.fixture

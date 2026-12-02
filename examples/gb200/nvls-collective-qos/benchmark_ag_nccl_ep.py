@@ -13,8 +13,10 @@ import os
 import socket
 import sys
 from contextlib import ExitStack
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -168,11 +170,14 @@ def _run_round(
     operations = [(name, streams.get(name, moe.stream), (launches[name],)) for name in OPERATIONS[case]]
     timing = _RoundTiming(operations, capture=False)
     rank = dist.get_rank()
+    submissions = [("gate-arm", perf_counter())]
     if gate is not None:
         gate.arm(control)
     try:
+        submissions.append(("origin-event", perf_counter()))
         timing.origin.record(control)
         for name, stream, (launch,) in operations:
+            submissions.append((name, perf_counter()))
             ready = (
                 timing.intervals["experts"][1] if name in collectives and case.endswith("-combine") else timing.origin
             )
@@ -183,18 +188,42 @@ def _run_round(
                 with nvtx.range(f"nvls-moe/{case}/{rank}/{round_index}/{name}"):
                     launch()
                 end.record(stream)
+        submissions.append(("join-streams", perf_counter()))
         for _, end in timing.intervals.values():
             control.wait_event(end)
         timing.done.record(control)
         if gate is not None:
+            submissions.append(("gloo-barrier", perf_counter()))
             dist.barrier()
     finally:
         if gate is not None:
+            submissions.append(("gate-release", perf_counter()))
             gate.release()
+            submissions.append(("released", perf_counter()))
     timing.done.synchronize()
-    if gate is not None and gate.watchdog_fired():
-        raise RuntimeError("CUDA launch gate timed out before the whole round was queued")
-    dist.barrier()
+    if gate is None:
+        dist.barrier()
+    else:
+        timed_out = gate.watchdog_fired()
+        # This CPU collective also fences the round across ranks before reading its timings.
+        timeout_rank = torch.tensor(rank if timed_out else -1, dtype=torch.int32, device="cpu")
+        dist.all_reduce(timeout_rank, op=dist.ReduceOp.MAX)
+        if (failed_rank := int(timeout_rank.item())) >= 0:
+            submission_times = ", ".join(
+                f"{name}={(end - start) * 1000:.1f} ms" for (name, start), (_, end) in pairwise(submissions)
+            )
+            logger.error(
+                "Rank %d host submission times (case=%s, round=%d, local_watchdog_fired=%s) [%s]",
+                rank,
+                case,
+                round_index,
+                timed_out,
+                submission_times,
+            )
+            raise RuntimeError(
+                "CUDA launch gate timed out before the whole round was queued "
+                f"(case={case}, round={round_index}, rank {failed_rank})"
+            )
 
     sample = timing.read()
     active = tuple(name for name in collectives if name in timing.intervals)
@@ -362,9 +391,14 @@ def _benchmark(
 
     control = torch.cuda.Stream(device=device)
     torch.cuda.synchronize(device)
+    # Initialize the EP handle and GEMMs on the measured stream while the GPU can run.
+    # The second pass also warms allocations with the previous combine output still live.
+    if rank == 0:
+        logger.info("Pre-running %s twice before arming the CUDA launch gate", cases[0])
+    for _ in range(2):
+        _run_round(collectives, moe, control, case=cases[0], round_index=-1)
     reference = None
     if "moe-only" in cases:
-        _run_round(collectives, moe, control, case="moe-only", round_index=-1)
         moe.validate()
         reference = moe.output.clone()
         torch.cuda.synchronize(device)
