@@ -65,10 +65,19 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError("Layer-by-layer NVMe parameters require the CPU or NVMe optimizer tier.")
     if (nvme_parameters or nvme_activations or nvme_optimizer) and not offload.nvme_dir:
         raise ValueError("Layer-by-layer NVMe requires layer_by_layer.nvme_dir.")
+    if offload.gradient_checkpoint_tier not in ("gpu", "cpu", "nvme"):
+        raise ValueError("Layer-by-layer gradient_checkpoint_tier must be gpu, cpu, or nvme.")
+    if offload.gradient_checkpoint_tier != "cpu" and not offload.grouped_training:
+        raise ValueError("Changing the gradient checkpoint tier requires grouped layer-by-layer training.")
+    nvme_gradient_checkpoints = offload.gradient_checkpoint_tier == "nvme"
+    if nvme_gradient_checkpoints and not nvme_activations:
+        raise ValueError("NVMe gradient checkpoints require NVMe activations.")
     if offload.activation_nvme_backend not in ("native", "deepspeed", "rdma"):
         raise ValueError("Layer-by-layer activation_nvme_backend must be native, deepspeed or rdma.")
     if offload.activation_nvme_backend != "native" and not nvme_activations:
         raise ValueError("Layer-by-layer SSD activation backends require activation_tier=nvme.")
+    if offload.grouped_training and offload.activation_nvme_backend != "native":
+        raise ValueError("Grouped layer-by-layer training requires native I/O for NVMe activations.")
     if offload.fsdp_nvme_backend not in ("native", "rdma") or (
         offload.fsdp_nvme_backend == "rdma" and not (nvme_parameters or nvme_optimizer)
     ):
@@ -88,6 +97,8 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         or graph_level not in (0, 2)
     ):
         raise ValueError("Checkpoint group read-ahead requires grouped recompute with native NVMe and Graph L0 or L2.")
+    if offload.grouped_training and offload.prefetch_nvme_groups:
+        raise ValueError("Grouped training uses per-microbatch activation prefetch. Disable prefetch_nvme_groups.")
     offload.weight_cast = _canonical_weight_cast(offload.weight_cast)
     if offload.weight_cast not in ("offline", "online") or offload.copy_chunk_bytes < 0:
         raise ValueError("Layer-by-layer requires a valid cast policy and non-negative copy chunk size.")
@@ -97,6 +108,20 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         raise ValueError("GPU DMA priority scheduling requires chunked copies outside Graph L1.")
     if offload.cpu_optimizer not in ("grace_adam", "torch") or offload.cpu_threads < 1:
         raise ValueError("Layer-by-layer requires a valid CPU optimizer and a positive CPU thread count.")
+    if offload.grouped_training and (
+        graph_level != 2
+        or offload.recompute_group_size <= 1
+        or offload.parameter_tier != "cpu"
+        or offload.weight_cast != "online"
+        or offload.optimizer_tier != "cpu"
+        or offload.cpu_optimizer != "grace_adam"
+        or not offload.overlap_cpu_optimizer
+        or not offload.copy_chunk_bytes
+    ):
+        raise ValueError(
+            "Grouped layer-by-layer training requires Graph L2, full recompute with group size greater than one, "
+            "CPU weights with online casting, overlapped CPU GraceAdam, and chunked priority copies."
+        )
 
     model = config.model
     if not isinstance(model, GPTModelProvider):
@@ -295,6 +320,11 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         ("fsdp_nvme_backend", offload.fsdp_nvme_backend, offload.fsdp_nvme_backend != "native"),
         ("fsdp_layer_by_layer_weight_cast", weight_cast, offload.weight_cast != "offline"),
         (
+            "fsdp_layer_by_layer_group_size",
+            offload.recompute_group_size if offload.grouped_training else 1,
+            offload.grouped_training,
+        ),
+        (
             "fsdp_layer_by_layer_copy_chunk_bytes",
             0 if graph_level == 1 else offload.copy_chunk_bytes,
             graph_level == 1 or offload.copy_chunk_bytes != 4 * 1024**2,
@@ -327,6 +357,13 @@ def configure_layer_by_layer(config: ConfigContainer) -> None:
         ("layer_by_layer_activation_policy", offload.activation_policy, "lazy"),
         ("layer_by_layer_recompute", offload.recompute, "full"),
         ("layer_by_layer_recompute_group_size", offload.recompute_group_size, 1),
+        ("layer_by_layer_grouped_training", offload.grouped_training, False),
+        ("layer_by_layer_gradient_checkpoint_tier", offload.gradient_checkpoint_tier, "cpu"),
+        (
+            "layer_by_layer_gradient_checkpoint_nvme_path",
+            offload.nvme_dir if nvme_gradient_checkpoints else None,
+            None,
+        ),
         ("layer_by_layer_prefetch_nvme_groups", offload.prefetch_nvme_groups, False),
     ):
         if hasattr(model, name):
@@ -417,6 +454,8 @@ def log_layer_by_layer_result(
                 "recompute": getattr(config.model, "layer_by_layer_recompute", "full"),
                 "recompute_modules": config.model.recompute_modules,
                 "recompute_group_size": getattr(config.model, "layer_by_layer_recompute_group_size", 1),
+                "grouped_training": getattr(config.model, "layer_by_layer_grouped_training", False),
+                "gradient_checkpoint_tier": getattr(config.model, "layer_by_layer_gradient_checkpoint_tier", "cpu"),
                 "prefetch_nvme_groups": getattr(config.model, "layer_by_layer_prefetch_nvme_groups", False),
                 "gpu_optimizer_layers": getattr(config.ddp, "fsdp_layer_by_layer_gpu_optimizer_layers", 1),
                 "gpu_optimizer_embedding": getattr(config.ddp, "fsdp_layer_by_layer_gpu_optimizer_embedding", False),

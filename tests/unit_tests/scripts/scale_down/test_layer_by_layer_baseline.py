@@ -38,10 +38,13 @@ def test_sweep_passes_cuda_graph_level(level: int) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("level", "group_size", "count"), [(1, 1, 7), (2, 1, 112), (2, 3, 147), (3, 1, 448)])
+@pytest.mark.parametrize(
+    ("level", "group_size", "grouped_training", "count"),
+    [(1, 1, False, 7), (2, 1, False, 112), (2, 3, False, 147), (2, 3, True, 168), (3, 1, False, 448)],
+)
 @pytest.mark.parametrize("valid", [True, False])
 def test_sweep_requires_actual_graph_replays(
-    tmp_path: Path, level: int, group_size: int, count: int, valid: bool
+    tmp_path: Path, level: int, group_size: int, grouped_training: bool, count: int, valid: bool
 ) -> None:
     verify_baseline_result(
         tmp_path,
@@ -53,10 +56,13 @@ def test_sweep_requires_actual_graph_replays(
             "cuda_graph_replay_steps": 7,
             "cuda_graph_replays": count if valid else count - 7,
             "recompute_group_size": group_size,
+            "grouped_training": grouped_training,
+            "gradient_checkpoint_tier": "cpu",
         },
         "passed" if valid else "invalid_result",
         launch_cuda_graph_level=level,
         launch_recompute_group_size=group_size,
+        launch_grouped_training=grouped_training,
     )
 
 
@@ -420,6 +426,59 @@ def test_layer_by_layer_sweep_nvme_uses_case_scratch(tmp_path: Path, tiers: dict
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    ("activation_tier", "grouped", "error"),
+    [
+        ("nvme", True, None),
+        ("gpu", True, "NVMe gradient checkpoints require NVMe activations"),
+        ("nvme", False, "Changing the gradient checkpoint tier requires grouped training"),
+    ],
+)
+def test_nvme_gradient_checkpoint_placement(
+    tmp_path: Path, activation_tier: str, grouped: bool, error: str | None
+) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SWEEP),
+            "--dry-run",
+            "--cuda-graph-level",
+            "2",
+            "--parameter-tier",
+            "cpu",
+            "--activation-tier",
+            activation_tier,
+            "--optimizer-tier",
+            "cpu",
+            "--cpu-optimizer",
+            "grace_adam",
+            "--overlap-cpu-optimizer",
+            "--nvme-dir",
+            str(tmp_path),
+            "--override",
+            "layer_by_layer.weight_cast=online",
+            "--override",
+            "layer_by_layer.recompute_group_size=8",
+            "--override",
+            f"layer_by_layer.grouped_training={str(grouped).lower()}",
+            "--override",
+            "layer_by_layer.gradient_checkpoint_tier=nvme",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if error is None:
+        assert result.returncode == 0, result.stderr
+        command = shlex.split(result.stderr)
+        assert "layer_by_layer.activation_tier=nvme" in command
+        assert f'layer_by_layer.nvme_dir="{tmp_path.resolve()}/layer-by-layer-8-<unique>"' in command
+        assert not any(tmp_path.iterdir())
+    else:
+        assert result.returncode == 2
+        assert error in result.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     "extra_args",
     [
         ["--activation-tier", "nvme"],
@@ -658,6 +717,35 @@ def test_sweep_requires_selected_copy_priority_backend(tmp_path: Path, actual: s
     verify_baseline_result(tmp_path, "gpu", "gpu", metrics, status, launch_copy_priority_backend="gpu")
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("placement", ["gpu", "nvme"])
+@pytest.mark.parametrize("record", ["selected", "cpu", None])
+def test_sweep_requires_selected_gradient_checkpoint_tier(
+    tmp_path: Path, placement: str, record: str | None
+) -> None:
+    metrics: dict[str, int | bool | str] = {
+        "cuda_graph_level": 2,
+        "cuda_graph_warmup_steps": 3,
+        "cuda_graph_replay_steps": 7,
+        "cuda_graph_replays": 168,
+        "recompute_group_size": 3,
+        "grouped_training": True,
+    }
+    if record is not None:
+        metrics["gradient_checkpoint_tier"] = placement if record == "selected" else record
+    verify_baseline_result(
+        tmp_path,
+        "gpu",
+        "nvme" if placement == "nvme" else "gpu",
+        metrics,
+        "passed" if record == "selected" else "invalid_result",
+        launch_cuda_graph_level=2,
+        launch_recompute_group_size=3,
+        launch_grouped_training=True,
+        launch_gradient_checkpoint_tier=placement,
+    )
+
+
 def verify_baseline_result(
     tmp_path: Path,
     parameter_tier: str,
@@ -671,6 +759,8 @@ def verify_baseline_result(
     launch_expert_config: dict | None = None,
     launch_cuda_graph_level: int = 0,
     launch_recompute_group_size: int = 1,
+    launch_grouped_training: bool = False,
+    launch_gradient_checkpoint_tier: str = "cpu",
     launch_copy_priority_backend: str | None = None,
 ) -> None:
     state_dir = tmp_path / "state"
@@ -694,6 +784,7 @@ def verify_baseline_result(
         "profile": "none",
         "nsys_version": None,
         "recompute_group_size": launch_recompute_group_size,
+        "gradient_checkpoint_tier": launch_gradient_checkpoint_tier,
         "worker_overrides": {"GLOO_SOCKET_IFNAME": "eth0", "NCCL_SOCKET_IFNAME": "=eth0"},
     }
     if launch_overlap is not None:
@@ -709,6 +800,8 @@ def verify_baseline_result(
     if launch_cuda_graph_level:
         state["cuda_graph_level"] = launch_cuda_graph_level
         state["microbatches"] = 4
+    if launch_grouped_training:
+        state["grouped_training"] = True
     (state_dir / "case.json").write_text(json.dumps(state), encoding="utf-8")
     metrics = {
         **shared,
@@ -735,6 +828,8 @@ def verify_baseline_result(
         row = next(csv.DictReader(summary))
     assert row["status"] == expected_status
     if expected_status == "passed":
+        assert row["grouped_training"] == str(launch_grouped_training)
+        assert row["gradient_checkpoint_tier"] == launch_gradient_checkpoint_tier
         assert row["activation_tier"] == activation_tier
         assert row["optimizer_backend"] == (cpu_optimizer or "FusedAdam")
         assert row["overlap_cpu_optimizer"] == str(bool(launch_overlap))

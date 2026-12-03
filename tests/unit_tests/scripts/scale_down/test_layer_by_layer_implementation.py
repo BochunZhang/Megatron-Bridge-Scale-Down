@@ -52,13 +52,12 @@ LAUNCHER = LAYER_BY_LAYER / "run_pretrain_layer_by_layer.sh"
                     "profiling.profile_step_start=4",
                     "profiling.profile_step_end=5",
                     "layer_by_layer.recompute_group_size=8",
-                    "layer_by_layer.prefetch_nvme_groups=true",
                     "--cpuctxsw=none",
                     f"layer_by_layer.copy_priority_backend={backend}",
                     'layer_by_layer.nvme_dir="/tmp/layer-by-layer-64-<unique>"',
                 },
             )
-            for case, backend in (("28", "cpu"), ("29", "gpu"))
+            for case, backend in (("28", "cpu"), ("29", "gpu"), ("30", "gpu"))
         ],
     ],
 )
@@ -85,6 +84,9 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
     )
     command = set(shlex.split(result.stderr))
     assert expected <= command
+    assert ("layer_by_layer.grouped_training=true" in command) is (case == "30")
+    assert ("layer_by_layer.gradient_checkpoint_tier=cpu" in command) is (case == "30")
+    assert ("layer_by_layer.prefetch_nvme_groups=true" in command) is (case in ("28", "29"))
     assert {
         "model.hf_model_id=Qwen/Qwen3.8-27B",
         "layer_by_layer.cpu_optimizer=grace_adam",
@@ -104,6 +106,47 @@ def test_offload_benchmarks_use_full_width_and_expected_topology(tmp_path, case,
     assert "layer_by_layer.tiny=true" not in command
     assert "-graph_trace_node/" in result.stdout
     assert not output.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("activation_tier", "gradient_tier"),
+    [("nvme", "nvme"), ("nvme", "gpu"), ("gpu", "gpu"), ("gpu", "cpu"), ("cpu", "gpu")],
+)
+def test_grouped_benchmark_checkpoint_placements(tmp_path: Path, activation_tier: str, gradient_tier: str) -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            str(IMPLEMENTATION / "run_tests.sh"),
+            "--case",
+            "30",
+            "--activation-tier",
+            activation_tier,
+            "--gradient-checkpoint-tier",
+            gradient_tier,
+            "--output-dir",
+            str(tmp_path),
+            "--dry-run",
+        ],
+        env={
+            **os.environ,
+            "PYTHON": sys.executable,
+            "CUDA_VISIBLE_DEVICES": "0",
+            "NSYS_BIN": "/example/NsightSystems-2026.6.1/bin/nsys",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    command = shlex.split(result.stderr)
+    activations = [word for word in command if word.startswith("layer_by_layer.activation_tier=")]
+    gradients = [word for word in command if word.startswith("layer_by_layer.gradient_checkpoint_tier=")]
+    assert activations == [f"layer_by_layer.activation_tier={activation_tier}"]
+    assert gradients == [f"layer_by_layer.gradient_checkpoint_tier={gradient_tier}"]
+    assert ("layer_by_layer.activation_policy=greedy" in command) is (activation_tier != "gpu")
+    assert any(word.startswith("layer_by_layer.nvme_dir=") for word in command) is (activation_tier == "nvme")
+    assert f"-act_{activation_tier}-grad_ckpt_{gradient_tier}-" in result.stdout
+    assert any(word.startswith("--output=") and word.endswith(f"-grad_ckpt_{gradient_tier}") for word in command)
 
 
 @pytest.mark.unit

@@ -29,6 +29,7 @@ dry_run=false print_result_dir=false full_size=false deterministic=false
 verify_copy=false verify_cast="" chunk_bytes=4194304
 nnodes=1 gpu_ids="" node_rank="" master_addr="" master_port=""
 gpu_optimizer_layers=1 gpu_optimizer_embedding=true recompute_group_size=1 sample_multiplier=1
+gradient_checkpoint_tier=""
 user_options=false
 args=()
 
@@ -42,12 +43,18 @@ while (( $# )); do
             if [[ "${user_options}" == true ]]; then
                 case "${requirement}:$1" in
                     benchmark:--cpu-threads|benchmark:--cuda-graph-level) ;;
+                    benchmark:--activation-tier)
+                        [[ "${case_name}" == 30-nvme-grouped-training-throughput ]] || fail "$1 is fixed by the numbered case.";;
                     *) fail "$1 is fixed by the numbered case.";;
                 esac
             fi
             [[ -n "${2:-}" && "$2" != --* ]] || fail "Missing value for $1"
             case "$1" in
-                --activation-tier) activation_tier="$2";;
+                --activation-tier)
+                    activation_tier="$2"
+                    if [[ "${case_name}" == 30-nvme-grouped-training-throughput ]]; then
+                        shift 2; continue
+                    fi;;
                 --cpu-threads) cpu_threads="$2";;
                 --model-type) model_type="$2";;
                 --num-experts) num_experts="$2";;
@@ -106,6 +113,10 @@ while (( $# )); do
         --cpu-optimizer-embedding)
             [[ "${requirement}" == benchmark ]] || fail "$1 requires an offload benchmark."
             gpu_optimizer_embedding=false; shift;;
+        --gradient-checkpoint-tier)
+            [[ "${case_name}" == 30-nvme-grouped-training-throughput ]] || fail "$1 requires Case 30."
+            [[ "${2:-}" == gpu || "${2:-}" == cpu || "${2:-}" == nvme ]] || fail "$1 must be gpu, cpu, or nvme."
+            gradient_checkpoint_tier="$2"; shift 2;;
         --overlap-cpu-optimizer)
             [[ "${user_options}" == false ]] || fail "$1 is fixed by the numbered case."
             args+=("$1"); shift;;
@@ -127,6 +138,10 @@ while (( $# )); do
                     'Topology: --nnodes N, --gpu-ids IDS (comma-separated CUDA ordinals),' \
                     '--node-rank, --master-addr and --master-port.' \
                     'The NVMe benchmark uses one GPU per host and accepts --sample-multiplier.'
+                if [[ "${case_name}" == 30-nvme-grouped-training-throughput ]]; then
+                    printf '%s\n' 'Case 30 supports --activation-tier gpu|cpu|nvme (default nvme)' \
+                        'and --gradient-checkpoint-tier gpu|cpu|nvme (default cpu).'
+                fi
                 exit 0
             fi
             printf 'Run %s with 8 layers, 4096 tokens, and 10 optimizer steps by default.\n' "${case_name}"
@@ -187,6 +202,18 @@ if [[ "${requirement}" == benchmark ]]; then
         --override "layer_by_layer.gpu_optimizer_embedding=${gpu_optimizer_embedding}"
         --override "layer_by_layer.recompute_group_size=${recompute_group_size}"
         --override "layer_by_layer.copy_chunk_bytes=${chunk_bytes}")
+    if [[ -n "${gradient_checkpoint_tier}" ]]; then
+        [[ "${activation_tier}" == gpu || "${activation_tier}" == cpu || "${activation_tier}" == nvme ]] || \
+            fail "--activation-tier must be gpu, cpu, or nvme."
+        if [[ "${gradient_checkpoint_tier}" == nvme && "${activation_tier}" != nvme ]]; then
+            fail "NVMe gradient checkpoints require --activation-tier nvme."
+        fi
+        args+=(--activation-tier "${activation_tier}"
+            --override "layer_by_layer.gradient_checkpoint_tier=${gradient_checkpoint_tier}")
+        if [[ "${activation_tier}" != gpu ]]; then
+            args+=(--override layer_by_layer.activation_policy=greedy)
+        fi
+    fi
 fi
 for value in "${loss_atol}" "${loss_rtol}"; do
     [[ "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] || fail "Invalid loss tolerance: ${value}"
@@ -222,6 +249,9 @@ model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}
 if [[ "${requirement}" == benchmark ]]; then
     model_name+="-nodes_${nnodes}-gpufirst_${gpu_optimizer_layers}-gpuemb_${gpu_optimizer_embedding}"
     model_name+="-group_${recompute_group_size}-chunk_${chunk_bytes}-threads_${cpu_threads}"
+    if [[ -n "${gradient_checkpoint_tier}" ]]; then
+        model_name+="-act_${activation_tier}-grad_ckpt_${gradient_checkpoint_tier}"
+    fi
 fi
 model_name+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
 if [[ "${deterministic}" == true ]]; then

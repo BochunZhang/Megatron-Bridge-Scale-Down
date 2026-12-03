@@ -128,6 +128,8 @@ _RESULT_COLUMNS = (
     "optimizer_backend",
     "overlap_cpu_optimizer",
     "cuda_graph_level",
+    "grouped_training",
+    "gradient_checkpoint_tier",
     "cuda_graph_replay_steps",
     "cuda_graph_replays",
     "status",
@@ -275,8 +277,6 @@ def _arguments() -> argparse.Namespace:
         parser.error("use --cuda-graph-level to select layer-by-layer graph capture")
     if args.parameter_tier == "nvme" and args.optimizer_tier == "gpu":
         parser.error("--parameter-tier nvme requires --optimizer-tier cpu or nvme")
-    if "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier) and args.nvme_dir is None:
-        parser.error("NVMe requires --nvme-dir")
     if args.activation_nvme_backend != "native" and args.activation_tier != "nvme":
         parser.error("an alternate activation SSD backend requires --activation-tier nvme")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.nsys_version):
@@ -290,6 +290,23 @@ def _arguments() -> argparse.Namespace:
         args.recompute_group_size = _positive(overrides.get("layer_by_layer.recompute_group_size", "1"))
     except (ValueError, argparse.ArgumentTypeError):
         parser.error("layer_by_layer.recompute_group_size must be a positive integer")
+    grouped_training = overrides.get("layer_by_layer.grouped_training", "false").lower()
+    if grouped_training not in ("true", "false"):
+        parser.error("layer_by_layer.grouped_training must be true or false")
+    args.grouped_training = grouped_training == "true"
+    if args.grouped_training and (args.cuda_graph_level != 2 or args.recompute_group_size <= 1):
+        parser.error("Grouped training requires CUDA Graph level 2 and group size greater than one")
+    if args.grouped_training and args.activation_nvme_backend != "native":
+        parser.error("Grouped training requires native I/O for NVMe activations")
+    args.gradient_checkpoint_tier = overrides.get("layer_by_layer.gradient_checkpoint_tier", "cpu")
+    if args.gradient_checkpoint_tier not in ("gpu", "cpu", "nvme"):
+        parser.error("layer_by_layer.gradient_checkpoint_tier must be gpu, cpu, or nvme")
+    if args.gradient_checkpoint_tier != "cpu" and not args.grouped_training:
+        parser.error("Changing the gradient checkpoint tier requires grouped training")
+    if args.gradient_checkpoint_tier == "nvme" and args.activation_tier != "nvme":
+        parser.error("NVMe gradient checkpoints require NVMe activations")
+    if _uses_nvme(args) and args.nvme_dir is None:
+        parser.error("NVMe requires --nvme-dir")
     args.copy_priority_backend = overrides.get("layer_by_layer.copy_priority_backend")
     if args.copy_priority_backend not in (None, "cpu", "gpu"):
         parser.error("layer_by_layer.copy_priority_backend must be cpu or gpu")
@@ -397,12 +414,13 @@ def _profile_report(args: argparse.Namespace, layers: int, results: Path) -> Pat
     ) else ""
     overlap = "-opt_overlap" if args.overlap_cpu_optimizer else ""
     activation_aio = "-act_aio_deepspeed" if args.activation_nvme_backend == "deepspeed" else ""
+    gradient_checkpoint = f"-grad_ckpt_{args.gradient_checkpoint_tier}" if args.grouped_training else ""
     graph_tag = f"level{args.cuda_graph_level}" if args.cuda_graph_level else "off"
     return results / (
         f"{model}-lbl-layers_{layers}-attn_full-bf16-cg_{graph_tag}-tp_1-cp_1-pp_1-dp_{args.world_size}{topology}"
         f"-mbs_{args.micro_batch_size}-gbs_{gbs}-seq_{seq}-iters_{args.steps}"
         f"-param_{args.parameter_tier}-act_{args.activation_tier}-opt_{args.optimizer_tier}"
-        f"{overlap}{activation_aio}.nsys-rep"
+        f"{overlap}{activation_aio}{gradient_checkpoint}.nsys-rep"
     )
 
 
@@ -555,6 +573,8 @@ def _read_result(
     cuda_graph_level: int = 0,
     microbatches: int = 1,
     recompute_group_size: int = 1,
+    grouped_training: bool = False,
+    gradient_checkpoint_tier: str = "cpu",
     copy_priority_backend: str | None = None,
 ) -> dict:
     result = {
@@ -596,12 +616,15 @@ def _read_result(
         return result
     metrics = records[0]
     actual_copy_backend = metrics.get("copy_priority_backend")
+    actual_grouped_training = metrics.get("grouped_training", False)
+    actual_gradient_checkpoint_tier = metrics.get("gradient_checkpoint_tier", None if grouped_training else "cpu")
     replay_steps = metrics.get("cuda_graph_replay_steps", 0)
     replays = metrics.get("cuda_graph_replays", 0)
     warmup_steps = metrics.get("cuda_graph_warmup_steps", 0)
     groups = (layers + recompute_group_size - 1) // recompute_group_size
-    # L2 captures one extra forward pass for each non-final layer in a checkpoint group.
-    expected_replays = {0: 0, 1: 1, 2: 3 * layers - groups, 3: 2 * layers * microbatches}[cuda_graph_level]
+    # Grouped training replays each group's forward and backward per microbatch.
+    level_two_replays = 2 * groups * microbatches if grouped_training else 3 * layers - groups
+    expected_replays = {0: 0, 1: 1, 2: level_two_replays, 3: 2 * layers * microbatches}[cuda_graph_level]
     valid_replays = (
         type(replay_steps) is int
         and type(replays) is int
@@ -637,6 +660,8 @@ def _read_result(
         and metrics.get("steps") == steps
         and metrics.get("cuda_graph_level", 0) == cuda_graph_level
         and metrics.get("recompute_group_size", 1) == recompute_group_size
+        and actual_grouped_training is grouped_training
+        and actual_gradient_checkpoint_tier == gradient_checkpoint_tier
         and (copy_priority_backend is None or actual_copy_backend == copy_priority_backend)
         and valid_replays
         and metrics.get("parameter_tier") == parameter_tier
@@ -659,6 +684,8 @@ def _read_result(
         result.update(
             status="passed",
             steps=steps,
+            grouped_training=actual_grouped_training,
+            gradient_checkpoint_tier=actual_gradient_checkpoint_tier,
             cuda_graph_replay_steps=replay_steps,
             cuda_graph_replays=replays,
             loss=loss,
@@ -744,6 +771,8 @@ def _write_launch(
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "recipe_overrides": args.override,
         "recompute_group_size": args.recompute_group_size,
+        "grouped_training": args.grouped_training,
+        "gradient_checkpoint_tier": args.gradient_checkpoint_tier,
         "copy_priority_backend": getattr(args, "copy_priority_backend", None),
         "cpu_threads": args.cpu_threads if args.optimizer_backend is not None else None,
         "nvme_path": str(nvme_dir) if nvme_dir is not None else None,
@@ -827,6 +856,8 @@ def _collect_case(args: argparse.Namespace, layers: int, results: Path, log_path
         cuda_graph_level=args.cuda_graph_level,
         microbatches=args.microbatches,
         recompute_group_size=args.recompute_group_size,
+        grouped_training=args.grouped_training,
+        gradient_checkpoint_tier=args.gradient_checkpoint_tier,
         copy_priority_backend=getattr(args, "copy_priority_backend", None),
     )
     if args.profile == "nsys" and case["status"] in ("passed", "worker_completed"):
@@ -894,6 +925,8 @@ def _prepare_case(
         "overlap_cpu_optimizer": args.overlap_cpu_optimizer,
         "cuda_graph_level": args.cuda_graph_level,
         "recompute_group_size": args.recompute_group_size,
+        "grouped_training": args.grouped_training,
+        "gradient_checkpoint_tier": args.gradient_checkpoint_tier,
         "copy_priority_backend": getattr(args, "copy_priority_backend", None),
         "profile": args.profile,
         "worker_overrides": worker_overrides,
@@ -916,6 +949,8 @@ def _finish_case(state_dir: Path, returncode: int) -> int:
     state.setdefault("cuda_graph_level", 0)
     state.setdefault("microbatches", 1)
     state.setdefault("recompute_group_size", 1)
+    state.setdefault("grouped_training", False)
+    state.setdefault("gradient_checkpoint_tier", "cpu")
     args = argparse.Namespace(single_case_layout=True, **state)
     results = Path(args.results)
     case = _collect_case(args, args.layers, results, results / "train.log", returncode)
@@ -928,14 +963,17 @@ def _finish_case(state_dir: Path, returncode: int) -> int:
     return int(status != 0)
 
 
+def _uses_nvme(args: argparse.Namespace) -> bool:
+    return "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier)
+
+
 def main() -> int:
     """Run selected depths and report the largest completed case."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if sys.argv[1:2] == ["--finish-case"]:
         return _finish_case(Path(sys.argv[2]), int(sys.argv[3]))
     args = _arguments()
-    use_nvme = "nvme" in (args.parameter_tier, args.activation_tier, args.optimizer_tier)
-    nvme_dir = args.nvme_dir.absolute() if use_nvme else None
+    nvme_dir = args.nvme_dir.absolute() if _uses_nvme(args) else None
     if args.dry_run:
         results = args.results_dir or Path("results/02-layer-by-layer-<unique>")
         try:
@@ -1016,6 +1054,8 @@ def main() -> int:
         )
         bridge_source_files += _CASE_SCRIPTS
     lm_source_files = _LM_SOURCE_FILES + (_LM_EXPERT_SOURCE_FILES if args.expert_config else ())
+    if args.grouped_training:
+        lm_source_files += ("megatron/core/pipeline_parallel/layer_by_layer_grad_checkpoints.py",)
     if args.implementation_case:
         lm_source_files += _LM_IMPLEMENT_SOURCE_FILES
         bridge_source_files += tuple(

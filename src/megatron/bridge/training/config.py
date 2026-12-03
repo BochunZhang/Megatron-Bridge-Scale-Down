@@ -998,6 +998,10 @@ class LayerByLayerRecipeConfig:
     """Recompute policy for decoder layers."""
     recompute_group_size: int = 1
     """Save one layer input per group in full recompute."""
+    grouped_training: bool = False
+    """Replay decoder-group forward and backward once per microbatch with its weights gathered."""
+    gradient_checkpoint_tier: Literal["gpu", "cpu", "nvme"] = "cpu"
+    """Storage for the activation gradients passed between decoder groups."""
     prefetch_nvme_groups: bool = False
     """Read the next native NVMe checkpoint group during the current group's backward."""
     weight_cast: Literal["offline", "online", "post_step"] = "offline"
