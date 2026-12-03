@@ -74,6 +74,46 @@ def test_train_exit_releases_activation_aio(monkeypatch, tmp_path, backend, fail
     release.assert_called_once_with(model)
 
 
+@pytest.mark.parametrize("fail_training", [False, True])
+@pytest.mark.parametrize(("fail_graph_close", "fail_aio_release"), [(True, False), (False, True), (True, True)])
+def test_train_exit_preserves_primary_error(monkeypatch, tmp_path, fail_training, fail_graph_close, fail_aio_release):
+    training_error = RuntimeError("training failed") if fail_training else None
+    graph_error = OSError("graph drain failed") if fail_graph_close else None
+    aio_error = OSError("AIO release failed") if fail_aio_release else None
+    graphs = SimpleNamespace(close=Mock(side_effect=graph_error))
+
+    def release_aio(model_chunk):
+        graphs.close.assert_called_once_with()
+        assert not hasattr(model_chunk, "_layer_by_layer_cuda_graphs")
+        if aio_error is not None:
+            raise aio_error
+
+    release = Mock(side_effect=release_aio)
+    monkeypatch.setattr(
+        fine_grained_activation_offload, "release_layer_by_layer_activation_aio", release, raising=False
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(layer_by_layer_activation_nvme_path=str(tmp_path)),
+        _layer_by_layer_cuda_graphs=graphs,
+    )
+
+    @_release_activation_aio_on_train_exit
+    def run_training(forward_step_func, model):
+        if training_error is not None:
+            raise training_error
+
+    expected = training_error or graph_error or aio_error
+    with pytest.raises(type(expected)) as caught:
+        run_training(None, [model])
+
+    assert caught.value is expected
+    release.assert_called_once_with(model)
+    notes = "\n".join(getattr(caught.value, "__notes__", []))
+    for error in (graph_error, aio_error):
+        if error is not None and error is not expected:
+            assert str(error) in notes
+
+
 def test_delete_local_cuda_graphs_releases_layer_graphs_before_mcore_cleanup():
     runner = SimpleNamespace(fwd_graph=object(), bwd_graph=object())
     manager = Mock(spec=cuda_graphs.CudaGraphManager)

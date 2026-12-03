@@ -137,17 +137,37 @@ def _release_activation_aio_on_train_exit(train_fn: Callable[..., None]) -> Call
         use_nvme = getattr(model_config, "layer_by_layer_activation_nvme_path", None) is not None
         if not use_nvme and not getattr(model_config, "layer_by_layer_cuda_graph_level", 0):
             return train_fn(forward_step_func, model, *args, **kwargs)
+
+        training_error = None
         try:
             return train_fn(forward_step_func, model, *args, **kwargs)
+        except BaseException as error:
+            training_error = error
+            raise
         finally:
-            graphs = getattr(model_chunk, "_layer_by_layer_cuda_graphs", None)
-            if graphs is not None:
-                try:
-                    graphs.close()
-                finally:
-                    del model_chunk._layer_by_layer_cuda_graphs
+            cleanup_errors = []
+            try:
+                graphs = getattr(model_chunk, "_layer_by_layer_cuda_graphs", None)
+                if graphs is not None:
+                    try:
+                        graphs.close()
+                    finally:
+                        del model_chunk._layer_by_layer_cuda_graphs
+            except BaseException as error:
+                cleanup_errors.append(("CUDA Graph cleanup", error))
             if use_nvme and release is not None:
-                release(model_chunk)
+                try:
+                    release(model_chunk)
+                except BaseException as error:
+                    cleanup_errors.append(("Activation AIO release", error))
+
+            if cleanup_errors:
+                # Report cleanup failures without masking an error from training.
+                primary_error = training_error if training_error is not None else cleanup_errors.pop(0)[1]
+                for action, error in cleanup_errors:
+                    primary_error.add_note(f"{action} failed during training exit ({error!r}).")
+                if training_error is None:
+                    raise primary_error
 
     return wrapped
 
