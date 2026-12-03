@@ -568,8 +568,8 @@ def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_
     assert (EXAMPLE / metrics_file).is_file()
     frequency_hz = "2000" if hopper else "20000"
     benchmark_defaults = {
-        "--size-mib": "8192" if hopper else "1024",
-        "--gemm-count": "10" if hopper else "20",
+        "--size-mib": "8192" if hopper else "4096",
+        "--gemm-count": "10",
         "--rounds": "3" if hopper else "10",
         "--frequency-hz": frequency_hz,
     }
@@ -599,6 +599,64 @@ def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_
                 if count:
                     assert launch[launch.index(flag) + 1] == str(count)
     assert not log_root.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size_mib", ["8192", "8193"])
+def test_comm_influence_suite_32_gpu_joint_case_payload_limit(monkeypatch, size_mib):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    script = EXAMPLE / "run_gb200_comm_influnce_on_gemm.sh"
+    result = subprocess.run(
+        [
+            str(script),
+            "--dry-run",
+            "--gpus",
+            "32",
+            "--nnodes",
+            "8",
+            "--node-rank",
+            "7",
+            "--master-addr",
+            "node0.example",
+            "--master-port",
+            "29700",
+            "--case-id",
+            "07",
+            "--size-mib",
+            size_mib,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if size_mib == "8193":
+        assert result.returncode == 1
+        assert "--size-mib must be in 1..8192" in result.stderr
+        assert not result.stdout
+        return
+
+    result.check_returncode()
+    launch = shlex.split(result.stdout.splitlines()[-1])
+    assert {
+        "--nnodes=8",
+        "--node_rank=7",
+        "--nproc_per_node=4",
+        "--master_addr=node0.example",
+        "--master_port=29701",
+        "NCCL_MNNVL_ENABLE=1",
+    }.issubset(launch)
+    expected = {
+        "--gpus": "32",
+        "--size-mib": size_mib,
+        "--gemm-count": "10",
+        "--green-ag-ctas": "1",
+        "--green-rs-ctas": "1",
+    }
+    for flag, value in expected.items():
+        assert launch[launch.index(flag) + 1] == value
+    case_dir = Path(launch[launch.index("--output-dir") + 1])
+    assert case_dir.name == "node7"
+    assert case_dir.parent.name.startswith("07-ag-rs-8192MiB-gemm-gemms10-green-ag1cta-green-rs1cta-")
 
 
 @pytest.mark.unit

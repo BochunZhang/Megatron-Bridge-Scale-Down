@@ -62,7 +62,9 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_l
 
 `01` 组在整卡上单独运行 GEMM。之后依次扫描 AG 和 RS，从 1 CTA 到各自上限。每档先采集 baseline，保留通信分区并只运行 GEMM，再采集 influence，在相同分区配置上执行通信与 GEMM。最后两组使用各自上限，同时保留 AG 和 RS 分区，分别采集两项通信都空闲和两项通信都运行的情况。用各 rank 计时 JSON 的 `gemm_ms` 做同组配对比较。
 
-Hopper 8 卡入口默认每卡 AG 输出和 RS 输入各为 8192 MiB，每轮连续执行 10 次 GEMM，每组采集 3 轮。GPU Metrics 以 2 kHz 采样，只采集 DRAM 读写与 NVLink 收发的请求和响应用户数据，提供流量计数、GB/s 和吞吐占比。CUDA 和 NVTX 时间线用于匹配真实重叠的 kernel。 [Hopper 指标配置](hopper-hbm-nvlink.config)
+两个入口默认每轮连续执行 10 次 GEMM。GB200 默认每卡 AG 输出和 RS 输入各为 4096 MiB，每组采集 10 轮，GPU Metrics 以 20 kHz 采样。4 卡的 1024 MiB 采集中，AG 4 CTA 和 RS 6 CTA 的完成时间约为 2.1 ms，10 次同形状 GEMM 约为 2.9–3.2 ms。4096 MiB 为延长重叠窗口留出余量，覆盖率以实际 trace 为准。
+
+Hopper 8 卡入口默认每卡 AG 输出和 RS 输入各为 8192 MiB，每组采集 3 轮。GPU Metrics 以 2 kHz 采样，只采集 DRAM 读写与 NVLink 收发的请求和响应用户数据，提供流量计数、GB/s 和吞吐占比。两个入口均可用 `--size-mib N` 指定每项通信每卡的逻辑载荷，上限为 8192 MiB。CUDA 和 NVTX 时间线用于匹配实际重叠的 GEMM kernel。 [Hopper 指标配置](hopper-hbm-nvlink.config)
 
 | 平台 | 总卡数 | AG 上限（CTA） | RS 上限（CTA） | 用例数 |
 | --- | ---: | ---: | ---: | ---: |
@@ -72,13 +74,18 @@ Hopper 8 卡入口默认每卡 AG 输出和 RS 输入各为 8192 MiB，每轮连
 | GB200 | 32 或 64 | 1 | 1 | 7 |
 | H20（Hopper） | 8 | 2 | 2 | 11 |
 
-GB200 的 CTA 上限来自下方的 1024 MiB CTA 模型表。H20 固定 AG 和 RS 各扫描 1 和 2 CTA，便于和已有 8 卡采集比较。CUDA 按支持的粒度向上分配物理 SM。在 2 SM 粒度下，1/2 CTA 都使用 2 SM，3/4 CTA 都使用 4 SM，5/6 CTA 都使用 6 SM。计时 JSON 的 `green_fixed_ctas` 是配置的通信 CTA 数，`green_partition_sms` 是实际分区大小。通信组从 NCCL 日志校验实际发射的 CTA 数。 [CUDA Green Context SM 分区规则](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html)
+GB200 套件用下方 1024 MiB CTA 模型表固定扫描上限。H20 固定 AG 和 RS 各扫描 1 和 2 CTA，便于和已有 8 卡采集比较。CUDA 按支持的粒度向上分配物理 SM。在 2 SM 粒度下，1/2 CTA 都预留 2 SM，3/4 CTA 预留 4 SM，5/6 CTA 预留 6 SM。32 卡的单通信组每卡预留 2 SM，AG + RS 组预留两个 2-SM 分区。计时 JSON 的 `green_fixed_ctas` 是配置的通信 CTA 数，`green_partition_sms` 是实际分区大小。通信组从 NCCL 日志校验实际发射的 CTA 数。 [CUDA Green Context SM 分区规则](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html)
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_gemm.sh --dry-run
 bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu_comm_influnce_on_gemm.sh --dry-run
+```
+
+32 卡按 8 台主机、每台 4 卡部署时，在每台主机上运行一次以下命令。`NODE_RANK` 为 `0` 到 `7`，`MASTER_ADDR` 指向 rank 0 主机，参与 GPU 位于同一个 NVLink multicast 域，且 MNNVL 和 IMEX 可用。
+
+```bash
 bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_gemm.sh \
-    --gpus 64 --nnodes 16 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --dry-run
+    --gpus 32 --nnodes 8 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --dry-run
 ```
 
 两个入口都支持 `--case-id NN` 选择单组。执行采集时去掉 `--dry-run`。

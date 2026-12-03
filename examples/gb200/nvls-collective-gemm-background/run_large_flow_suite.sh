@@ -34,6 +34,12 @@ usage() {
     fi
     cat <<USAGE
 The default collective payload is $default_size_mib MiB per rank.
+USAGE
+    if [[ "$suite" == comm-gemm ]]; then
+        printf 'This sweep defaults to 10 GEMMs per round and allows up to %s MiB per collective per rank.\n' \
+            "$max_comm_size_mib"
+    fi
+    cat <<USAGE
 Case directories and report names start with the two-digit case number.
 The default output directory uses the launcher name with the configured GPU count.
 
@@ -82,17 +88,22 @@ repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 gpus="$default_gpus"
 nnodes=1
 default_size_mib=1024
+max_comm_size_mib=8192
 common_args=(--metrics-set "$metrics_set")
 build_dir=build
+if [[ "$suite" == comm-gemm ]]; then
+    default_size_mib=4096
+    common_args+=(--gemm-count 10)
+fi
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
     common_args+=(--skip-clock-reset)
     if [[ "$suite" == comm-gemm ]]; then
-        default_size_mib=8192
-        common_args+=(--gemm-count 10 --rounds 3 --sample-khz 2)
+        default_size_mib="$max_comm_size_mib"
+        common_args+=(--rounds 3 --sample-khz 2)
     fi
 fi
-common_args+=(--size-mib "$default_size_mib")
+size_mib="$default_size_mib"
 nccl_lib="${NCCL_LIB:-}"
 nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
 selected_case_id=
@@ -134,7 +145,12 @@ while (( $# )); do
             esac
             shift 2
             ;;
-        --log-dir|--size-mib|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
+        --size-mib)
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            size_mib="$2"
+            shift 2
+            ;;
+        --log-dir|--gemm-shape|--gemm-count|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             common_args+=("$1" "$2")
             shift 2
@@ -143,6 +159,8 @@ while (( $# )); do
     esac
 done
 if [[ "$suite" == comm-gemm ]]; then
+    [[ "$size_mib" =~ ^[1-9][0-9]{0,3}$ ]] && (( size_mib <= max_comm_size_mib )) \
+        || die "--size-mib must be in 1..$max_comm_size_mib for the communication impact sweep"
     # Use the suite CTA caps documented in README.md.
     case "$platform:$gpus" in
         GB200:4)  ag_ctas=4; rs_ctas=6 ;;
@@ -154,6 +172,7 @@ if [[ "$suite" == comm-gemm ]]; then
     esac
     last_case=$((1 + 2 * (ag_ctas + rs_ctas + 1)))
 fi
+common_args+=(--size-mib "$size_mib")
 if [[ -n "$selected_case_id" ]]; then
     (( 10#$selected_case_id >= first_case && 10#$selected_case_id <= last_case )) \
         || die "--case-id must be between $(printf '%02d and %02d' "$first_case" "$last_case") for $platform $suite"
