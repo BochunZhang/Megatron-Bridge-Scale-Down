@@ -6,7 +6,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case_name="$1" copy_priority_backend="$2"
 shift 2
 
-# Match the GPU arbitration run's distinct CUDA copy-queue requirements on both backends.
+# Use the same CUDA connection settings for both copy-priority backends.
 export CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_DEVICE_MAX_COPY_CONNECTIONS=32
 export LAYER_BY_LAYER_NSYS_CPU_CTXSW=none
 

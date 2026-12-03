@@ -201,17 +201,16 @@ bash "$case_dir/run_tests.sh" --case 28 "${topology[@]}" --sample-multiplier 16 
 
 Use the same Megatron-LM checkout of `layer-by-layer-1129` for both
 cases on every tray. Case 28 selects `layer_by_layer.copy_priority_backend=cpu`
-and Case 29 selects `gpu`. The CPU worker chooses the next ready chunk
-with one DMA chunk in flight per direction. The GPU backend prequeues the copy commands in
-per-priority FIFO streams and uses a GPU kernel to choose the highest
-priority ready queue head. A `cuStreamWaitValue32` gates each copy and
-a `cuStreamWriteValue32` reports its completion. Both use 4 MiB chunks and set
+and Case 29 selects `gpu`. In both cases a host worker checks producer
+dependencies and submits at most one 4 MiB DMA chunk at a time on each
+direction's copy stream. In Case 28 the worker selects the highest ready
+priority. In Case 29, when multiple priorities are ready, a Triton kernel
+selects the highest one and returns it to the worker. The worker then
+submits that chunk to the copy engine and waits for its CUDA completion
+event before scheduling the next chunk. Both cases set
 `CUDA_DEVICE_MAX_CONNECTIONS=32` and `CUDA_DEVICE_MAX_COPY_CONNECTIONS=32`
-for matched CUDA queue settings. The GPU backend needs independent
-queues so that a stream waiting for a grant can coexist with a stream
-that can make progress. C2C, HBM and NCCL traffic shares hardware.
-The GPU backend requires Triton and CUDA stream-memory operations. Its
-forward progress with this workload remains to be checked on GB200.
+for matched CUDA queue settings. C2C, HBM and NCCL traffic share hardware.
+Full Case 29 training with this scheduler remains to be verified on GB200.
 
 Cases 28 and 29 collect CUDA API, NVTX ranges and CUDA Graph nodes.
 CPU sampling and OS thread context-switch tracing are disabled.
@@ -220,7 +219,8 @@ Copy the original `.nsys-rep` files to the analysis machine. Open them in
 Nsight Systems to inspect the graph nodes. To check copy placement and
 online casting, export and analyze each report locally. Use the configured
 `--copy-chunk-bytes` value if it differs from 4194304. The example below
-checks the shared H2D stream of Case 28. Omit `--shared-h2d` for Case 29.
+checks that activation reload and weight prefetch share the H2D stream
+in either case.
 
 ```bash
 case_dir=examples/scale-down/02-layer-by-layer/02-implement
