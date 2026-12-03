@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 TMA_AG_KERNEL = "AllGather_TmaSTMC"
 RS_KERNEL = "ReduceScatter_LDMC"
 RS_TMA_NCCL_VERSION = "2.32.3-rs-tma-store"
+AG_PAUSE_NCCL_VERSION = "2.32.3-cta-pause"
+AG_PAUSE_ENV = "NCCL_SYM_AG_STMC_PAUSE_CYCLES"
 DEFAULT_ROUNDS = 10
 DEFAULT_GEMM_COUNT = 20
 WARMUP_ROUNDS = 3
@@ -348,6 +350,14 @@ def _uses_rs_tma_store(path: Path | None) -> bool:
         return any(banner in line for line in log)
 
 
+def _validate_ag_pause(path: Path, cycles: int) -> None:
+    log = path.read_text(encoding="utf-8", errors="replace")
+    if f"NCCL version {AG_PAUSE_NCCL_VERSION}+cuda" not in log:
+        raise RuntimeError(f"Expected NCCL {AG_PAUSE_NCCL_VERSION} in {path}")
+    if f"{AG_PAUSE_ENV} set by environment to {cycles}." not in log:
+        raise RuntimeError(f"Expected {AG_PAUSE_ENV}={cycles} in {path}")
+
+
 def _validate_nccl_routing(
     path: Path,
     *,
@@ -574,8 +584,10 @@ def _run(
         log_template = os.environ.get("NCCL_DEBUG_FILE")
         if log_template:
             nccl_log = nccl_debug_path(log_template, hostname=socket.gethostname(), pid=os.getpid())
-        elif args.tma_ag or args.tma_rs or fixed_comm_ctas:
-            raise RuntimeError("Run the launcher to configure NCCL_DEBUG_FILE for TMA or fixed-CTA measurements")
+        elif args.tma_ag or args.tma_rs or args.ag_pause_cycles is not None or fixed_comm_ctas:
+            raise RuntimeError(
+                "Run the launcher to configure NCCL_DEBUG_FILE for TMA, pause, or fixed-CTA measurements"
+            )
         nccl = _loaded_nccl()
         library = Path(nccl._name).resolve()
         if args.nccl_lib is not None and library != args.nccl_lib.resolve():
@@ -701,6 +713,8 @@ def _run(
 
     for collective in communicators.values():
         collective.validate()
+    if args.ag_pause_cycles is not None and nccl_log is not None:
+        _validate_ag_pause(nccl_log, args.ag_pause_cycles)
     if rank == 0 and nccl_log is not None:
         expected = {}
         if args.copy_engine:
@@ -733,6 +747,8 @@ def _run(
         "sample_frequency_hz": args.frequency_hz,
         "min_compute_capability": min_compute_capability,
     }
+    if args.ag_pause_cycles is not None:
+        case_data["ag_pause_cycles"] = args.ag_pause_cycles
     data = {
         **case_data,
         "rank": rank,
@@ -860,6 +876,7 @@ def main() -> None:
             help=f"Fix {operation} at N CTAs and reserve at least N SMs",
         )
     parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
+    parser.add_argument("--ag-pause-cycles", type=int, help="Verify the AllGather pause cycles set by the launcher")
     parser.add_argument(
         "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
     )
@@ -906,6 +923,13 @@ def main() -> None:
         parser.error("--tma-rs requires ReduceScatter")
     if args.tma_ag and args.copy_engine:
         parser.error("--tma-ag and --copy-engine are mutually exclusive")
+    if args.ag_pause_cycles is not None:
+        if not args.ag or args.copy_engine:
+            parser.error("--ag-pause-cycles requires the AllGather CUDA kernel path")
+        if not 0 <= args.ag_pause_cycles <= 4294967295:
+            parser.error("--ag-pause-cycles needs a nonnegative uint32 cycle count")
+        if args.nccl_lib is None or os.environ.get(AG_PAUSE_ENV) != str(args.ag_pause_cycles):
+            parser.error(f"Set --nccl-lib and {AG_PAUSE_ENV} via the launcher")
     if any(sms is not None and sms < 0 for sms in (args.green_ag, args.green_rs)):
         parser.error("Green context SM counts must be nonnegative")
     for op, ctas in (("ag", args.green_ag_ctas), ("rs", args.green_rs_ctas)):

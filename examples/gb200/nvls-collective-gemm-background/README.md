@@ -90,6 +90,37 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_g
 
 两个入口都支持 `--case-id NN` 选择单组。执行采集时去掉 `--dry-run`。
 
+### AG pause 下通信对 GEMM 的影响
+
+`run_gb200_comm_with_pause_influnce_on_gemm.sh` 复用联合用例的 AG、RS 和 GEMM 工作负载与 SM 分区。默认 CUDA Graph、每项通信每卡 4096 MiB、每轮 10 次 GEMM。每个 CTA 配置先跑同 SM 配额的纯 GEMM，再用同一份 NCCL 库扫描 AG pause，包含 0 cycles 的并跑对照。可用 `--no-cuda-graph` 采集 eager 对照。
+
+```bash
+bash install/install-nccl-2.32.3-cta.sh --with-pause
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_with_pause_influnce_on_gemm.sh \
+    --gpus 32 --nnodes 8 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --dry-run
+```
+
+默认加载 `nccl/nccl-2.32.3-cta-with-pause/build/lib/libnccl.so.2`，可用 `--nccl-lib` 指定同版本的库。运行时核对 `2.32.3-cta-pause` 版本横幅和 `NCCL_SYM_AG_STMC_PAUSE_CYCLES` 的实读值。pause 是每个 warp 发完 4 KiB multicast store 后等待的 SM 周期数，结果目录和计时 JSON 均记录该值。
+
+| GPU 数 | AG / RS CTA | 主扫描 pause（cycles） | 历史平衡档 | 近半 AG 带宽档 |
+| ---: | ---: | --- | ---: | ---: |
+| 4 | 4 / 6 | `0,1024,2560,3072,4096,5120` | 3072 | 5120 |
+| 8 | 2 / 4 | `0,1024,2560,3072,4096,5120` | 3072 | 5120 |
+| 16 | 1 / 2 | `0,1024,2560,3072,4096,5120` | 3072 | 5120 |
+| 32 | 1 / 1 | `0,4096,6144,7168,8192,10240` | 7168 | 10240 |
+| 64 | 1 / 1 | `0,8192,14336,16384,18432,22528` | 16384 | 22528 |
+
+选点参考 1024 MiB 的静态扫描。相对 0 cycles 的并跑 AG，低损失档在历史数据中保留约 98%–100% 带宽。5120 cycles 用相邻实测点的 AG kernel 时长线性插值，估计保留约 47%–49%。32 和 64 卡的末档实测保留约 52% 和 51%。新用例的载荷和执行模式有变化，各档的实际平衡点及带宽保留率以本次采集为准。 [历史扫参数据](../../../documents/gb200/figures/03-pause-cycle/pause_sweep_summary.csv)
+
+4 和 8 卡额外跑 `1 CTA AG + 1 CTA RS`，各自用独立的 Green Context，每个通信分区预留 2 个物理 SM。该组扫 `0,256,1024,1536,2048,4096`，用于定位低 CTA 配额下的变化。主组编号 `01`–`07`，额外组编号 `08`–`14`，每组的首个用例是纯 GEMM 对照。
+
+新入口在单机和多机上都按 `<用例>/nodeN/` 保存。用 `simplify.py` 复制共用结果路径下的 `node0`，保留用例目录层级，并在源目录旁生成 `-simplify` 目录供下载。
+
+```bash
+python examples/gb200/nvls-collective-gemm-background/simplify.py \
+    results/gb200/nvls-collective-gemm-background/run_gb200_32gpu_comm_with_pause_influnce_on_gemm
+```
+
 ### TMA 与 Copy Engine 大流量对照
 
 这些套件默认单机运行，每卡 AG 输出或 RS 输入为 1024 MiB，共 10 个计时轮，采样率为 20 kHz。启用 GEMM 时每轮执行 20 次 `4096,8192,7168` BF16 GEMM。各组用 eager 模式从同一个 CUDA event 放行，不加启动延时或 SM 分区。可用 `--dry-run` 预览各组的参数、库路径和结果目录。

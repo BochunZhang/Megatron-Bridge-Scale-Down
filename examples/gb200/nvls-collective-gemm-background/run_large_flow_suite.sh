@@ -11,7 +11,7 @@ metrics_set="$4"
 shift 4
 suite=gemm
 case "${1:-}" in
-    comm-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
+    comm-gemm|comm-pause-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
 esac
 
 first_case=1
@@ -25,7 +25,9 @@ case "$suite" in
 esac
 
 usage() {
-    if [[ "$suite" == comm-gemm ]]; then
+    if [[ "$suite" == comm-pause-gemm ]]; then
+        printf 'Sweep the AllGather pause in matched AG + RS + GEMM cases on GB200 (default: %s GPUs).\n' "$default_gpus"
+    elif [[ "$suite" == comm-gemm ]]; then
         printf 'Run matched Green Context GEMM cases on %s, defaulting to %s GPUs on one host.\n' \
             "$platform" "$default_gpus"
     else
@@ -35,7 +37,7 @@ usage() {
     cat <<USAGE
 The default collective payload is $default_size_mib MiB per rank.
 USAGE
-    if [[ "$suite" == comm-gemm ]]; then
+    if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
         printf 'This sweep defaults to 10 GEMMs per round and allows up to %s MiB per collective per rank.\n' \
             "$max_comm_size_mib"
     fi
@@ -76,6 +78,7 @@ USAGE
   --tma-rs            Use the NCCL RS TMA store build in cases with RS
 USAGE
             ;;
+        comm-pause-gemm) printf '  --no-cuda-graph     Run eager launches instead of CUDA Graph replay\n' ;;
         tma-ag) printf 'TMA AllGather case IDs are %02d through %02d.\n' "$first_case" "$last_case" ;;
         tma-rs-store) printf '  --tma-rs-nccl-lib PATH  Override libnccl.so.2 for the TMA ReduceScatter cases\n' ;;
     esac
@@ -91,7 +94,7 @@ default_size_mib=1024
 max_comm_size_mib=8192
 common_args=(--metrics-set "$metrics_set")
 build_dir=build
-if [[ "$suite" == comm-gemm ]]; then
+if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
     default_size_mib=4096
     common_args+=(--gemm-count 10)
 fi
@@ -110,10 +113,16 @@ selected_case_id=
 dry_run=false
 tma_ag=false
 tma_rs=false
+pause_cuda_graph=true
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; common_args+=("$1"); shift ;;
+        --no-cuda-graph)
+            [[ "$suite" == comm-pause-gemm ]] || die "$1 requires the communication pause sweep"
+            pause_cuda_graph=false
+            shift
+            ;;
         --case-id)
             [[ "${2:-}" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
             selected_case_id="$2"
@@ -158,7 +167,7 @@ while (( $# )); do
         *) die "unknown suite argument: $1 (see --help)" ;;
     esac
 done
-if [[ "$suite" == comm-gemm ]]; then
+if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
     [[ "$size_mib" =~ ^[1-9][0-9]{0,3}$ ]] && (( size_mib <= max_comm_size_mib )) \
         || die "--size-mib must be in 1..$max_comm_size_mib for the communication impact sweep"
     # Use the suite CTA caps documented in README.md.
@@ -171,6 +180,23 @@ if [[ "$suite" == comm-gemm ]]; then
         *) die "the GB200 GEMM interference sweep supports 4, 8, 16, 32, or 64 GPUs" ;;
     esac
     last_case=$((1 + 2 * (ag_ctas + rs_ctas + 1)))
+fi
+if [[ "$suite" == comm-pause-gemm ]]; then
+    [[ "$platform" == GB200 ]] || die "the communication pause sweep requires GB200"
+    # Plateau, balance and half-bandwidth points from the GB200 static pause sweep in docs.
+    case "$gpus" in
+        4|8|16) pauses=(0 1024 2560 3072 4096 5120) ;;
+        32)     pauses=(0 4096 6144 7168 8192 10240) ;;
+        64)     pauses=(0 8192 14336 16384 18432 22528) ;;
+    esac
+    last_case=$((1 + ${#pauses[@]}))
+    if [[ "$gpus" == 4 || "$gpus" == 8 ]]; then
+        # Seed the lower-throughput 1-CTA sweep without assuming stock-count balance points transfer.
+        one_cta_pauses=(0 256 1024 1536 2048 4096)
+        last_case=$((last_case + 1 + ${#one_cta_pauses[@]}))
+    fi
+    common_args+=(--node-dir)
+    if $pause_cuda_graph; then common_args+=(--cuda-graph); fi
 fi
 common_args+=(--size-mib "$size_mib")
 if [[ -n "$selected_case_id" ]]; then
@@ -199,14 +225,17 @@ check_nccl_library() {
     fi
 }
 
-stock_nccl_version=
+required_nccl_version=
 if [[ "$suite" == tma-ag || "$suite" == tma-rs-store ]]; then
-    stock_nccl_version=2.32.3
+    required_nccl_version=2.32.3
+elif [[ "$suite" == comm-pause-gemm ]]; then
+    required_nccl_version=2.32.3-cta-pause
+    nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-cta-with-pause/$build_dir/lib/libnccl.so.2}"
 fi
 if [[ "$suite" != gemm && "$suite" != comm-gemm ]]; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
     if ! $dry_run && [[ -z "$selected_case_id" ]]; then
-        check_nccl_library "$nccl_lib" "$stock_nccl_version"
+        check_nccl_library "$nccl_lib" "$required_nccl_version"
         if [[ "$suite" == tma-rs-store ]]; then
             check_nccl_library "$nccl_rs_tma_lib" 2.32.3-rs-tma-store
         fi
@@ -216,7 +245,7 @@ fi
 export RUN_TIME="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
 
 run_case() {
-    local id="$1" label="$2" case_lib="$nccl_lib" case_version="$stock_nccl_version"
+    local id="$1" label="$2" case_lib="$nccl_lib" case_version="$required_nccl_version"
     [[ -z "$selected_case_id" || "$id" == "$selected_case_id" ]] || return 0
     shift 2
     local -a case_args=("$@")
@@ -256,7 +285,28 @@ run_comm_gemm_pair() {
     (( case_number += 2 ))
 }
 
+run_comm_pause_group() {
+    local ag="$1" rs="$2" cycles
+    shift 2
+    local -a partitions=(--green-ag-ctas "$ag" --green-rs-ctas "$rs")
+    run_case "$(printf '%02d' "$case_number")" "GEMM baseline ($ag AG CTA, $rs RS CTA reserved)" \
+        --gemm --no-ag --no-rs "${partitions[@]}"
+    (( case_number += 1 ))
+    for cycles; do
+        run_case "$(printf '%02d' "$case_number")" "AG ($ag CTA) + RS ($rs CTA) + GEMM, AG pause $cycles cycles" \
+            --gemm "${partitions[@]}" --ag-pause-cycles "$cycles"
+        (( case_number += 1 ))
+    done
+}
+
 case "$suite" in
+    comm-pause-gemm)
+        case_number=1
+        run_comm_pause_group "$ag_ctas" "$rs_ctas" "${pauses[@]}"
+        if [[ "$gpus" == 4 || "$gpus" == 8 ]]; then
+            run_comm_pause_group 1 1 "${one_cta_pauses[@]}"
+        fi
+        ;;
     comm-gemm)
         run_case 01 'GEMM baseline' --gemm --no-ag --no-rs
         case_number=2

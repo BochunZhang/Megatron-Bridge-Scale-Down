@@ -22,6 +22,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
                      GEMM runs keep these reservations even with --no-ag or --no-rs
   --green-ag-ctas N  Fix AllGather at N CTAs and reserve at least N SMs
   --green-rs-ctas N  Fix ReduceScatter at N CTAs and reserve at least N SMs
+  --ag-pause-cycles N  AllGather multicast pause in cycles per 4 KiB tile (2.32.3-cta-pause)
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
@@ -44,6 +45,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --nccl-lib PATH     Preload libnccl.so.2 for collective runs (or set NCCL_LIB)
   --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
                      (default: results/gb200/nvls-collective-gemm-background in the repo)
+  --node-dir          Use a nodeN subdirectory on single-host runs too
   --case-id NN        Two-digit prefix for the case directory and report name
   --skip-clock-reset  Profile with the GPUs' current clock settings (automatic on Hopper)
   --dry-run           Show commands without touching GPUs or creating files
@@ -76,6 +78,7 @@ run_ag=true
 run_rs=true
 green_ag=0
 green_rs=0
+ag_pause_cycles=
 delay_ag=0
 delay_rs=0
 delay_gemm=0
@@ -83,6 +86,7 @@ cuda_graph=false
 copy_engine=false
 tma_ag=false
 tma_rs=false
+node_dir=false
 skip_clock_reset=false
 dry_run=false
 
@@ -94,6 +98,7 @@ while (( $# )); do
         --no-ag) run_ag=false; shift ;;
         --no-rs) run_rs=false; shift ;;
         --cuda-graph) cuda_graph=true; shift ;;
+        --node-dir) node_dir=true; shift ;;
         --copy-engine) copy_engine=true; shift ;;
         --tma-ag) tma_ag=true; shift ;;
         --tma-rs) tma_rs=true; shift ;;
@@ -120,6 +125,12 @@ while (( $# )); do
             [[ -z "$mode" || "$mode" == "${1#--}" ]] || die "--gemm and --no-gemm are mutually exclusive"
             mode="${1#--}"
             shift
+            ;;
+        --ag-pause-cycles)
+            [[ "${2:-}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( $2 <= 4294967295 )) \
+                || die "--ag-pause-cycles needs a nonnegative uint32 cycle count"
+            ag_pause_cycles="$2"
+            shift 2
             ;;
         --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|--delay-gemm)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
@@ -155,6 +166,7 @@ done
 
 collectives=
 collective_args=()
+pause_tag=
 delay_tag=
 gemm_delay_tag=
 [[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
@@ -186,6 +198,12 @@ $run_ag || ! $copy_engine || die "--copy-engine requires AllGather"
 $run_ag || ! $tma_ag || die "--tma-ag requires AllGather"
 $run_rs || ! $tma_rs || die "--tma-rs requires ReduceScatter"
 ! $tma_ag || ! $copy_engine || die "--tma-ag and --copy-engine are mutually exclusive"
+if [[ -n "$ag_pause_cycles" ]]; then
+    $run_ag && ! $copy_engine || die "--ag-pause-cycles requires the AllGather CUDA kernel path"
+    [[ -n "$nccl_lib" ]] || die "--ag-pause-cycles needs --nccl-lib with the NCCL 2.32.3-cta-pause build"
+    collective_args+=(--ag-pause-cycles "$ag_pause_cycles")
+    pause_tag="-ag-pause${ag_pause_cycles}cyc"
+fi
 if $tma_rs; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2}"
 fi
@@ -347,12 +365,12 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${transport_tag}${operation_delay_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
     local path="$results_root/$1"
-    if (( nnodes > 1 )); then
+    if (( nnodes > 1 )) || $node_dir; then
         path="$path/node$node_rank"
     fi
     printf '%s\n' "$path"
@@ -402,7 +420,7 @@ for mode in "${modes[@]}"; do
             TORCH_NCCL_USE_COMM_NONBLOCKING=0
             NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1 NCCL_SYM_NOWIN_ENABLE=0 "NCCL_SYM_TMA_ENABLE=$sym_tma_enable"
             "NCCL_SYM_CE_THRESHOLD=$ce_threshold" NCCL_LAUNCH_ORDER_IMPLICIT=1
-            NCCL_SYM_AG_STMC_PAUSE_CYCLES=0 NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
+            "NCCL_SYM_AG_STMC_PAUSE_CYCLES=${ag_pause_cycles:-0}" NCCL_SYM_AG_STMC_RS_PAUSE_CYCLES=0
             "NCCL_SYM_KERNEL=$sym_kernel"
             NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING
             "NCCL_DEBUG_FILE=$case_dir/nccl-%h-%p.log"

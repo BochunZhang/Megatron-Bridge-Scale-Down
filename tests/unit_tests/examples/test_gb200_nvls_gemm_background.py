@@ -6,6 +6,7 @@ import importlib.util
 import shlex
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -657,6 +658,100 @@ def test_comm_influence_suite_32_gpu_joint_case_payload_limit(monkeypatch, size_
     case_dir = Path(launch[launch.index("--output-dir") + 1])
     assert case_dir.name == "node7"
     assert case_dir.parent.name.startswith("07-ag-rs-8192MiB-gemm-gemms10-green-ag1cta-green-rs1cta-")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("gpus", "ag", "rs", "pauses"),
+    [
+        (4, 4, 6, [0, 1024, 2560, 3072, 4096, 5120]),
+        (8, 2, 4, [0, 1024, 2560, 3072, 4096, 5120]),
+        (16, 1, 2, [0, 1024, 2560, 3072, 4096, 5120]),
+        (32, 1, 1, [0, 4096, 6144, 7168, 8192, 10240]),
+        (64, 1, 1, [0, 8192, 14336, 16384, 18432, 22528]),
+    ],
+)
+def test_comm_pause_suite_scans_calibrated_points(monkeypatch, tmp_path, gpus, ag, rs, pauses):
+    monkeypatch.setenv("RUN_TIME", "20261203-120000")
+    monkeypatch.delenv("NCCL_LIB", raising=False)
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    script = EXAMPLE / "run_gb200_comm_with_pause_influnce_on_gemm.sh"
+    output = subprocess.check_output(
+        [str(script), "--dry-run", "--gpus", str(gpus), "--log-dir", str(tmp_path)], text=True
+    )
+    launches = [shlex.split(line) for line in output.splitlines() if str(EXAMPLE / "benchmark.py") in line]
+    configurations = [(ag, rs, None), *((ag, rs, cycles) for cycles in pauses)]
+    if gpus in (4, 8):
+        configurations.extend([(1, 1, None), *((1, 1, cycles) for cycles in (0, 256, 1024, 1536, 2048, 4096))])
+    library = EXAMPLE.parents[2] / "nccl/nccl-2.32.3-cta-with-pause/build/lib/libnccl.so.2"
+    for case_id, (launch, (ag_ctas, rs_ctas, cycles)) in enumerate(
+        zip(launches, configurations, strict=True), start=1
+    ):
+        assert {"--gemm", "--cuda-graph", "--cuda-graph-trace=node"}.issubset(launch)
+        assert launch[launch.index("--size-mib") + 1] == "4096"
+        assert launch[launch.index("--gemm-count") + 1] == "10"
+        assert launch[launch.index("--green-ag-ctas") + 1] == str(ag_ctas)
+        assert launch[launch.index("--green-rs-ctas") + 1] == str(rs_ctas)
+        case_dir = Path(launch[launch.index("--output-dir") + 1])
+        assert case_dir.name == "node0" and case_dir.parent.name.startswith(f"{case_id:02d}-")
+        if cycles is None:
+            assert {"--no-ag", "--no-rs"}.issubset(launch)
+            assert "--ag-pause-cycles" not in launch
+        else:
+            assert {"--no-ag", "--no-rs"}.isdisjoint(launch)
+            assert launch[launch.index("--nccl-lib") + 1] == str(library)
+            assert f"LD_PRELOAD={library}" in launch
+            assert f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={cycles}" in launch
+            assert launch[launch.index("--ag-pause-cycles") + 1] == str(cycles)
+            assert f"-ag-pause{cycles}cyc-" in case_dir.parent.name
+
+
+@pytest.mark.unit
+def test_comm_pause_suite_rejects_pause_library_without_cta_patch(tmp_path):
+    script = EXAMPLE / "run_gb200_comm_with_pause_influnce_on_gemm.sh"
+    library = tmp_path / "libnccl.so.2"
+    library.write_bytes(b"NCCL version 2.32.3-pause+cuda13.0\n")
+    result = subprocess.run(
+        [str(script), "--case-id", "02", "--nccl-lib", str(library)], capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert "expected NCCL 2.32.3-cta-pause" in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.unit
+def test_ag_pause_checks_loaded_build_and_cycle_count(benchmark, tmp_path):
+    log = tmp_path / "nccl.log"
+    log.write_text(
+        "NCCL version 2.32.3-cta-pause+cuda13.0\nNCCL_SYM_AG_STMC_PAUSE_CYCLES set by environment to 5120.\n",
+        encoding="utf-8",
+    )
+    benchmark._validate_ag_pause(log, 5120)
+    with pytest.raises(RuntimeError, match="NCCL_SYM_AG_STMC_PAUSE_CYCLES=512 in"):
+        benchmark._validate_ag_pause(log, 512)
+    log.write_text("NCCL version 2.32.3+cuda13.0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="2.32.3-cta-pause"):
+        benchmark._validate_ag_pause(log, 0)
+
+
+@pytest.mark.unit
+def test_simplify_copies_only_node_zero_with_case_paths(tmp_path):
+    source = tmp_path / "pause sweep"
+    expected = [Path("01-baseline/node0/clock.log"), Path("run/02-pause/node0/traces/kernel.nsys-rep")]
+    for relative in [*expected, Path("run/02-pause/node1/other.nsys-rep"), Path("readme.txt")]:
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(relative), encoding="utf-8")
+    command = [sys.executable, str(EXAMPLE / "simplify.py"), str(source)]
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    destination = tmp_path / "pause sweep-simplify"
+    assert {path.relative_to(destination) for path in destination.rglob("*") if path.is_file()} == set(expected)
+    for relative in expected:
+        assert (destination / relative).read_bytes() == (source / relative).read_bytes()
+
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 2 and "Output already exists" in result.stderr
+    assert (destination / expected[0]).read_bytes() == (source / expected[0]).read_bytes()
 
 
 @pytest.mark.unit

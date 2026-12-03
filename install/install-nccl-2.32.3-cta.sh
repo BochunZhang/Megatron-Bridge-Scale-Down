@@ -28,6 +28,8 @@
 #
 # The AllGather_STMC pause build is install-nccl-2.32.3-pause.sh: stock 2.32.3 plus the pause patch, without
 # this one, so the pause sweep runs at NCCL's own CTA counts.
+# --with-pause builds nccl-2.32.3-cta-with-pause with both changes and the -cta-pause suffix.
+# NCCL_SYM_AG_STMC_PAUSE_CYCLES sets the per-warp pause after each 4 KiB of multicast stores.
 #
 #   1. Clone tag v2.32.3-1 into <megatron-bridge>/nccl/nccl-2.32.3-cta. An existing checkout is reused only
 #      if it is at that tag.
@@ -39,9 +41,10 @@
 # torch of install-torch-2.13.0-nccl-2.32.3.sh instead (run_symm_cta_sweep.sh).
 #
 # Usage:
-#   ./install/install-nccl-2.32.3-cta.sh [--arch sm_100|sm_90] [--dest DIR] [--cuda-home DIR] [--jobs N] [--check-only]
+#   ./install/install-nccl-2.32.3-cta.sh [--arch sm_100|sm_90] [--with-pause] [--dest DIR] [--cuda-home DIR] [--jobs N] [--check-only]
 #
 #   --arch ARCH     GPU target, sm_100 (default) or sm_90
+#   --with-pause    Also patch the multicast AllGather pause (default tree: nccl-2.32.3-cta-with-pause)
 #   --dest DIR      Source tree (default: <megatron-bridge>/nccl/nccl-2.32.3-cta)
 #   --cuda-home DIR CUDA toolkit, >= 12.8 for sm_100 (default: CUDA_HOME or /usr/local/cuda)
 #   --jobs N        make -j (default: every CPU in the affinity mask)
@@ -56,8 +59,10 @@ NCCL_SUFFIX="-cta"  # set by the patch in makefiles/version.mk
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 patch="${script_dir}/patches/nccl-2.32.3-cta.patch"
-dest="${repo_root}/nccl/nccl-2.32.3-cta"
+pause_patch="${script_dir}/patches/nccl-2.32.3-cta-pause.patch"
+dest=""
 arch=sm_100
+with_pause=false
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 # GNU nproc returns OMP_NUM_THREADS when it is set, and training environments usually export
 # OMP_NUM_THREADS=1; drop it (and OMP_THREAD_LIMIT) so only the CPU affinity mask counts.
@@ -75,6 +80,7 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${2:-}" && "$2" != --* ]] || die "--arch needs a value"
             arch="$2"
             shift 2 ;;
+        --with-pause) with_pause=true; shift ;;
         --dest) dest="$2"; shift 2 ;;
         --cuda-home) cuda_home="$2"; shift 2 ;;
         --jobs) jobs="$2"; shift 2 ;;
@@ -89,6 +95,12 @@ case "$arch" in
     sm_90) build_name=build-sm_90 ;;
     *) die "--arch must be sm_100 or sm_90" ;;
 esac
+if $with_pause; then
+    dest="${dest:-${repo_root}/nccl/nccl-2.32.3-cta-with-pause}"
+    NCCL_SUFFIX="-cta-pause"
+    [[ -f "$pause_patch" ]] || die "${pause_patch} not found"
+fi
+dest="${dest:-${repo_root}/nccl/nccl-2.32.3-cta}"
 [[ -f "$patch" ]] || die "${patch} not found"
 (( jobs >= 1 )) || die "--jobs must be >= 1, got ${jobs}"
 
@@ -112,15 +124,26 @@ fi
 ################################################################################
 # 2. Patch
 
-if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
-    echo "=== ${patch##*/} is applied"
-elif $check_only; then
-    die "${dest} does not carry ${patch##*/}; run without --check-only"
+apply_patch() {
+    local file="$1"
+    if git -C "$dest" apply --reverse --check "$file" 2>/dev/null; then
+        echo "=== ${file##*/} is applied"
+    elif $check_only; then
+        die "${dest} does not carry ${file##*/}; run without --check-only"
+    else
+        git -C "$dest" apply "$file" || die "${file##*/} does not apply to ${dest}; use a clean checkout"
+        echo "=== Applied ${file##*/}"
+    fi
+}
+
+if $with_pause && git -C "$dest" apply --reverse --check "$pause_patch" 2>/dev/null; then
+    # The pause patch replaces the version suffix from the CTA patch.
+    git -C "$dest" apply --reverse --check --exclude=makefiles/version.mk "$patch" \
+        || die "${dest} carries the pause patch without the CTA tuning changes"
+    echo "=== ${patch##*/} and ${pause_patch##*/} are applied"
 else
-    git -C "$dest" apply --check "$patch" \
-        || die "${patch##*/} does not apply to ${dest}; reset it with git -C ${dest} checkout -- ."
-    git -C "$dest" apply "$patch"
-    echo "=== Applied ${patch##*/}"
+    apply_patch "$patch"
+    if $with_pause; then apply_patch "$pause_patch"; fi
 fi
 git -C "$dest" diff --stat | sed 's/^/  /'
 
@@ -140,6 +163,10 @@ grep -aq "NCCL version 2.32.3${NCCL_SUFFIX}+cuda" "${build_dir}/lib/libnccl.so" 
     || die "${build_dir}/lib/libnccl.so has no \"NCCL version 2.32.3${NCCL_SUFFIX}+cuda\" banner; rebuild without --check-only"
 echo "  [ok]   nccl.h NCCL_SUFFIX \"${NCCL_SUFFIX}\", libnccl.so banner \"NCCL version 2.32.3${NCCL_SUFFIX}+cuda...\""
 
+if $with_pause; then
+    grep -aq 'NCCL_SYM_AG_STMC_PAUSE_CYCLES' "${build_dir}/lib/libnccl.so" \
+        || die "${build_dir}/lib/libnccl.so does not read NCCL_SYM_AG_STMC_PAUSE_CYCLES"
+fi
 echo "=== nccl-2.32.3-cta: minCTAs above divUp(32, nRanks) now reaches the multicast symmetric kernels"
 if [[ "$arch" == sm_100 ]]; then
     echo "  torch against it: ./install/install-torch-2.13.0-nccl-2.32.3-cta.sh --python <env>/bin/python"
