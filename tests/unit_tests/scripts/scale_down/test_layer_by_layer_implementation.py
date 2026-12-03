@@ -150,6 +150,39 @@ def test_grouped_benchmark_checkpoint_placements(tmp_path: Path, activation_tier
 
 
 @pytest.mark.unit
+def test_case_30_result_directories_fit_a_filesystem_component(tmp_path: Path) -> None:
+    case = "30-nvme-grouped-training-throughput"
+    output = tmp_path / "benchmark outputs"
+    script = IMPLEMENTATION / f"{case}.sh"
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "0"}
+    long_tolerance_prefix = "0." + "0" * 230
+    variants = (
+        [],
+        ["--nnodes", "4"],
+        ["--nnodes", "4", "--gradient-checkpoint-tier", "nvme"],
+        ["--loss-atol", long_tolerance_prefix + "1"],
+        ["--loss-atol", long_tolerance_prefix + "2"],
+    )
+    for options in variants:
+        command = ["bash", str(script), "--print-result-dir", "--output-dir", str(output), *options]
+        result = subprocess.run(
+            command,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        result_dir = Path(result.stdout.strip())
+        assert result_dir.parent.parent == output / case
+        assert len(os.fsencode(result_dir.parent.name)) <= 200
+        assert result_dir.name == "node0"
+        assert not result_dir.exists()
+        result_dir.mkdir(parents=True)
+        if "--loss-atol" in options:
+            assert subprocess.check_output(command, env=env, text=True).strip() == str(result_dir)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("case", "gpu_ids", "visible", "expected_mask", "gpus_per_node", "batch"),
     [

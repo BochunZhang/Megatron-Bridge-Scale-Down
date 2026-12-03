@@ -244,13 +244,17 @@ graph_tag=off
 if (( graph_level > 0 )); then
     graph_tag="level${graph_level}"
 fi
-model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_${graph_tag}"
-model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_${world_size}-iters_${steps}"
-if [[ "${requirement}" == benchmark ]]; then
-    model_name+="-nodes_${nnodes}-gpufirst_${gpu_optimizer_layers}-gpuemb_${gpu_optimizer_embedding}"
-    model_name+="-group_${recompute_group_size}-chunk_${chunk_bytes}-threads_${cpu_threads}"
-    if [[ -n "${gradient_checkpoint_tier}" ]]; then
-        model_name+="-act_${activation_tier}-grad_ckpt_${gradient_checkpoint_tier}"
+if [[ "${case_name}" == 30-nvme-grouped-training-throughput ]]; then
+    model_name="model_${model}-${width}-l${layers}-cg${graph_level}-mbs${micro_batch_size}-seq${seq_length}-gbs${gbs}"
+    model_name+="-n${nnodes}-g${world_size}-i${steps}-gf${gpu_optimizer_layers}-ge${gpu_optimizer_embedding}"
+    model_name+="-rg${recompute_group_size}-ch${chunk_bytes}-t${cpu_threads}"
+    model_name+="-act_${activation_tier}-grad_ckpt_${gradient_checkpoint_tier}"
+else
+    model_name="model_${model}-${width}-fsdp3-bf16-layers_${layers}-attn_full${expert_tag}-cg_${graph_tag}"
+    model_name+="-mbs_${micro_batch_size}-seq_${seq_length}-cp_1-ep_${ep}-gbs_${gbs}-gpus_${world_size}-iters_${steps}"
+    if [[ "${requirement}" == benchmark ]]; then
+        model_name+="-nodes_${nnodes}-gpufirst_${gpu_optimizer_layers}-gpuemb_${gpu_optimizer_embedding}"
+        model_name+="-group_${recompute_group_size}-chunk_${chunk_bytes}-threads_${cpu_threads}"
     fi
 fi
 model_name+="-profile_${profile}-atol_${loss_atol}-rtol_${loss_rtol}"
@@ -274,6 +278,12 @@ case "${profile}" in
         fi;;
     *) fail "--profile must be nsys or none";;
 esac
+
+# Leave room for filesystem and artifact suffixes even with long numeric options.
+if [[ "${case_name}" == 30-nvme-grouped-training-throughput ]] && (( ${#model_name} > 200 )); then
+    name_hash="$(printf '%s' "${model_name}" | git -C "${repo_root}" hash-object --stdin)"
+    model_name="${model_name:0:179}-${name_hash:0:20}"
+fi
 
 [[ "${output_dir}" == /* ]] || output_dir="${PWD}/${output_dir}"
 result_parent="${output_dir%/}"
