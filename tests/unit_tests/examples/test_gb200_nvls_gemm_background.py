@@ -78,6 +78,85 @@ def test_dry_run_splits_gpus_across_hosts_and_forwards_green_requests(monkeypatc
 
 
 @pytest.mark.unit
+def test_direct_hopper_metrics_dry_run_skips_clock_reset():
+    output = subprocess.check_output(
+        [
+            "bash",
+            str(EXAMPLE / "run_benchmark.sh"),
+            "--dry-run",
+            "--metrics-set",
+            "gh100",
+            "--gemm",
+            "--nnodes",
+            "1",
+            "--node-rank",
+            "0",
+        ],
+        text=True,
+    )
+    assert "--gpu-metrics-set=gh100" in shlex.split(output)
+    assert "--reset-gpu-clocks" not in output
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("skip_clock_reset", ["true", "false"], ids=["hopper", "blackwell"])
+def test_direct_capture_respects_preflight_clock_reset_flag(monkeypatch, tmp_path, skip_clock_reset):
+    commands = {
+        "uv": f"echo 'GPU_PREFLIGHT 20261201-123456 1,3 GPU-aaaa,GPU-bbbb {skip_clock_reset}'",
+        "nvidia-smi": 'echo "$*"',
+        "nsys": """\
+if [ "$1" = --version ]; then
+    echo fake-nsys
+    exit 0
+fi
+for arg; do
+    case "$arg" in
+        --output=*) echo fake-report >"${arg#--output=}.nsys-rep"; exit 0 ;;
+    esac
+done
+exit 1
+""",
+    }
+    for name, body in commands.items():
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    log_root = tmp_path / "results"
+    subprocess.run(
+        [
+            "bash",
+            str(EXAMPLE / "run_benchmark.sh"),
+            "--gpus",
+            "2",
+            "--nnodes",
+            "1",
+            "--node-rank",
+            "0",
+            "--gemm",
+            "--no-ag",
+            "--no-rs",
+            "--metrics-set",
+            "custom-metrics",
+            "--nsys",
+            str(tmp_path / "nsys"),
+            "--log-dir",
+            str(log_root),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (case_dir,) = log_root.iterdir()
+    assert next(case_dir.glob("*.nsys-rep")).read_text(encoding="utf-8") == "fake-report\n"
+    clock_log = case_dir / "clock-reset.log"
+    if skip_clock_reset == "true":
+        assert not clock_log.exists()
+    else:
+        assert clock_log.read_text(encoding="utf-8") == "-i 1,3 --reset-gpu-clocks\n"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("flags", "ag_kernel", "library"),
     [
@@ -519,21 +598,31 @@ def test_gemm_can_keep_disabled_collective_partitions_reserved(benchmark):
 
 @pytest.mark.unit
 def test_preflight_maps_cuda_visible_gpus_to_physical_indices(monkeypatch):
-    uuids = ["cccc", "bbbb"]
-    monkeypatch.setattr(check_devices.torch.cuda, "device_count", lambda: len(uuids))
-    monkeypatch.setattr(
-        check_devices.torch.cuda, "get_device_properties", lambda index: SimpleNamespace(uuid=uuids[index])
-    )
+    properties = [SimpleNamespace(uuid="cccc", major=9), SimpleNamespace(uuid="bbbb", major=10)]
+    monkeypatch.setattr(check_devices.torch.cuda, "device_count", lambda: len(properties))
+    monkeypatch.setattr(check_devices.torch.cuda, "get_device_properties", properties.__getitem__)
     inventory = SimpleNamespace(stdout="3, GPU-cccc\n0, GPU-aaaa\n2, GPU-bbbb\n")
     monkeypatch.setattr(check_devices.subprocess, "run", Mock(return_value=inventory))
-    assert check_devices._visible_gpus() == [(2, "GPU-bbbb"), (3, "GPU-cccc")]
+    assert check_devices._visible_gpus() == [(2, "GPU-bbbb", 10), (3, "GPU-cccc", 9)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("second_major", "flag"), [(9, "true"), (10, "false")])
+def test_preflight_reports_whether_selected_gpus_include_hopper(monkeypatch, capsys, second_major, flag):
+    devices = [(1, "GPU-aaaa", 10), (3, "GPU-bbbb", second_major)]
+    monkeypatch.setattr(check_devices, "_check_devices", Mock(return_value=("20261201-123456", devices)))
+    monkeypatch.setattr(
+        check_devices.sys, "argv", ["check_devices.py", "--gpus", "2", "--nnodes", "1", "--node-rank", "0"]
+    )
+    check_devices.main()
+    assert capsys.readouterr().out == f"GPU_PREFLIGHT 20261201-123456 1,3 GPU-aaaa,GPU-bbbb {flag}\n"
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("peer_devices", [1, 2])
 def test_gpu_preflight_checks_each_host_before_selecting_devices(monkeypatch, peer_devices):
-    local = [(1, "GPU-aaaa"), (2, "GPU-bbbb"), (3, "GPU-cccc")]
-    remote = [(0, "GPU-dddd"), (1, "GPU-eeee")][:peer_devices]
+    local = [(1, "GPU-aaaa", 10), (2, "GPU-bbbb", 10), (3, "GPU-cccc", 9)]
+    remote = [(0, "GPU-dddd", 9), (1, "GPU-eeee", 9)][:peer_devices]
     monkeypatch.setattr(check_devices, "_visible_gpus", lambda: local)
     monkeypatch.setattr(check_devices.dist, "init_process_group", Mock())
     cleanup = Mock()

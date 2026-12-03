@@ -45,7 +45,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
                      (default: results/gb200/nvls-collective-gemm-background in the repo)
   --case-id NN        Two-digit prefix for the case directory and report name
-  --skip-clock-reset  Profile with the GPUs' current clock settings
+  --skip-clock-reset  Profile with the GPUs' current clock settings (automatic on Hopper)
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
@@ -275,6 +275,9 @@ if $dry_run; then
     local_gpus="$(IFS=,; echo "${gpu_list[*]}")"
     cuda_visible="$local_gpus"
     run_time="${RUN_TIME:-$(date +%Y%m%d-%H%M%S)}"
+    if [[ "$metrics_set" == gh100* ]]; then
+        skip_clock_reset=true
+    fi
 else
     command -v uv >/dev/null || die "uv is required"
     # One process per host checks the allocation and agrees on the result timestamp.
@@ -284,8 +287,13 @@ else
             --gpus "$total_gpus" --nnodes "$nnodes" --node-rank "$node_rank"
     )" || die "GPU preflight failed"
     # Gloo can also write connection diagnostics to stdout.
-    read -r run_time local_gpus cuda_visible <<<"$(sed -n 's/^GPU_PREFLIGHT //p' <<<"$preflight")"
+    read -r run_time local_gpus cuda_visible has_hopper <<<"$(sed -n 's/^GPU_PREFLIGHT //p' <<<"$preflight")"
     [[ -n "$local_gpus" && -n "$cuda_visible" ]] || die "GPU preflight returned no device selection"
+    case "$has_hopper" in
+        true) skip_clock_reset=true ;;
+        false) ;;
+        *) die "GPU preflight returned no Hopper status" ;;
+    esac
     if [[ -n "$collectives" && -n "$nccl_lib" && ! -r "$nccl_lib" ]]; then
         if $tma_rs; then
             die "cannot read NCCL library: $nccl_lib (run install/install-nccl-2.32.3-rs-tma-store.sh or pass --nccl-lib)"

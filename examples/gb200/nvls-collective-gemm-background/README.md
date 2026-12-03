@@ -6,7 +6,7 @@
 
 ## 运行
 
-在仓库根目录使用已激活的 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户需要 GPU 性能计数器的采集权限。启动器默认在每组开始前执行 `nvidia-smi --reset-gpu-clocks`，并保存命令输出。`--skip-clock-reset` 使用 GPU 当前的时钟设置，Hopper 入口都自动使用该参数。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
+在仓库根目录使用已激活的 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户需要 GPU 性能计数器的采集权限。启动器默认在每组开始前执行 `nvidia-smi --reset-gpu-clocks`，并保存命令输出。节点上选中的 GPU 包含 Hopper 时，自动保留该节点的当前 GPU 时钟。也可用 `--skip-clock-reset` 手动保留当前时钟。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 4
@@ -20,7 +20,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
     --nccl-lib nccl/nccl-2.32.3/build/lib/libnccl.so.2
 ```
 
-`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的采集命令和启用的时钟操作。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100 --skip-clock-reset`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
+`--no-gemm` 单跑通信对照。`--dry-run` 查看对应的采集命令和启用的时钟操作。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
 
 ### 4 卡 AG 与 NCCL-EP
 
