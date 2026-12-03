@@ -6,7 +6,7 @@
 
 ## 运行
 
-在仓库根目录使用已激活的 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户需要 GPU 性能计数器的采集权限。启动器默认在每组开始前执行 `nvidia-smi --reset-gpu-clocks`，并保存命令输出。`--skip-clock-reset` 使用 GPU 当前的时钟设置，三个 Hopper 入口都自动使用该参数。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
+在仓库根目录使用已激活的 CUDA PyTorch 环境和支持 GPU Metrics 的 Nsight Systems。通信实验还需要 PyTorch 的 NCCL symmetric memory pool 支持以及 NCCL 2.32.3 或兼容构建。默认查找仓库根目录下的 `NsightSystems-2026.6.1/bin/nsys`，可用 `--nsys` 或 `NSYS_BIN` 覆盖。启动账户需要 GPU 性能计数器的采集权限。启动器默认在每组开始前执行 `nvidia-smi --reset-gpu-clocks`，并保存命令输出。`--skip-clock-reset` 使用 GPU 当前的时钟设置，Hopper 入口都自动使用该参数。 [GPU Metrics 权限](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#gpu-metrics)
 
 ```bash
 bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh --gpus 4
@@ -31,7 +31,7 @@ MoE dispatch/combine 与对称 AG 的四卡对照，以及 AG 的 SM 分区配�
 两个 GEMM 套件按相同顺序运行 13 组。GB200 的 GEMM、TMA 和 Copy Engine 套件默认在单台主机使用 4 张 GPU，可用 `--gpus N`（别名 `--gpu`）设置总卡数。Hopper 使用单机 8 卡和 Nsight 的 `gh100` 指标集，可用 `--metrics-set` 覆盖指标集。每卡的 AG 输出和 RS 输入默认均为 1024 MiB。同一次运行的各组共享一个时间戳。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_large_flow.sh \
     --gpus 8 --log-dir ./logs/gb200-large-flow --dry-run
 bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu.sh \
     --log-dir ./logs/hopper-large-flow --dry-run
@@ -40,13 +40,13 @@ bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu.sh \
 GB200 跨主机运行时用 `--nnodes` 指定主机数，总卡数需要能均分。下例在两台主机各运行一次，`NODE_RANK` 分别为 `0` 和 `1`，`MASTER_ADDR` 指向 rank 0 所在主机。各主机使用相同的实验参数和 rendezvous 端口，可用 `--master-port` 指定基准端口。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh \
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_large_flow.sh \
     --gpus 8 --nnodes 2 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR"
 ```
 
 3 卡可用 `--gpus 3 --size-mib 1023` 让载荷均分。1 或 2 卡只支持纯 GEMM，GEMM 套件选 `--case-id 02`，TMA RS store 和 Copy Engine 套件选 `--case-id 01`。
 
-各组默认写入 `results/gb200/nvls-collective-gemm-background/<套件名>/<编号>-<用例>/`。套件名取自脚本名，省略 `.sh` 并使用配置的总卡数，例如 32 卡 CE 套件使用 `run_gb200_32gpu_ce_influnce_on_large_flow`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用同一个 `01`–`13` 编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
+各组默认写入 `results/gb200/nvls-collective-gemm-background/<套件名>/<编号>-<用例>/`。GB200 的结果目录名包含配置的总卡数，例如 32 卡 CE 套件使用 `run_gb200_32gpu_ce_influnce_on_large_flow`。终端、目录名、Nsight 报告名和 NVTX 用例标签使用相同的编号，例如 `01-ag-rs-1024MiB-no-gemm-…`。`--log-dir DIR` 指定各组目录的父目录，`--dry-run` 预览将执行的命令。
 
 第 11 组在独立的 Green Context 中运行 AG 和 RS，第 12 组让相同的分区空闲。两组的 GEMM 都在剩余 SM 上执行，可在相同 SM 配额下比较有无通信的 GEMM 耗时。
 
@@ -55,8 +55,31 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce
 GEMM、TMA 和 Copy Engine 套件都支持 `--case-id NN`，按各自的两位编号单跑一组。以下命令只采集 GB200 的第 13 组，可加 `--dry-run` 预览。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce_on_large_flow.sh --case-id 13
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_large_flow.sh --case-id 13
 ```
+
+### Green Context 下通信对 GEMM 的影响
+
+`01` 组在整卡上单独运行 GEMM。之后依次扫描 AG 和 RS，从 1 CTA 到各自上限。每档先采集 baseline，保留通信分区并只运行 GEMM，再采集 influence，在相同分区配置上执行通信与 GEMM。最后两组使用各自上限，同时保留 AG 和 RS 分区，分别采集两项通信都空闲和两项通信都运行的情况。用各 rank 计时 JSON 的 `gemm_ms` 做同组配对比较。
+
+| 平台 | 总卡数 | AG 上限（CTA） | RS 上限（CTA） | 用例数 |
+| --- | ---: | ---: | ---: | ---: |
+| GB200 | 4（默认） | 4 | 6 | 23 |
+| GB200 | 8 | 2 | 4 | 15 |
+| GB200 | 16 | 1 | 2 | 9 |
+| GB200 | 32 或 64 | 1 | 1 | 7 |
+| H20（Hopper） | 8 | 2 | 2 | 11 |
+
+CTA 上限沿用下方 1024 MiB CTA 模型表，H20 的 2/2 也与已有 8 卡采集一致。CUDA 按支持的粒度向上分配物理 SM。在 2 SM 粒度下，1/2 CTA 都使用 2 SM，3/4 CTA 都使用 4 SM，5/6 CTA 都使用 6 SM。计时 JSON 的 `green_fixed_ctas` 是配置的通信 CTA 数，`green_partition_sms` 是实际分区大小。通信组从 NCCL 日志校验实际发射的 CTA 数。 [CUDA Green Context SM 分区规则](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html)
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_gemm.sh --dry-run
+bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu_comm_influnce_on_gemm.sh --dry-run
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_gemm.sh \
+    --gpus 64 --nnodes 16 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --dry-run
+```
+
+两个入口都支持 `--case-id NN` 选择单组。执行采集时去掉 `--dry-run`。
 
 ### TMA 与 Copy Engine 大流量对照
 
@@ -64,7 +87,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_4gpu_gemm_influnce
 
 | 平台 | TMA AG | TMA RS store | Copy Engine |
 | --- | --- | --- | --- |
-| GB200（默认 4 卡） | [4 组](run_gb200_4gpu_tma_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh) | [5 组](run_gb200_4gpu_ce_influnce_on_large_flow.sh) |
+| GB200（默认 4 卡） | [4 组](run_gb200_tma_influnce_on_large_flow.sh) | [5 组](run_gb200_tma_rs_store_influnce_on_large_flow.sh) | [5 组](run_gb200_ce_influnce_on_large_flow.sh) |
 | 8 卡 Hopper（含 H20） | — | [5 组](run_hopper_8gpu_tma.sh) | [5 组](run_hopper_8gpu_ce.sh) |
 
 TMA AG 运行 `06`–`09`。GB200 和 Hopper 的 TMA RS store 入口都使用 `01`–`05`。比较 TMA AG 对 GEMM 耗时的影响时，使用相同配置的 TMA RS store `01` 作为纯 GEMM 基线。
@@ -124,8 +147,11 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 | 8 | 2 / 4 | 2 / 2 |
 | 16 | 1 / 2 | 1 / 1 |
 | 32 | 1 / 1 | 1 / 1 |
+| 64 | 1 / 1 | 1 / 1 |
 
 显式传入 SM 数时按指定数量分配，传 `0` 或省略开关时关闭对应分区。启用隔离后，GEMM 使用每卡总 SM 数减去 AG 和 RS 专用 SM 数后的分区。其他没有专用分区的操作也使用剩余分区，各自使用独立的流。HBM 和 NVLink 由各分区共享。
+
+`--green-ag-ctas N` 和 `--green-rs-ctas N` 将对应 communicator 的 `min_ctas` 和 `max_ctas` 都设为 N，并按 CUDA 的分配粒度保留至少 N 个 SM。使用 `--no-ag` 或 `--no-rs` 时，对应的分区可在 GEMM 对照中保持空闲。
 
 需要同配额的纯 GEMM 对照时，使用 `--gemm --no-ag --no-rs --green-ag --green-rs`。两个通信分区仍按相同的 GPU 数和设备信息分配，GEMM 在剩余分区执行。
 

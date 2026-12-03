@@ -11,7 +11,7 @@ metrics_set="$4"
 shift 4
 suite=gemm
 case "${1:-}" in
-    tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
+    comm-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
 esac
 
 first_case=1
@@ -25,8 +25,13 @@ case "$suite" in
 esac
 
 usage() {
-    printf 'Run the %s %s large-flow cases on %s %s GPUs on one host by default.\n' \
-        "$((last_case - first_case + 1))" "$suite" "$default_gpus" "$platform"
+    if [[ "$suite" == comm-gemm ]]; then
+        printf 'Run matched Green Context GEMM cases on %s, defaulting to %s GPUs on one host.\n' \
+            "$platform" "$default_gpus"
+    else
+        printf 'Run the %s %s large-flow cases on %s %s GPUs on one host by default.\n' \
+            "$((last_case - first_case + 1))" "$suite" "$default_gpus" "$platform"
+    fi
     cat <<'USAGE'
 The default collective payload is 1024 MiB per rank.
 Case directories and report names start with the two-digit case number.
@@ -94,8 +99,6 @@ while (( $# )); do
         --dry-run) dry_run=true; common_args+=("$1"); shift ;;
         --case-id)
             [[ "${2:-}" =~ ^[0-9]{2}$ ]] || die "--case-id needs two digits"
-            (( 10#$2 >= first_case && 10#$2 <= last_case )) \
-                || die "--case-id must be between $(printf '%02d and %02d' "$first_case" "$last_case") for $platform $suite"
             selected_case_id="$2"
             shift 2
             ;;
@@ -133,6 +136,22 @@ while (( $# )); do
         *) die "unknown suite argument: $1 (see --help)" ;;
     esac
 done
+if [[ "$suite" == comm-gemm ]]; then
+    # CTA budgets from the 1024 MiB Green Context configuration in README.md.
+    case "$platform:$gpus" in
+        GB200:4)  ag_ctas=4; rs_ctas=6 ;;
+        GB200:8)  ag_ctas=2; rs_ctas=4 ;;
+        GB200:16) ag_ctas=1; rs_ctas=2 ;;
+        GB200:32|GB200:64) ag_ctas=1; rs_ctas=1 ;;
+        Hopper:8) ag_ctas=2; rs_ctas=2 ;;
+        *) die "the GB200 GEMM interference sweep supports 4, 8, 16, 32, or 64 GPUs" ;;
+    esac
+    last_case=$((1 + 2 * (ag_ctas + rs_ctas + 1)))
+fi
+if [[ -n "$selected_case_id" ]]; then
+    (( 10#$selected_case_id >= first_case && 10#$selected_case_id <= last_case )) \
+        || die "--case-id must be between $(printf '%02d and %02d' "$first_case" "$last_case") for $platform $suite"
+fi
 if [[ "$platform" == Hopper ]] && { $tma_ag || [[ "$suite" == tma-ag ]]; }; then
     die "--tma-ag requires Blackwell or newer"
 fi
@@ -141,7 +160,9 @@ if [[ "$nnodes" == 1 ]]; then
     common_args=(--node-rank 0 "${common_args[@]}")
 fi
 suite_name="${script_name%.sh}"
-suite_name="${suite_name/_${default_gpus}gpu_/_${gpus}gpu_}"
+if [[ "$platform" == GB200 ]]; then
+    suite_name="run_gb200_${gpus}gpu_${suite_name#run_gb200_}"
+fi
 suite_results="$repo_root/results/gb200/nvls-collective-gemm-background/$suite_name"
 common_args=(--log-dir "$suite_results" "${common_args[@]}")
 
@@ -157,7 +178,7 @@ stock_nccl_version=
 if [[ "$suite" == tma-ag || "$suite" == tma-rs-store ]]; then
     stock_nccl_version=2.32.3
 fi
-if [[ "$suite" != gemm ]]; then
+if [[ "$suite" != gemm && "$suite" != comm-gemm ]]; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
     if ! $dry_run && [[ -z "$selected_case_id" ]]; then
         check_nccl_library "$nccl_lib" "$stock_nccl_version"
@@ -185,7 +206,7 @@ run_case() {
         case_lib="$nccl_rs_tma_lib"
         case_version=2.32.3-rs-tma-store
     fi
-    if ! $dry_run && [[ -n "$selected_case_id" && "$suite" != gemm ]] \
+    if ! $dry_run && [[ -n "$selected_case_id" && "$suite" != gemm && "$suite" != comm-gemm ]] \
         && [[ " $* " != *' --no-ag '* || " $* " != *' --no-rs '* ]]; then
         check_nccl_library "$case_lib" "$case_version"
     fi
@@ -197,7 +218,32 @@ run_case() {
         "${common_args[@]}" --case-id "$id" "${case_args[@]}"
 }
 
+run_comm_gemm_pair() {
+    local label="$1" collective="$2"
+    shift 2
+    local -a disabled=()
+    case "$collective" in
+        ag) disabled=(--no-rs) ;;
+        rs) disabled=(--no-ag) ;;
+    esac
+    run_case "$(printf '%02d' "$case_number")" "$label baseline" --gemm --no-ag --no-rs "$@"
+    run_case "$(printf '%02d' "$((case_number + 1))")" "$label influence" --gemm "${disabled[@]+"${disabled[@]}"}" "$@"
+    (( case_number += 2 ))
+}
+
 case "$suite" in
+    comm-gemm)
+        run_case 01 'GEMM baseline' --gemm --no-ag --no-rs
+        case_number=2
+        for (( cta = 1; cta <= ag_ctas; ++cta )); do
+            run_comm_gemm_pair "AG ($cta CTA)" ag --green-ag-ctas "$cta"
+        done
+        for (( cta = 1; cta <= rs_ctas; ++cta )); do
+            run_comm_gemm_pair "RS ($cta CTA)" rs --green-rs-ctas "$cta"
+        done
+        run_comm_gemm_pair "AG ($ag_ctas CTA) + RS ($rs_ctas CTA)" both \
+            --green-ag-ctas "$ag_ctas" --green-rs-ctas "$rs_ctas"
+        ;;
     gemm)
         run_case 01 'AG + RS' --no-gemm
         run_case 02 'GEMM' --gemm --no-ag --no-rs

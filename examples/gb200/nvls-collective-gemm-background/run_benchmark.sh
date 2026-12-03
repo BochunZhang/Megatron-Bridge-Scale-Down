@@ -20,6 +20,8 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --green-ag [SMS]   Reserve SMs for AllGather (bare flag: size from NCCL's CTA model)
   --green-rs [SMS]   Reserve SMs for ReduceScatter (bare flag: size from NCCL's CTA model)
                      GEMM runs keep these reservations even with --no-ag or --no-rs
+  --green-ag-ctas N  Fix AllGather at N CTAs and reserve at least N SMs
+  --green-rs-ctas N  Fix ReduceScatter at N CTAs and reserve at least N SMs
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
@@ -95,15 +97,19 @@ while (( $# )); do
         --copy-engine) copy_engine=true; shift ;;
         --tma-ag) tma_ag=true; shift ;;
         --tma-rs) tma_rs=true; shift ;;
-        --green-ag|--green-rs)
+        --green-ag|--green-rs|--green-ag-ctas|--green-rs-ctas)
             green_option="$1"
             green_count=auto
-            if [[ -n "${2:-}" && "$2" != --* && "$2" != -h ]]; then
+            if [[ "$green_option" == *-ctas ]]; then
+                [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "$green_option needs a positive CTA count"
+                green_count="${2}cta"
+                shift
+            elif [[ -n "${2:-}" && "$2" != --* && "$2" != -h ]]; then
                 green_count="$2"
                 [[ "$green_count" =~ ^(0|[1-9][0-9]*)$ ]] || die "$green_option needs a nonnegative SM count"
                 shift
             fi
-            if [[ "$green_option" == --green-ag ]]; then
+            if [[ "$green_option" == --green-ag* ]]; then
                 green_ag="$green_count"
             else
                 green_rs="$green_count"
@@ -300,11 +306,14 @@ modes=(no-gemm gemm)
 add_green_partition() {
     local op="$1" sms="$2"
     [[ "$sms" != 0 ]] || return 0
-    green_args+=("--green-$op")
     if [[ "$sms" == auto ]]; then
+        green_args+=("--green-$op")
         green_tag+="-green-$op-auto"
+    elif [[ "$sms" == *cta ]]; then
+        green_args+=("--green-$op-ctas" "${sms%cta}")
+        green_tag+="-green-$op$sms"
     else
-        green_args+=("$sms")
+        green_args+=("--green-$op" "$sms")
         green_tag+="-green-$op${sms}sm"
     fi
 }

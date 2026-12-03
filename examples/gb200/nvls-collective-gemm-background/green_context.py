@@ -23,17 +23,18 @@ def create_green_streams(
 
     Each entry in reserved_sms gets its own partition, including idle reserves
     without a stream. An explicit count must fit exactly. An automatic entry
-    starts at its NCCL CTA count and uses the smallest supported partition.
+    starts at its modeled NCCL CTA count. A negative count carries a fixed CTA
+    budget. Both CTA forms use the smallest supported partition that fits.
     Other operations share the remaining SMs on separate streams.
     """
-    # Negative counts request automatic sizing in the CUDA helper.
+    # Negative counts request CTA-sized partitions in the CUDA helper.
     partitions = {name: sms if sms is not None else -auto_ctas[name] for name, sms in reserved_sms.items()}
     if priorities.keys() - reserved_sms.keys():
         partitions["remaining"] = 0
     total_sms = torch.cuda.get_device_properties(device).multi_processor_count
     remaining_sms = total_sms - sum(abs(sms) for sms in partitions.values())
     if remaining_sms < 0 or (remaining_sms == 0 and "remaining" in partitions):
-        raise ValueError(f"SM partitions {reserved_sms} (automatic CTAs {auto_ctas}) do not fit on {total_sms} SMs")
+        raise ValueError(f"Partition requests {reserved_sms} (auto CTAs {auto_ctas}) do not fit on {total_sms} SMs")
 
     driver = ctypes.CDLL("libcuda.so.1")
     driver.cuGetErrorString.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
@@ -94,7 +95,7 @@ def create_green_streams(
             actual_sms,
             ctypes.byref(relaxed_coscheduling),
         ),
-        f"Create green context SM partitions {reserved_sms} on {total_sms} SMs (automatic CTAs {auto_ctas})",
+        f"Create green context partitions {reserved_sms} on {total_sms} SMs (auto CTAs {auto_ctas})",
     )
     return (
         {

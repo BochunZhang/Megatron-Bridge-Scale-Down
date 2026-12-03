@@ -33,6 +33,7 @@ from mbench.gate import LaunchGate  # noqa: E402
 from nvls_collective_benchmark import (  # noqa: E402
     COPY_ENGINE_NVLS_SYNC,
     _calibrate_sleep_cycles_per_ms,
+    launch_ctas,
     nccl_debug_path,
     parse_tuning_line,
 )
@@ -347,7 +348,14 @@ def _uses_rs_tma_store(path: Path | None) -> bool:
         return any(banner in line for line in log)
 
 
-def _validate_nccl_routing(path: Path, *, expected: dict[str, str], shard_bytes: int, start_offset: int = 0) -> None:
+def _validate_nccl_routing(
+    path: Path,
+    *,
+    expected: dict[str, str],
+    shard_bytes: int,
+    start_offset: int = 0,
+    expected_ctas: dict[str, int] | None = None,
+) -> None:
     seen: dict[str, set[tuple[str, int]]] = {func: set() for func in expected}
     tma_ag = expected.get("AllGather") == f"Symmetric/{TMA_AG_KERNEL}"
     with path.open("rb") as log:
@@ -360,6 +368,12 @@ def _validate_nccl_routing(path: Path, *, expected: dict[str, str], shard_bytes:
             if launch is not None and launch[0] in seen:
                 func, implementation, size = launch
                 seen[func].add((implementation, size))
+                if expected_ctas and func in expected_ctas:
+                    actual_ctas = launch_ctas(line)
+                    if actual_ctas != expected_ctas[func]:
+                        raise RuntimeError(
+                            f"Expected {expected_ctas[func]} CTAs for {func} in {path}, got {actual_ctas}"
+                        )
     for func, implementation in expected.items():
         launches = {(implementation, shard_bytes)}
         if seen[func] != launches:
@@ -506,9 +520,14 @@ def _run(
         transport_tag += "tma-rs-"
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
-    green_tag = "".join(
-        f"-green-{name}-auto" if sms is None else f"-green-{name}{sms}sm" for name, sms in green_requests.items()
-    )
+    green_tag = ""
+    for name, sms in green_requests.items():
+        if sms is None:
+            green_tag += f"-green-{name}-auto"
+        elif sms < 0:
+            green_tag += f"-green-{name}{-sms}cta"
+        else:
+            green_tag += f"-green-{name}{sms}sm"
     shape = "x".join(map(str, args.gemm_shape))
     case_name = args.case_name or (
         f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}{payload_tag}{delay_tag}{green_tag}-"
@@ -521,6 +540,8 @@ def _run(
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     green_streams, green_sms, green_partition_sms, green_auto_ctas = {}, {}, {}, {}
+    green_fixed_ctas = {name: -sms for name, sms in green_requests.items() if sms is not None and sms < 0}
+    fixed_comm_ctas = {name: green_fixed_ctas[name] for name in collectives if name in green_fixed_ctas}
     green_label = None
     relaxed_coscheduling = False
     if green_requests:
@@ -553,8 +574,8 @@ def _run(
         log_template = os.environ.get("NCCL_DEBUG_FILE")
         if log_template:
             nccl_log = nccl_debug_path(log_template, hostname=socket.gethostname(), pid=os.getpid())
-        elif args.tma_ag or args.tma_rs:
-            raise RuntimeError("Run the launcher to configure NCCL_DEBUG_FILE for TMA measurements")
+        elif args.tma_ag or args.tma_rs or fixed_comm_ctas:
+            raise RuntimeError("Run the launcher to configure NCCL_DEBUG_FILE for TMA or fixed-CTA measurements")
         nccl = _loaded_nccl()
         library = Path(nccl._name).resolve()
         if args.nccl_lib is not None and library != args.nccl_lib.resolve():
@@ -576,7 +597,7 @@ def _run(
                 priority=high_priority,
                 cleanup=cleanup,
                 stream=green_streams.get(name),
-                cta_count=green_auto_ctas.get(name),
+                cta_count=green_fixed_ctas.get(name, green_auto_ctas.get(name)),
                 relaxed_coscheduling=relaxed_coscheduling,
             )
             for name in collectives
@@ -684,12 +705,19 @@ def _run(
         expected = {}
         if args.copy_engine:
             expected["AllGather"] = COPY_ENGINE_NVLS_SYNC
-        elif args.tma_ag:
+        elif args.tma_ag or "ag" in fixed_comm_ctas:
             expected["AllGather"] = f"Symmetric/{ag_kernel}"
-        if rs_tma_store:
+        if rs_tma_store or "rs" in fixed_comm_ctas:
             expected["ReduceScatter"] = f"Symmetric/{RS_KERNEL}"
         if expected:
-            _validate_nccl_routing(nccl_log, expected=expected, shard_bytes=size_bytes // world)
+            expected_ctas = {
+                func: fixed_comm_ctas[name]
+                for name, func in (("ag", "AllGather"), ("rs", "ReduceScatter"))
+                if name in fixed_comm_ctas
+            }
+            _validate_nccl_routing(
+                nccl_log, expected=expected, shard_bytes=size_bytes // world, expected_ctas=expected_ctas
+            )
     if args.gemm:
         torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
     case_data = {
@@ -736,6 +764,8 @@ def _run(
             green_partition_sms=green_partition_sms,
             green_relaxed_coscheduling=relaxed_coscheduling,
         )
+    if green_fixed_ctas:
+        case_data["green_fixed_ctas"] = data["green_fixed_ctas"] = green_fixed_ctas
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / f"timings.rank{rank:02d}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -812,24 +842,23 @@ def main() -> None:
     parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
     parser.add_argument("--no-ag", dest="ag", action="store_false", help="Skip AllGather")
     parser.add_argument("--no-rs", dest="rs", action="store_false", help="Skip ReduceScatter")
-    parser.add_argument(
-        "--green-ag",
-        type=int,
-        nargs="?",
-        const=None,
-        default=0,
-        metavar="SMS",
-        help="Reserve SMs for AllGather, including with --no-ag in GEMM mode (bare flag: auto)",
-    )
-    parser.add_argument(
-        "--green-rs",
-        type=int,
-        nargs="?",
-        const=None,
-        default=0,
-        metavar="SMS",
-        help="Reserve SMs for ReduceScatter, including with --no-rs in GEMM mode (bare flag: auto)",
-    )
+    for op, operation in (("ag", "AllGather"), ("rs", "ReduceScatter")):
+        partition = parser.add_mutually_exclusive_group()
+        partition.add_argument(
+            f"--green-{op}",
+            type=int,
+            nargs="?",
+            const=None,
+            default=0,
+            metavar="SMS",
+            help=f"Reserve SMs for {operation}, including with --no-{op} in GEMM mode (bare flag: auto)",
+        )
+        partition.add_argument(
+            f"--green-{op}-ctas",
+            type=int,
+            metavar="N",
+            help=f"Fix {operation} at N CTAs and reserve at least N SMs",
+        )
     parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
     parser.add_argument(
         "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
@@ -879,6 +908,12 @@ def main() -> None:
         parser.error("--tma-ag and --copy-engine are mutually exclusive")
     if any(sms is not None and sms < 0 for sms in (args.green_ag, args.green_rs)):
         parser.error("Green context SM counts must be nonnegative")
+    for op, ctas in (("ag", args.green_ag_ctas), ("rs", args.green_rs_ctas)):
+        if ctas is not None:
+            if ctas <= 0:
+                parser.error(f"--green-{op}-ctas must be positive")
+            # Negative requests carry a CTA budget that the CUDA helper rounds to its SM granularity.
+            setattr(args, f"green_{op}", -ctas)
     if args.copy_engine and args.green_ag != 0:
         parser.error("--green-ag needs the AllGather CUDA kernel path")
     if _green_requests(args) and args.green_lib is None:

@@ -189,6 +189,22 @@ def test_nccl_routing_checks_measured_launches_after_ep_bootstrap(benchmark, tmp
 
 
 @pytest.mark.unit
+def test_nccl_routing_checks_fixed_communication_ctas(benchmark, tmp_path):
+    path = tmp_path / "nccl.log"
+    options = {
+        "expected": {"AllGather": "Symmetric/AllGather_STMC"},
+        "shard_bytes": 262144,
+        "expected_ctas": {"AllGather": 3},
+    }
+    log = "NCCL INFO AllGather [Symmetric]: 262144 Bytes -> Kernel AllGather_STMC nchannels 3 nthreads 512 nWorks 1\n"
+    path.write_text(log, encoding="utf-8")
+    benchmark._validate_nccl_routing(path, **options)
+    path.write_text(log.replace("nchannels 3", "nchannels 2"), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Expected 3 CTAs for AllGather"):
+        benchmark._validate_nccl_routing(path, **options)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph):
     spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")
@@ -234,7 +250,7 @@ def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph
     ("script_name", "gpus", "metrics_set"),
     [
         pytest.param(
-            "run_gb200_4gpu_gemm_influnce_on_large_flow.sh",
+            "run_gb200_gemm_influnce_on_large_flow.sh",
             4,
             f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}",
             id="gb200-4gpu",
@@ -250,7 +266,8 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
     suite = EXAMPLE / script_name
     command = ["bash", str(suite), "--dry-run"]
     if log_dir is None:
-        log_root = EXAMPLE.parents[2] / "results" / "gb200" / EXAMPLE.name / suite.stem
+        output_suite = suite.stem.replace("run_gb200_", f"run_gb200_{gpus}gpu_")
+        log_root = EXAMPLE.parents[2] / "results" / "gb200" / EXAMPLE.name / output_suite
     else:
         command.extend(["--log-dir", log_dir])
         log_root = tmp_path / log_dir
@@ -304,12 +321,12 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
 @pytest.mark.parametrize(
     ("script_name", "case_id"),
     [
-        ("run_gb200_4gpu_gemm_influnce_on_large_flow.sh", "13"),
+        ("run_gb200_gemm_influnce_on_large_flow.sh", "13"),
         ("run_hopper_8gpu.sh", "08"),
-        ("run_gb200_4gpu_tma_influnce_on_large_flow.sh", "09"),
-        ("run_gb200_4gpu_tma_rs_store_influnce_on_large_flow.sh", "05"),
+        ("run_gb200_tma_influnce_on_large_flow.sh", "09"),
+        ("run_gb200_tma_rs_store_influnce_on_large_flow.sh", "05"),
         ("run_hopper_8gpu_tma.sh", "05"),
-        ("run_gb200_4gpu_ce_influnce_on_large_flow.sh", "05"),
+        ("run_gb200_ce_influnce_on_large_flow.sh", "05"),
         ("run_hopper_8gpu_ce.sh", "03"),
     ],
 )
@@ -347,7 +364,7 @@ def test_gb200_large_flow_suites_forward_gpu_count(
 ):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
-    script = EXAMPLE / f"run_gb200_4gpu_{suite}_influnce_on_large_flow.sh"
+    script = EXAMPLE / f"run_gb200_{suite}_influnce_on_large_flow.sh"
     result = subprocess.run(
         ["bash", str(script), gpu_flag, "8", *host_args, "--dry-run", "--case-id", case_id],
         check=True,
@@ -400,8 +417,11 @@ def test_transport_suites_pair_cases_and_select_nccl_build(
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     for name in ("NCCL_LIB", "LD_PRELOAD"):
         monkeypatch.delenv(name, raising=False)
-    script_suffix = "_influnce_on_large_flow" if platform == "gb200" else ""
-    script = EXAMPLE / f"run_{platform}_{gpus}gpu_{suite}{script_suffix}.sh"
+    script_name = (
+        f"run_gb200_{suite}_influnce_on_large_flow" if platform == "gb200" else f"run_hopper_{gpus}gpu_{suite}"
+    )
+    script = EXAMPLE / f"{script_name}.sh"
+    output_suite = script.stem.replace("run_gb200_", f"run_gb200_{gpus}gpu_")
     result = subprocess.run([str(script), "--dry-run"], cwd=tmp_path, check=True, capture_output=True, text=True)
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
@@ -426,7 +446,7 @@ def test_transport_suites_pair_cases_and_select_nccl_build(
         assert f"--gpu-metrics-set={metrics}" in launch
         assert launch[launch.index("--size-mib") + 1] == "1024"
         case_dir = Path(launch[launch.index("--output-dir") + 1])
-        assert case_dir.parent.name == script.stem
+        assert case_dir.parent.name == output_suite
         assert case_dir.name.startswith(f"{number:02d}-")
         if number == 1:
             assert "--nccl-lib" not in launch
@@ -435,6 +455,60 @@ def test_transport_suites_pair_cases_and_select_nccl_build(
         library = EXAMPLE.parents[2] / f"nccl/nccl-{version}/{build}/lib/libnccl.so.2"
         assert f"LD_PRELOAD={library}" in launch
         assert launch[launch.index("--nccl-lib") + 1] == str(library)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("platform", "gpus", "ag_cap", "rs_cap"),
+    [
+        pytest.param("gb200", 4, 4, 6, id="gb200-4-default"),
+        pytest.param("gb200", 8, 2, 4, id="gb200-8"),
+        pytest.param("gb200", 16, 1, 2, id="gb200-16"),
+        pytest.param("gb200", 32, 1, 1, id="gb200-32"),
+        pytest.param("gb200", 64, 1, 1, id="gb200-64"),
+        pytest.param("hopper", 8, 2, 2, id="h20-8"),
+    ],
+)
+def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_path, platform, gpus, ag_cap, rs_cap):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    script_prefix = "run_gb200" if platform == "gb200" else "run_hopper_8gpu"
+    script = EXAMPLE / f"{script_prefix}_comm_influnce_on_gemm.sh"
+    gpu_args = ["--gpus", str(gpus)] if platform == "gb200" and gpus != 4 else []
+    log_root = tmp_path / "bench logs"
+    output = subprocess.check_output([str(script), "--dry-run", "--log-dir", str(log_root), *gpu_args], text=True)
+    commands = [shlex.split(line) for line in output.splitlines()]
+    launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    partitions = [(ag, 0) for ag in range(1, ag_cap + 1)]
+    partitions.extend((0, rs) for rs in range(1, rs_cap + 1))
+    partitions.append((ag_cap, rs_cap))
+    case_ids = [f"{i:02d}" for i in range(1, 2 * len(partitions) + 2)]
+    assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == case_ids
+    assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(case_ids) if platform == "gb200" else 0)
+    metrics = "gh100" if platform == "hopper" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
+    for case_id, launch in zip(case_ids, launches, strict=True):
+        assert "--gemm" in launch
+        assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
+        assert f"--gpu-metrics-set={metrics}" in launch
+        assert launch[launch.index("--gpus") + 1] == str(gpus)
+        assert launch[launch.index("--size-mib") + 1] == "1024"
+        case_dir = Path(launch[launch.index("--output-dir") + 1])
+        assert case_dir.parent == log_root
+        assert case_dir.name.startswith(f"{case_id}-")
+    baseline = launches[0]
+    disabled = {"--no-ag", "--no-rs"}
+    assert disabled.issubset(baseline)
+    assert {"--green-ag-ctas", "--green-rs-ctas", "--green-lib"}.isdisjoint(baseline)
+    for (ag, rs), idle, active in zip(partitions, launches[1::2], launches[2::2], strict=True):
+        assert disabled.issubset(idle)
+        assert ("--no-ag" in active) == (ag == 0)
+        assert ("--no-rs" in active) == (rs == 0)
+        for launch in (idle, active):
+            assert "--green-lib" in launch
+            for flag, count in (("--green-ag-ctas", ag), ("--green-rs-ctas", rs)):
+                assert (flag in launch) == (count > 0)
+                if count:
+                    assert launch[launch.index(flag) + 1] == str(count)
+    assert not log_root.exists()
 
 
 @pytest.mark.unit
