@@ -5,4 +5,5 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec "$script_dir/run_large_flow_suite.sh" "${BASH_SOURCE[0]##*/}" Hopper 8 gh100 comm-gemm "$@"
+exec "$script_dir/run_large_flow_suite.sh" "${BASH_SOURCE[0]##*/}" Hopper 8 \
+    "file:$script_dir/hopper-hbm-nvlink.config" comm-gemm "$@"

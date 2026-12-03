@@ -563,13 +563,24 @@ def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_
     case_ids = [f"{i:02d}" for i in range(1, 2 * len(partitions) + 2)]
     assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == case_ids
     assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(case_ids) if platform == "gb200" else 0)
-    metrics = "gh100" if platform == "hopper" else f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}"
+    hopper = platform == "hopper"
+    metrics_file = "hopper-hbm-nvlink.config" if hopper else "gb200-hbm-nvlink.config"
+    assert (EXAMPLE / metrics_file).is_file()
+    frequency_hz = "2000" if hopper else "20000"
+    benchmark_defaults = {
+        "--size-mib": "8192" if hopper else "1024",
+        "--gemm-count": "10" if hopper else "20",
+        "--rounds": "3" if hopper else "10",
+        "--frequency-hz": frequency_hz,
+    }
     for case_id, launch in zip(case_ids, launches, strict=True):
         assert "--gemm" in launch
         assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
-        assert f"--gpu-metrics-set={metrics}" in launch
+        assert f"--gpu-metrics-set=file:{EXAMPLE / metrics_file}" in launch
+        assert f"--gpu-metrics-frequency={frequency_hz}" in launch
         assert launch[launch.index("--gpus") + 1] == str(gpus)
-        assert launch[launch.index("--size-mib") + 1] == "1024"
+        for flag, value in benchmark_defaults.items():
+            assert launch[launch.index(flag) + 1] == value
         case_dir = Path(launch[launch.index("--output-dir") + 1])
         assert case_dir.parent == log_root
         assert case_dir.name.startswith(f"{case_id}-")

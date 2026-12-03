@@ -32,8 +32,8 @@ usage() {
         printf 'Run the %s %s large-flow cases on %s %s GPUs on one host by default.\n' \
             "$((last_case - first_case + 1))" "$suite" "$default_gpus" "$platform"
     fi
-    cat <<'USAGE'
-The default collective payload is 1024 MiB per rank.
+    cat <<USAGE
+The default collective payload is $default_size_mib MiB per rank.
 Case directories and report names start with the two-digit case number.
 The default output directory uses the launcher name with the configured GPU count.
 
@@ -81,12 +81,18 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 gpus="$default_gpus"
 nnodes=1
-common_args=(--size-mib 1024 --metrics-set "$metrics_set")
+default_size_mib=1024
+common_args=(--metrics-set "$metrics_set")
 build_dir=build
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
     common_args+=(--skip-clock-reset)
+    if [[ "$suite" == comm-gemm ]]; then
+        default_size_mib=8192
+        common_args+=(--gemm-count 10 --rounds 3 --sample-khz 2)
+    fi
 fi
+common_args+=(--size-mib "$default_size_mib")
 nccl_lib="${NCCL_LIB:-}"
 nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
 selected_case_id=
@@ -137,7 +143,7 @@ while (( $# )); do
     esac
 done
 if [[ "$suite" == comm-gemm ]]; then
-    # CTA budgets from the 1024 MiB Green Context configuration in README.md.
+    # Use the suite CTA caps documented in README.md.
     case "$platform:$gpus" in
         GB200:4)  ag_ctas=4; rs_ctas=6 ;;
         GB200:8)  ag_ctas=2; rs_ctas=4 ;;
