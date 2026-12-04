@@ -22,13 +22,13 @@ bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_rmsnorm_influen
 # 在相同 Green Context SM 配额下比较纯 RMSNorm 与通信并跑
 bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_comm_influence_on_rmsnorm.sh --dry-run
 
-# 扫描 AG pause 对 TP4 GEMM 的影响
-bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_comm_with_pause_influence_on_tp4_gemm.sh --dry-run
+# 扫描 AG pause 对 RMSNorm 的影响
+bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_comm_with_pause_influence_on_rmsnorm.sh --dry-run
 ```
 
-RMSNorm 通信影响套件默认 4 卡，共 23 组，每项通信每卡 4096 MiB，每轮执行 10 次 RMSNorm。第 22 / 23 组在相同 SM 配额下分别测纯 RMSNorm 和 AG + RS + RMSNorm。
+两个通信影响入口默认 4 卡，每项通信每卡 4096 MiB。每个 case 采集 10 轮，每轮执行 32 次 RMSNorm。用 `--rmsnorm-count N` 调整每轮次数，用 `--rounds N` 调整计时轮数。无 pause 套件共 23 组，第 22 / 23 组在相同 SM 配额下分别测纯 RMSNorm 和 AG + RS + RMSNorm。
 
-TP4 GEMM 入口复用 [GEMM pause 扫描](../nvls-collective-gemm-background/README.md)，每卡形状固定为 `M,N,K = 4096,2048,7168`，结果写入 `results/gb200/nvls-collective-gemm-background/`。去掉 `--dry-run` 开始采集，两个入口均可用 `--case-id NN` 单独运行一组。
+带 pause 的套件默认 4 卡共 37 组，包含 AG + RS + RMSNorm、AG + RMSNorm 和各自配对的纯 RMSNorm。它沿用 GEMM pause 套件的编号、pause 值和 Green Context 配额，默认使用 CUDA Graph 与 `2.32.3-cta-pause`。两套结果都写入 RMSNorm 的结果目录。去掉 `--dry-run` 开始采集，可用 `--case-id NN` 单独运行一组。 [Pause 用例表](../nvls-collective-gemm-background/README.md#ag-pause-下通信对-gemm-的影响)
 
 ## 结果
 

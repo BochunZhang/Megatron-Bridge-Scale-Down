@@ -12,6 +12,7 @@ shift 4
 suite=gemm
 compute_name=gemm
 compute_label=GEMM
+comm_compute_count=10
 benchmark_args=()
 fixed_gemm_shape=
 case "${1:-}" in
@@ -21,10 +22,14 @@ case "${1:-}" in
         fixed_gemm_shape=4096,2048,7168
         shift
         ;;
-    rmsnorm|comm-rmsnorm)
-        if [[ "$1" == comm-rmsnorm ]]; then suite=comm-gemm; fi
+    rmsnorm|comm-rmsnorm|comm-pause-rmsnorm)
+        case "$1" in
+            comm-rmsnorm) suite=comm-gemm ;;
+            comm-pause-rmsnorm) suite=comm-pause-gemm ;;
+        esac
         compute_name=rmsnorm
         compute_label=RMSNorm
+        comm_compute_count=32
         benchmark_args=(--rmsnorm-workload)
         shift
         ;;
@@ -42,7 +47,8 @@ esac
 
 usage() {
     if [[ "$suite" == comm-pause-gemm ]]; then
-        printf 'Sweep the AllGather pause with AG + RS + GEMM and AG + GEMM on GB200 (default: %s GPUs).\n' "$default_gpus"
+        printf 'Sweep the AllGather pause with AG + RS + %s and AG + %s on GB200 (default: %s GPUs).\n' \
+            "$compute_label" "$compute_label" "$default_gpus"
     elif [[ "$suite" == comm-gemm ]]; then
         printf 'Run matched Green Context %s cases on %s, defaulting to %s GPUs on one host.\n' \
             "$compute_label" "$platform" "$default_gpus"
@@ -56,8 +62,8 @@ usage() {
 The default collective payload is $default_size_mib MiB per rank.
 USAGE
     if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
-        printf 'This sweep defaults to 10 %s calls per round and allows up to %s MiB per collective per rank.\n' \
-            "$compute_label" "$max_comm_size_mib"
+        printf 'This sweep defaults to %s %s calls per round and allows up to %s MiB per collective per rank.\n' \
+            "$comm_compute_count" "$compute_label" "$max_comm_size_mib"
     fi
     cat <<USAGE
 Case directories and report names start with the two-digit case number.
@@ -126,7 +132,7 @@ fi
 build_dir=build
 if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
     default_size_mib=4096
-    common_args+=("--$compute_name-count" 10)
+    common_args+=("--$compute_name-count" "$comm_compute_count")
 fi
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
@@ -342,13 +348,13 @@ run_comm_pause_group() {
         disabled=(--no-rs)
     fi
     if "$include_baseline"; then
-        run_case "$(printf '%02d' "$case_number")" "GEMM baseline ($reserved_label reserved)" \
-            --gemm --no-ag --no-rs "${partitions[@]}"
+        run_case "$(printf '%02d' "$case_number")" "$compute_label baseline ($reserved_label reserved)" \
+            "--$compute_name" --no-ag --no-rs "${partitions[@]}"
         (( case_number += 1 ))
     fi
     for cycles; do
-        run_case "$(printf '%02d' "$case_number")" "$collective_label + GEMM, AG pause $cycles cycles" \
-            --gemm "${disabled[@]+"${disabled[@]}"}" "${partitions[@]}" --ag-pause-cycles "$cycles"
+        run_case "$(printf '%02d' "$case_number")" "$collective_label + $compute_label, AG pause $cycles cycles" \
+            "--$compute_name" "${disabled[@]+"${disabled[@]}"}" "${partitions[@]}" --ag-pause-cycles "$cycles"
         (( case_number += 1 ))
     done
 }
