@@ -29,7 +29,7 @@ case "${1:-}" in
         esac
         compute_name=rmsnorm
         compute_label=RMSNorm
-        comm_compute_count=32
+        comm_compute_count=512
         benchmark_args=(--rmsnorm-workload)
         shift
         ;;
