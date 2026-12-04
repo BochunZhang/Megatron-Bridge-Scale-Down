@@ -107,7 +107,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_g
 
 ### AG pause 下通信对 GEMM 的影响
 
-`run_gb200_comm_with_pause_influnce_on_gemm.sh` 复用联合用例的 AG、RS 和 GEMM 工作负载与 SM 分区。默认 CUDA Graph、每项通信每卡 4096 MiB、每轮 10 次 GEMM。每个 CTA 配置先跑同 SM 配额的纯 GEMM，再用同一份 NCCL 库扫描 AG pause，包含 0 cycles 的并跑对照。可用 `--no-cuda-graph` 采集 eager 对照。
+`run_gb200_comm_with_pause_influnce_on_gemm.sh` 扫描 AG + RS + GEMM 和 AG + GEMM 两种负载。默认 CUDA Graph、每项通信每卡 4096 MiB、每轮 10 次 GEMM。每个 CTA 配置先跑同 SM 配额的纯 GEMM，再用同一份 NCCL 库扫描 AG pause，包含 0 cycles 的并跑对照。AG + GEMM 组关闭 RS，对照和并跑都只为 AG 预留 SM。可用 `--no-cuda-graph` 采集 eager 对照。
 
 ```bash
 bash install/install-nccl-2.32.3-cta.sh --with-pause
@@ -127,7 +127,33 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_with_pause_in
 
 选点参考 1024 MiB 的静态扫描。相对 0 cycles 的并跑 AG，低损失档在历史数据中保留约 98%–100% 带宽。5120 cycles 用相邻实测点的 AG kernel 时长线性插值，估计保留约 47%–49%。32 和 64 卡的末档实测保留约 52% 和 51%。新用例的载荷和执行模式有变化，各档的实际平衡点及带宽保留率以本次采集为准。 [历史扫参数据](../../../documents/gb200/figures/03-pause-cycle/pause_sweep_summary.csv)
 
-4 和 8 卡额外跑 `1 CTA AG + 1 CTA RS`，各自用独立的 Green Context，每个通信分区预留 2 个物理 SM。该组扫 `0,256,1024,1536,2048,4096`，用于定位低 CTA 配额下的变化。主组编号 `01`–`07`，额外组编号 `08`–`14`，每组的首个用例是纯 GEMM 对照。
+4 和 8 卡为两种负载各加一组 1 CTA 扫描，启用的通信各用一个 Green Context，每个通信分区预留 2 个物理 SM。两组都扫 `0,256,1024,1536,2048,4096`，用于定位低 CTA 配额下的变化。每组的首个用例是纯 GEMM 对照，后六个用例按该组的 pause 顺序执行。
+
+| GPU 数 | AG + RS + GEMM 主组 | AG + RS + GEMM 1 CTA 组 | AG + GEMM 主组 | AG + GEMM 1 CTA 组 |
+| --- | --- | --- | --- | --- |
+| 4 或 8 | `01`–`07` | `08`–`14` | `15`–`21` | `22`–`28` |
+| 16、32 或 64 | `01`–`07` | — | `08`–`14` | — |
+
+例如，默认 4 卡的 `17` 是 AG 4 CTA 与 GEMM 并跑，AG pause 为 1024 cycles。
+
+在每项通信每卡 4096 MiB 的全尺寸 GEMM 联合组实测中，已测档位里 4 卡在 3072 cycles、32 卡在 6144 cycles 的通信尾部最短。下表在原编号后追加 AG 开始限速和 AG/RS 完成时间交叉附近的测点。新增 case 复用上表对应组的纯 GEMM 和 0 cycles 对照。
+
+| GPU 数 | AG + RS + GEMM 主组 | AG + RS + GEMM 1 CTA 组 | AG + GEMM 主组 | AG + GEMM 1 CTA 组 |
+| --- | --- | --- | --- | --- |
+| 4 | `29`–`32` 对应 `1536,2048,2816,2944` | `33` 对应 `1280` | `34`–`36` 对应 `1536,1792,2048` | `37` 对应 `1280` |
+| 8 | `29` 对应 `2048` | — | `30` 对应 `2048` | — |
+| 16 | `15` 对应 `2048` | — | `16` 对应 `2048` | — |
+| 32 | `15`–`17` 对应 `5120,6400,6656` | — | `18` 对应 `5120` | — |
+| 64 | `15`–`16` 对应 `11264,12288` | — | `17`–`18` 对应 `11264,12288` | — |
+
+TP=4 入口沿用上述 case 编号、通信规模、SM 配额和 pause 值，每卡 BF16 GEMM 固定为 `M,N,K = 4096,2048,7168`。结果默认保存到 `run_gb200_<卡数>gpu_comm_with_pause_influence_on_tp4_gemm/`。在仓库根目录执行，采集时去掉 `--dry-run`。
+
+```bash
+bash "$PWD/examples/gb200/nvls-collective-gemm-background/run_gb200_comm_with_pause_influence_on_tp4_gemm.sh" \
+    --case-id 35 --dry-run
+```
+
+默认 4 卡的 AG 4 CTA + TP=4 GEMM 低 pause 扫描可依次运行 `15 16 17 34 35 36 18`，覆盖纯 GEMM 对照和 `0,1024,1536,1792,2048,2560` cycles。
 
 新入口在单机和多机上都按 `<用例>/nodeN/` 保存。用 `simplify.py` 复制共用结果路径下的 `node0`，保留用例目录层级，并在源目录旁生成 `-simplify` 目录供下载。
 

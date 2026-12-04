@@ -13,9 +13,16 @@ suite=gemm
 compute_name=gemm
 compute_label=GEMM
 benchmark_args=()
+fixed_gemm_shape=
 case "${1:-}" in
     comm-gemm|comm-pause-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
-    rmsnorm)
+    comm-gemm-tp4|comm-pause-gemm-tp4)
+        suite="${1%-tp4}"
+        fixed_gemm_shape=4096,2048,7168
+        shift
+        ;;
+    rmsnorm|comm-rmsnorm)
+        if [[ "$1" == comm-rmsnorm ]]; then suite=comm-gemm; fi
         compute_name=rmsnorm
         compute_label=RMSNorm
         benchmark_args=(--rmsnorm-workload)
@@ -35,10 +42,10 @@ esac
 
 usage() {
     if [[ "$suite" == comm-pause-gemm ]]; then
-        printf 'Sweep the AllGather pause in matched AG + RS + GEMM cases on GB200 (default: %s GPUs).\n' "$default_gpus"
+        printf 'Sweep the AllGather pause with AG + RS + GEMM and AG + GEMM on GB200 (default: %s GPUs).\n' "$default_gpus"
     elif [[ "$suite" == comm-gemm ]]; then
-        printf 'Run matched Green Context GEMM cases on %s, defaulting to %s GPUs on one host.\n' \
-            "$platform" "$default_gpus"
+        printf 'Run matched Green Context %s cases on %s, defaulting to %s GPUs on one host.\n' \
+            "$compute_label" "$platform" "$default_gpus"
     else
         local suite_label="$suite"
         if [[ "$suite" == gemm ]]; then suite_label="$compute_label"; fi
@@ -49,8 +56,8 @@ usage() {
 The default collective payload is $default_size_mib MiB per rank.
 USAGE
     if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
-        printf 'This sweep defaults to 10 GEMMs per round and allows up to %s MiB per collective per rank.\n' \
-            "$max_comm_size_mib"
+        printf 'This sweep defaults to 10 %s calls per round and allows up to %s MiB per collective per rank.\n' \
+            "$compute_label" "$max_comm_size_mib"
     fi
     cat <<USAGE
 Case directories and report names start with the two-digit case number.
@@ -81,7 +88,9 @@ USAGE
   --dry-run           Show the commands without running the benchmark
   -h, --help
 USAGE
-    if [[ "$compute_name" == gemm ]]; then
+    if [[ -n "$fixed_gemm_shape" ]]; then
+        printf 'This launcher fixes the GEMM shape at %s (M,N,K).\n' "$fixed_gemm_shape"
+    elif [[ "$compute_name" == gemm ]]; then
         printf '  --gemm-shape M,N,K  BF16 GEMM shape\n'
     fi
     case "$suite" in
@@ -106,10 +115,18 @@ nnodes=1
 default_size_mib=1024
 max_comm_size_mib=8192
 common_args=(--metrics-set "$metrics_set")
+if [[ -n "$fixed_gemm_shape" ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            --gemm-shape|--gemm-shape=*) die "The TP4 GEMM shape is fixed at $fixed_gemm_shape (M,N,K)." ;;
+        esac
+    done
+    common_args+=(--gemm-shape "$fixed_gemm_shape")
+fi
 build_dir=build
 if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
     default_size_mib=4096
-    common_args+=(--gemm-count 10)
+    common_args+=("--$compute_name-count" 10)
 fi
 if [[ "$platform" == Hopper ]]; then
     build_dir=build-sm_90
@@ -191,7 +208,7 @@ if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
         GB200:16) ag_ctas=1; rs_ctas=2 ;;
         GB200:32|GB200:64) ag_ctas=1; rs_ctas=1 ;;
         Hopper:8) ag_ctas=2; rs_ctas=2 ;;
-        *) die "the GB200 GEMM interference sweep supports 4, 8, 16, 32, or 64 GPUs" ;;
+        *) die "the GB200 $compute_label interference sweep supports 4, 8, 16, 32, or 64 GPUs" ;;
     esac
     last_case=$((1 + 2 * (ag_ctas + rs_ctas + 1)))
 fi
@@ -203,11 +220,23 @@ if [[ "$suite" == comm-pause-gemm ]]; then
         32)     pauses=(0 4096 6144 7168 8192 10240) ;;
         64)     pauses=(0 8192 14336 16384 18432 22528) ;;
     esac
+    # Refine the AG/RS crossover and the onset of AG throttling separately.
+    case "$gpus" in
+        4)  joint_fine_pauses=(1536 2048 2816 2944); ag_fine_pauses=(1536 1792 2048) ;;
+        8|16) joint_fine_pauses=(2048); ag_fine_pauses=(2048) ;;
+        32) joint_fine_pauses=(5120 6400 6656); ag_fine_pauses=(5120) ;;
+        64) joint_fine_pauses=(11264 12288); ag_fine_pauses=(11264 12288) ;;
+    esac
     last_case=$((1 + ${#pauses[@]}))
     if [[ "$gpus" == 4 || "$gpus" == 8 ]]; then
         # Seed the lower-throughput 1-CTA sweep without assuming stock-count balance points transfer.
         one_cta_pauses=(0 256 1024 1536 2048 4096)
         last_case=$((last_case + 1 + ${#one_cta_pauses[@]}))
+    fi
+    last_case=$((2 * last_case + ${#joint_fine_pauses[@]} + ${#ag_fine_pauses[@]}))
+    if [[ "$gpus" == 4 ]]; then
+        one_cta_fine_pauses=(1280)
+        last_case=$((last_case + 2 * ${#one_cta_fine_pauses[@]}))
     fi
     common_args+=(--node-dir)
     if $pause_cuda_graph; then common_args+=(--cuda-graph); fi
@@ -286,7 +315,7 @@ run_case() {
         "${common_args[@]}" --case-id "$id" "${case_args[@]}"
 }
 
-run_comm_gemm_pair() {
+run_comm_pair() {
     local label="$1" collective="$2"
     shift 2
     local -a disabled=()
@@ -294,21 +323,32 @@ run_comm_gemm_pair() {
         ag) disabled=(--no-rs) ;;
         rs) disabled=(--no-ag) ;;
     esac
-    run_case "$(printf '%02d' "$case_number")" "$label baseline" --gemm --no-ag --no-rs "$@"
-    run_case "$(printf '%02d' "$((case_number + 1))")" "$label influence" --gemm "${disabled[@]+"${disabled[@]}"}" "$@"
+    run_case "$(printf '%02d' "$case_number")" "$label baseline" "--$compute_name" --no-ag --no-rs "$@"
+    run_case "$(printf '%02d' "$((case_number + 1))")" "$label influence" "--$compute_name" \
+        "${disabled[@]+"${disabled[@]}"}" "$@"
     (( case_number += 2 ))
 }
 
 run_comm_pause_group() {
-    local ag="$1" rs="$2" cycles
-    shift 2
-    local -a partitions=(--green-ag-ctas "$ag" --green-rs-ctas "$rs")
-    run_case "$(printf '%02d' "$case_number")" "GEMM baseline ($ag AG CTA, $rs RS CTA reserved)" \
-        --gemm --no-ag --no-rs "${partitions[@]}"
-    (( case_number += 1 ))
+    local ag="$1" rs="$2" include_baseline="$3" cycles
+    shift 3
+    local collective_label="AG ($ag CTA)" reserved_label="$ag AG CTA"
+    local -a partitions=(--green-ag-ctas "$ag") disabled=()
+    if (( rs > 0 )); then
+        partitions+=(--green-rs-ctas "$rs")
+        collective_label+=" + RS ($rs CTA)"
+        reserved_label+=", $rs RS CTA"
+    else
+        disabled=(--no-rs)
+    fi
+    if "$include_baseline"; then
+        run_case "$(printf '%02d' "$case_number")" "GEMM baseline ($reserved_label reserved)" \
+            --gemm --no-ag --no-rs "${partitions[@]}"
+        (( case_number += 1 ))
+    fi
     for cycles; do
-        run_case "$(printf '%02d' "$case_number")" "AG ($ag CTA) + RS ($rs CTA) + GEMM, AG pause $cycles cycles" \
-            --gemm "${partitions[@]}" --ag-pause-cycles "$cycles"
+        run_case "$(printf '%02d' "$case_number")" "$collective_label + GEMM, AG pause $cycles cycles" \
+            --gemm "${disabled[@]+"${disabled[@]}"}" "${partitions[@]}" --ag-pause-cycles "$cycles"
         (( case_number += 1 ))
     done
 }
@@ -316,21 +356,34 @@ run_comm_pause_group() {
 case "$suite" in
     comm-pause-gemm)
         case_number=1
-        run_comm_pause_group "$ag_ctas" "$rs_ctas" "${pauses[@]}"
+        run_comm_pause_group "$ag_ctas" "$rs_ctas" true "${pauses[@]}"
         if [[ "$gpus" == 4 || "$gpus" == 8 ]]; then
-            run_comm_pause_group 1 1 "${one_cta_pauses[@]}"
+            run_comm_pause_group 1 1 true "${one_cta_pauses[@]}"
+        fi
+        run_comm_pause_group "$ag_ctas" 0 true "${pauses[@]}"
+        if [[ "$gpus" == 4 || "$gpus" == 8 ]]; then
+            run_comm_pause_group 1 0 true "${one_cta_pauses[@]}"
+        fi
+        # Append new points so previously collected case IDs can still be reproduced.
+        run_comm_pause_group "$ag_ctas" "$rs_ctas" false "${joint_fine_pauses[@]}"
+        if [[ "$gpus" == 4 ]]; then
+            run_comm_pause_group 1 1 false "${one_cta_fine_pauses[@]}"
+        fi
+        run_comm_pause_group "$ag_ctas" 0 false "${ag_fine_pauses[@]}"
+        if [[ "$gpus" == 4 ]]; then
+            run_comm_pause_group 1 0 false "${one_cta_fine_pauses[@]}"
         fi
         ;;
     comm-gemm)
-        run_case 01 'GEMM baseline' --gemm --no-ag --no-rs
+        run_case 01 "$compute_label baseline" "--$compute_name" --no-ag --no-rs
         case_number=2
         for (( cta = 1; cta <= ag_ctas; ++cta )); do
-            run_comm_gemm_pair "AG ($cta CTA)" ag --green-ag-ctas "$cta"
+            run_comm_pair "AG ($cta CTA)" ag --green-ag-ctas "$cta"
         done
         for (( cta = 1; cta <= rs_ctas; ++cta )); do
-            run_comm_gemm_pair "RS ($cta CTA)" rs --green-rs-ctas "$cta"
+            run_comm_pair "RS ($cta CTA)" rs --green-rs-ctas "$cta"
         done
-        run_comm_gemm_pair "AG ($ag_ctas CTA) + RS ($rs_ctas CTA)" both \
+        run_comm_pair "AG ($ag_ctas CTA) + RS ($rs_ctas CTA)" both \
             --green-ag-ctas "$ag_ctas" --green-rs-ctas "$rs_ctas"
         ;;
     gemm)

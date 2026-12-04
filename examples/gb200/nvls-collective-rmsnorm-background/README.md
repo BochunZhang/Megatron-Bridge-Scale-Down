@@ -16,6 +16,20 @@ bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_rmsnorm_influen
 
 `--dry-run` 预览启动命令，`--case-id NN` 选择套件中的单组。第 02 组测纯 RMSNorm，第 03 / 04 组分别测 AG + RS + RMSNorm 的 eager 和 CUDA Graph 路径，第 11 / 12 组使用相同的 Green Context SM 配额对照。套件也包含单项 AG 或 RS 及启动延迟用例。直接使用 `run_benchmark.sh` 时，`--rmsnorm` 或 `--no-rmsnorm` 可单选计算模式，`--no-ag --no-rs` 可单跑 RMSNorm。用 `--rmsnorm-count N` 调整每轮次数，用 `--delay-rmsnorm US` 延迟每轮第一次 RMSNorm 启动。
 
+## 通信影响对照
+
+```bash
+# 在相同 Green Context SM 配额下比较纯 RMSNorm 与通信并跑
+bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_comm_influence_on_rmsnorm.sh --dry-run
+
+# 扫描 AG pause 对 TP4 GEMM 的影响
+bash examples/gb200/nvls-collective-rmsnorm-background/run_gb200_comm_with_pause_influence_on_tp4_gemm.sh --dry-run
+```
+
+RMSNorm 通信影响套件默认 4 卡，共 23 组，每项通信每卡 4096 MiB，每轮执行 10 次 RMSNorm。第 22 / 23 组在相同 SM 配额下分别测纯 RMSNorm 和 AG + RS + RMSNorm。
+
+TP4 GEMM 入口复用 [GEMM pause 扫描](../nvls-collective-gemm-background/README.md)，每卡形状固定为 `M,N,K = 4096,2048,7168`，结果写入 `results/gb200/nvls-collective-gemm-background/`。去掉 `--dry-run` 开始采集，两个入口均可用 `--case-id NN` 单独运行一组。
+
 ## 结果
 
 默认结果位于 `results/gb200/nvls-collective-rmsnorm-background/`，每个 rank 的计时 JSON 包含 `rmsnorm_ms`、`rmsnorm_completion_ms` 和 `rmsnorm_shape`。比较有无通信的 RMSNorm 耗时时，请用 trace 核对实际重叠区间。
