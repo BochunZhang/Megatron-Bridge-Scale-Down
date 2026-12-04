@@ -16,6 +16,7 @@ import pytest
 
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "gb200" / "nvls-collective-gemm-background"
+RMSNORM_EXAMPLE = EXAMPLE.with_name("nvls-collective-rmsnorm-background")
 _SPEC = importlib.util.spec_from_file_location("gb200_nvls_check_devices", EXAMPLE / "check_devices.py")
 assert _SPEC is not None and _SPEC.loader is not None
 check_devices = importlib.util.module_from_spec(_SPEC)
@@ -286,17 +287,23 @@ def test_nccl_routing_checks_fixed_communication_ctas(benchmark, tmp_path):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
-def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph):
+@pytest.mark.parametrize("compute", ["gemm", "rmsnorm"])
+def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph, compute):
     spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")
     assert spec is not None and spec.loader is not None
     analyse = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(analyse)
-    ag = "nvls-gemm-graph/0/0/0" if graph else "nvls-gemm/0/0/ag"
-    rs = ag if graph else "nvls-gemm/0/0/rs"
+    compute_count = int(compute == "rmsnorm")
+    prefix = f"nvls-{compute}"
+    ag = f"{prefix}-graph/0/0/{compute_count}" if graph else f"{prefix}/0/0/ag"
+    rs = ag if graph else f"{prefix}/0/0/rs"
     records = [
         (ag, 10, 20, 1, 0, 1, "ncclSymkDevKernel_AllGather_TmaSTMC", 1, 0, 0, 1),
         (rs, 15, 25, 1, 0, 2, "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16", 1, 0, 0, 1 if graph else 2),
     ]
+    if compute_count:
+        label = ag if graph else f"{prefix}/0/0/rmsnorm/0"
+        records.append((label, 18, 24, 1, 0, 3, "rmsnorm_fwd_tuned_kernel", 1, 0, 0, 1 if graph else 3))
     if graph:
         records = [(*record, 1, node) for node, record in enumerate(records, start=1)]
     monkeypatch.setattr(analyse, "_activity_records", Mock(return_value=records))
@@ -304,50 +311,104 @@ def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph
         db.execute("CREATE TABLE NVTX_EVENTS (text, textId, end)")
         db.execute("CREATE TABLE StringIds (id, value)")
         db.executemany(
-            "INSERT INTO NVTX_EVENTS VALUES (?, NULL, 99)", [(label,) for label in {ag, rs, "nvls-gemm-rs-tma-store"}]
+            "INSERT INTO NVTX_EVENTS VALUES (?, NULL, 99)",
+            [(label,) for label in {f"{prefix}-rs-tma-store", *(record[0] for record in records)}],
         )
-        kernels, graph_count, shard, _, _, rs_tma_store = analyse._kernels(db)
+        kernels, graph_count, shard, _, _, rs_tma_store = analyse._kernels(db, compute=compute)
     assert rs_tma_store
-    assert (graph_count is not None) == graph
+    assert graph_count == (compute_count if graph else None)
     assert analyse._ag_transport(kernels, ag_shard_bytes=shard) == "tma-stmc"
-    rows, _, overlap_errors = analyse._rounds(
+    rows, windows, overlap_errors = analyse._rounds(
         kernels,
         ranks=1,
         rank_offset=0,
         round_count=1,
         payload=1 << 20,
         collectives=("ag", "rs"),
-        gemm_count=0,
+        compute_count=compute_count,
         graph_replay=graph,
         ag_shard_bytes=shard,
+        compute=compute,
     )
     assert rows[0]["rs_overlap_ag_pct"] == 50
+    if compute_count:
+        assert rows[0]["rmsnorm_active_ns"] == 6
+        assert rows[0]["rs_overlap_rmsnorm_pct"] == 60
+        assert windows[0, 0, "ag_rs_rmsnorm"] == [(18, 20)]
     assert not overlap_errors
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("offset, overlap_ns", [(0, 8), (40, 0)], ids=["partial", "serialized"])
+def test_background_gemm_trace_measures_foreground_overlap(monkeypatch, offset, overlap_ns):
+    spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")
+    assert spec is not None and spec.loader is not None
+    analyse = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyse)
+    records = [
+        ("nvls-gemm/0/0/gemm/0", 10, 20, 1, 0, 1, "gemm_kernel", 1, 0, 0, 1),
+        ("nvls-gemm/0/0/gemm/1", 27, 32, 1, 0, 1, "gemm_kernel", 1, 0, 0, 2),
+        ("nvls-gemm/0/0/background_gemm/0", 12 + offset, 16 + offset, 1, 0, 2, "gemm_kernel", 1, 0, 0, 3),
+        ("nvls-gemm/0/0/background_gemm/1", 19 + offset, 30 + offset, 1, 0, 2, "gemm_kernel", 1, 0, 0, 4),
+    ]
+    monkeypatch.setattr(analyse, "_activity_records", Mock(return_value=records))
+    kernels, shard = analyse._eager_kernels(None, [record[0] for record in records], compute="gemm")
+    rows, windows, overlap_errors = analyse._rounds(
+        kernels,
+        ranks=1,
+        rank_offset=0,
+        round_count=1,
+        payload=0,
+        collectives=(),
+        compute_count=2,
+        graph_replay=False,
+        ag_shard_bytes=shard,
+        background_gemm_count=2,
+    )
+    assert not overlap_errors
+    assert rows[0]["gemm_active_ns"] == 15
+    assert rows[0]["background_gemm_active_ns"] == 15
+    assert rows[0]["background_gemm_start_ns"] == 12 + offset
+    assert rows[0]["background_gemm_end_ns"] == 30 + offset
+    assert rows[0]["gemm_overlap_background_gemm_ns"] == overlap_ns
+    assert rows[0]["gemm_overlap_background_gemm_pct"] == pytest.approx(overlap_ns / 15 * 100)
+    assert windows[0, 0, "gemm_background_gemm"] == ([(12, 16), (19, 20), (27, 30)] if overlap_ns else [])
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
-    ("script_name", "gpus", "metrics_set"),
+    ("suite", "gpus", "metrics_set", "compute", "shape"),
     [
         pytest.param(
-            "run_gb200_gemm_influnce_on_large_flow.sh",
+            EXAMPLE / "run_gb200_gemm_influnce_on_large_flow.sh",
             4,
             f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}",
+            "gemm",
+            "4096,8192,7168",
             id="gb200-4gpu",
         ),
-        pytest.param("run_hopper_8gpu.sh", 8, "gh100", id="hopper-8gpu"),
+        pytest.param(
+            RMSNORM_EXAMPLE / "run_gb200_rmsnorm_influence_on_large_flow.sh",
+            4,
+            f"file:{EXAMPLE / 'gb200-hbm-nvlink.config'}",
+            "rmsnorm",
+            None,
+            id="gb200-rmsnorm",
+        ),
+        pytest.param(EXAMPLE / "run_hopper_8gpu.sh", 8, "gh100", "gemm", "4096,8192,7168", id="hopper-8gpu"),
     ],
 )
 @pytest.mark.parametrize("log_dir", [None, "bench logs"], ids=["default-root", "custom-root"])
-def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_name, gpus, metrics_set, log_dir):
+def test_large_flow_suite_writes_numbered_outputs(
+    monkeypatch, tmp_path, suite, gpus, metrics_set, compute, shape, log_dir
+):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
     monkeypatch.setenv("NNODES", "2")
     monkeypatch.setenv("NODE_RANK", "1")
-    suite = EXAMPLE / script_name
     command = ["bash", str(suite), "--dry-run"]
     if log_dir is None:
         output_suite = suite.stem.replace("run_gb200_", f"run_gb200_{gpus}gpu_")
-        log_root = EXAMPLE.parents[2] / "results" / "gb200" / EXAMPLE.name / output_suite
+        log_root = EXAMPLE.parents[2] / "results" / "gb200" / suite.parent.name / output_suite
     else:
         command.extend(["--log-dir", log_dir])
         log_root = tmp_path / log_dir
@@ -355,22 +416,24 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
     result = subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, text=True)
     commands = [shlex.split(line) for line in result.stdout.splitlines()]
     assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == [f"{i:02d}" for i in range(1, 14)]
-    launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    launches = [cmd for cmd in commands if any(Path(arg).name == "benchmark.py" for arg in cmd)]
     assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(launches) if gpus == 4 else 0)
+    enable = f"--{compute}"
+    delay_compute = f"--delay-{compute}"
     expected_cases = [
-        {"--no-gemm"},
-        {"--gemm", "--no-ag", "--no-rs"},
-        {"--gemm"},
-        {"--gemm", "--cuda-graph"},
-        {"--gemm", "--no-rs"},
-        {"--gemm", "--no-rs", "--delay-ag"},
-        {"--gemm", "--no-rs", "--delay-gemm"},
-        {"--gemm", "--no-ag"},
-        {"--gemm", "--no-ag", "--delay-rs"},
-        {"--gemm", "--no-ag", "--delay-gemm"},
-        {"--gemm", "--green-ag", "--green-rs"},
-        {"--gemm", "--no-ag", "--no-rs", "--green-ag", "--green-rs"},
-        {"--gemm", "--delay-gemm"},
+        {f"--no-{compute}"},
+        {enable, "--no-ag", "--no-rs"},
+        {enable},
+        {enable, "--cuda-graph"},
+        {enable, "--no-rs"},
+        {enable, "--no-rs", "--delay-ag"},
+        {enable, "--no-rs", delay_compute},
+        {enable, "--no-ag"},
+        {enable, "--no-ag", "--delay-rs"},
+        {enable, "--no-ag", delay_compute},
+        {enable, "--green-ag", "--green-rs"},
+        {enable, "--no-ag", "--no-rs", "--green-ag", "--green-rs"},
+        {enable, delay_compute},
     ]
     shared_flags = set().union(*expected_cases)
     case_dirs = set()
@@ -379,10 +442,23 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
         assert f"--nproc_per_node={gpus}" in launch and "--standalone" in launch
         assert launch[launch.index("--gpus") + 1] == str(gpus)
         assert f"--gpu-metrics-devices={','.join(map(str, range(gpus)))}" in launch
-        assert f"--gpu-metrics-set={metrics_set}" in launch
+        metric_file = next(
+            value.removeprefix("--gpu-metrics-set=") for value in launch if value.startswith("--gpu-metrics-set=")
+        )
+        if metrics_set.startswith("file:"):
+            assert Path(metric_file.removeprefix("file:")).resolve() == Path(metrics_set.removeprefix("file:"))
+        else:
+            assert metric_file == metrics_set
         assert launch[launch.index("--size-mib") + 1] == "1024"
+        assert launch[launch.index(f"--{compute}-count") + 1] == "20"
+        worker = next(Path(arg) for arg in launch if Path(arg).name == "benchmark.py")
+        assert worker.resolve().parent == suite.parent
+        if shape is None:
+            assert "--gemm-shape" not in launch
+        else:
+            assert launch[launch.index("--gemm-shape") + 1] == shape
         assert ("--green-lib" in launch) == ("--green-ag" in expected)
-        for delay in ("--delay-ag", "--delay-rs", "--delay-gemm"):
+        for delay in ("--delay-ag", "--delay-rs", delay_compute):
             if delay in launch:
                 assert launch[launch.index(delay) + 1] == "10"
         case_dir = Path(launch[launch.index("--output-dir") + 1])
@@ -395,6 +471,45 @@ def test_large_flow_suite_writes_numbered_outputs(monkeypatch, tmp_path, script_
         case_dirs.add(case_dir)
     assert len(case_dirs) == 13
     assert log_root.exists() == log_root_exists
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("options", "case_ids", "background_count"),
+    [
+        pytest.param((), ("01", "02"), "20", id="matched-pair"),
+        pytest.param(("--case-id", "02", "--background-gemm-count", "32"), ("02",), "32", id="single-case"),
+    ],
+)
+def test_tp4_gemm_suite_keeps_the_same_foreground(monkeypatch, tmp_path, options, case_ids, background_count):
+    monkeypatch.setenv("RUN_TIME", "20261201-123456")
+    launcher = EXAMPLE / "run_gb200_gemm_influence_on_tp4_gemm.sh"
+    log_root = tmp_path / "bench logs"
+    result = subprocess.run(
+        ["bash", str(launcher), "--dry-run", "--log-dir", str(log_root), "--gemm-count", "18", *options],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    commands = [shlex.split(line) for line in result.stdout.splitlines()]
+    launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
+    assert tuple(cmd[0] for cmd in commands if cmd and cmd[0].isdigit()) == case_ids
+    for case_id, launch in zip(case_ids, launches, strict=True):
+        assert {"--gemm", "--no-ag", "--no-rs"}.issubset(launch)
+        assert "--cuda-graph" not in launch
+        assert launch[launch.index("--gemm-shape") + 1] == "4096,2048,7168"
+        assert launch[launch.index("--gemm-count") + 1] == "18"
+        output_dir = Path(launch[launch.index("--output-dir") + 1])
+        assert output_dir.parent == log_root
+        assert output_dir.name.startswith(f"{case_id}-gemm-only-gemms18-")
+        if case_id == "01":
+            assert "--background-gemm-count" not in launch
+            assert "full-background-gemms" not in output_dir.name
+        else:
+            assert launch[launch.index("--background-gemm-count") + 1] == background_count
+            assert f"-full-background-gemms{background_count}-" in output_dir.name
+    assert not log_root.exists()
 
 
 @pytest.mark.unit
@@ -756,7 +871,7 @@ def test_simplify_copies_only_node_zero_with_case_paths(tmp_path):
 
 @pytest.mark.unit
 def test_gemm_can_keep_disabled_collective_partitions_reserved(benchmark):
-    args = argparse.Namespace(ag=False, rs=False, gemm=True, green_ag=None, green_rs=16)
+    args = argparse.Namespace(ag=False, rs=False, compute=True, green_ag=None, green_rs=16)
     assert benchmark._green_requests(args) == {"ag": None, "rs": 16}
 
 

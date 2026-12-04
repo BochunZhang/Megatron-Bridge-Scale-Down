@@ -21,10 +21,8 @@ from typing import NamedTuple
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ROUNDS = 10
-LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/(ag|rs|gemm/\d+)")
-CE_LABEL = re.compile(r"nvls-gemm/(\d+)/(\d+)/ag-ce/(\d+)")
-GRAPH_LABEL = re.compile(r"nvls-gemm-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
-GREEN_LABEL = re.compile(r"nvls-gemm-green/(\d+)/(\d+)")
+COMPUTE_NAMES = {"gemm": "GEMM", "rmsnorm": "RMSNorm"}
+BACKGROUND_GEMM = "background_gemm"
 DELAY_KERNEL = re.compile(r"(?:^|::|\s)spin_kernel(?:\(.*\))?$")
 TMA_AG_KERNEL = "ncclSymkDevKernel_AllGather_TmaSTMC"
 COLLECTIVE_OPS = {
@@ -59,7 +57,9 @@ class Activity(NamedTuple):
     green_context: int = 0
 
 
-def _activity_records(db: sqlite3.Connection, *, graph_replay: bool, copies: bool = False) -> list[tuple]:
+def _activity_records(
+    db: sqlite3.Connection, *, compute: str, graph_replay: bool, copies: bool = False
+) -> list[tuple]:
     tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     activity_tables = ("MEMCPY", "MEMCPY2") if copies else ("KERNEL",)
     activity_rows = []
@@ -131,8 +131,9 @@ def _activity_records(db: sqlite3.Connection, *, graph_replay: bool, copies: boo
         LEFT JOIN physical p ON p.pid = ((k.globalPid >> 24) & 16777215) AND p.gpuId = k.deviceId
         ORDER BY k.start, k.end
     """
-    prefix = "nvls-gemm-graph/%" if graph_replay else "nvls-gemm/%/ag-ce/%" if copies else "nvls-gemm/%"
-    records = db.execute(query, (prefix,)).fetchall()
+    prefix = f"nvls-{compute}"
+    pattern = f"{prefix}-graph/%" if graph_replay else f"{prefix}/%/ag-ce/%" if copies else f"{prefix}/%"
+    records = db.execute(query, (pattern,)).fetchall()
     if not (copies and graph_replay):
         return records
     # The same copy can appear in MEMCPY and MEMCPY2, with graph metadata
@@ -156,32 +157,37 @@ def _ce_shard_bytes(shards: set[int | None]) -> int | None:
     return shard
 
 
-def _eager_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches, int | None]:
+def _eager_kernels(db: sqlite3.Connection, labels: list[str], *, compute: str) -> tuple[Launches, int | None]:
+    operations = rf"ag|rs|{compute}/\d+"
+    if compute == "gemm":
+        operations += rf"|{BACKGROUND_GEMM}/\d+"
+    op_label = re.compile(rf"nvls-{compute}/(\d+)/(\d+)/({operations})")
+    ce_label = re.compile(rf"nvls-{compute}/(\d+)/(\d+)/ag-ce/(\d+)")
     ce_labels = {}
     shards: set[int | None] = set()
     for label in labels:
-        ce = CE_LABEL.fullmatch(label)
+        ce = ce_label.fullmatch(label)
         if ce is not None:
             rank, trial, shard = map(int, ce.groups())
             if (rank, trial) in ce_labels.values():
                 raise ValueError(f"Duplicate CE AG launch range {label}")
             ce_labels[label] = (rank, trial)
             shards.add(shard)
-        elif (match := LABEL.fullmatch(label)) is not None and match[3] == "ag":
+        elif (match := op_label.fullmatch(label)) is not None and match[3] == "ag":
             shards.add(None)
     shard = _ce_shard_bytes(shards)
     kernels = defaultdict(list)
-    for label, *values, _ in _activity_records(db, graph_replay=False):
+    for label, *values, _ in _activity_records(db, compute=compute, graph_replay=False):
         if label in ce_labels:
             raise ValueError(f"Unexpected CUDA kernel inside CE AG launch range {label}: {Activity(*values)}")
-        match = LABEL.fullmatch(label)
+        match = op_label.fullmatch(label)
         kernel = Activity(*values)
         if match is None or kernel.end <= kernel.start or kernel.gpu is None:
             raise ValueError(f"Invalid CUDA launch for {label}: {kernel}")
         rank, trial, operation = match.groups()
         kernels[int(rank), int(trial), operation].append(kernel)
     if shard is not None:
-        for label, *values, _ in _activity_records(db, graph_replay=False, copies=True):
+        for label, *values, _ in _activity_records(db, compute=compute, graph_replay=False, copies=True):
             if label not in ce_labels:
                 raise ValueError(f"Invalid CE AG launch range {label}")
             copy = Activity(*values)
@@ -193,13 +199,15 @@ def _eager_kernels(db: sqlite3.Connection, labels: list[str]) -> tuple[Launches,
 
 
 def _graph_kernels(
-    db: sqlite3.Connection, labels: list[str], *, delay_count: int = 0
+    db: sqlite3.Connection, labels: list[str], *, compute: str, delay_count: int = 0
 ) -> tuple[Launches, int, int | None]:
+    graph_label = re.compile(rf"nvls-{compute}-graph/(\d+)/(\d+)/(\d+)(?:/ce/(\d+))?")
+    compute_name = COMPUTE_NAMES[compute]
     replays = {}
     counts = set()
     shards: set[int | None] = set()
     for label in labels:
-        match = GRAPH_LABEL.fullmatch(label)
+        match = graph_label.fullmatch(label)
         if match is None:
             raise ValueError(f"Invalid CUDA Graph replay range {label}")
         rank, trial, count = map(int, match.groups()[:3])
@@ -209,13 +217,13 @@ def _graph_kernels(
         replays[rank, trial] = label
         counts.add(count)
     if len(counts) != 1:
-        raise ValueError(f"CUDA Graph GEMM count varies across replay ranges: {sorted(counts)}")
-    gemm_count = counts.pop()
+        raise ValueError(f"CUDA Graph {compute_name} count varies across replay ranges: {sorted(counts)}")
+    compute_count = counts.pop()
     shard = _ce_shard_bytes(shards)
     by_label = defaultdict(list)
-    activities = _activity_records(db, graph_replay=True)
+    activities = _activity_records(db, compute=compute, graph_replay=True)
     if shard is not None:
-        activities.extend(_activity_records(db, graph_replay=True, copies=True))
+        activities.extend(_activity_records(db, compute=compute, graph_replay=True, copies=True))
     for label, *values, correlation, graph, node in activities:
         activity = Activity(*values)
         if activity.gpu is None or activity.end <= activity.start or (not activity.bytes and (not graph or not node)):
@@ -259,30 +267,36 @@ def _graph_kernels(
             if op is None:
                 if "nccl" in kernel.name.lower():
                     raise ValueError(f"Unexpected NCCL CUDA Graph kernel for {label}: {kernel.name}")
-                op = "gemm"
+                op = compute
             kernels[rank, trial, op].append(kernel)
         if delay_nodes != delay_count:
             raise ValueError(f"Expected {delay_count} delay kernels in {label}, found {delay_nodes}")
-        compute_nodes = len(kernels.get((rank, trial, "gemm"), ()))
-        if compute_nodes < gemm_count or (not gemm_count and compute_nodes):
-            raise ValueError(f"Declared {gemm_count} GEMMs in {label}, found {compute_nodes} compute kernel nodes")
-    return dict(kernels), gemm_count, shard
+        compute_nodes = len(kernels.get((rank, trial, compute), ()))
+        if compute_nodes < compute_count or (not compute_count and compute_nodes):
+            raise ValueError(
+                f"Declared {compute_count} {compute_name}s in {label}, found {compute_nodes} compute kernel nodes"
+            )
+    return dict(kernels), compute_count, shard
 
 
 def _kernels(
-    db: sqlite3.Connection,
+    db: sqlite3.Connection, *, compute: str = "gemm"
 ) -> tuple[Launches, int | None, int | None, dict[str, float], dict[str, int], bool]:
+    prefix = f"nvls-{compute}"
     labels = defaultdict(list)
-    for (label,) in db.execute("""
-        SELECT COALESCE(n.text, s.value) FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
-        WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'nvls-gemm-graph/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-delay-us/%'
-                                     OR COALESCE(n.text, s.value) LIKE 'nvls-gemm-green/%'
-                                     OR COALESCE(n.text, s.value) = 'nvls-gemm-rs-tma-store')
-    """):
+    for (label,) in db.execute(
+        """
+        WITH ranges AS (
+            SELECT COALESCE(n.text, s.value) AS label
+            FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
+            WHERE n.end IS NOT NULL
+        )
+        SELECT label FROM ranges WHERE label LIKE ? OR label LIKE ? OR label LIKE ? OR label LIKE ? OR label = ?
+        """,
+        (f"{prefix}/%", f"{prefix}-graph/%", f"{prefix}-delay-us/%", f"{prefix}-green/%", f"{prefix}-rs-tma-store"),
+    ):
         labels[label.partition("/")[0]].append(label)
-    delay_labels = set(labels["nvls-gemm-delay-us"])
+    delay_labels = set(labels[f"{prefix}-delay-us"])
     if len(delay_labels) > 1:
         raise ValueError(f"Operation delays vary across captured ranks: {sorted(delay_labels)}")
     delays_us = {}
@@ -292,26 +306,29 @@ def _kernels(
         if len(values) not in (2, 3):
             raise ValueError(f"Invalid operation delay range {delay_label}")
         try:
-            delays = dict(zip(("ag", "rs", "gemm")[: len(values)], map(float, values), strict=True))
+            delays = dict(zip(("ag", "rs", compute)[: len(values)], map(float, values), strict=True))
         except ValueError as error:
             raise ValueError(f"Invalid operation delay range {delay_label}") from error
         if any(not math.isfinite(value) or value < 0 for value in delays.values()):
             raise ValueError(f"Invalid operation delay range {delay_label}")
         delays_us = {op: value for op, value in delays.items() if value > 0}
-    green_labels = set(labels["nvls-gemm-green"])
+    green_labels = set(labels[f"{prefix}-green"])
     green_sms = {}
     if green_labels:
-        if len(green_labels) != 1 or (match := GREEN_LABEL.fullmatch(next(iter(green_labels)))) is None:
+        if (
+            len(green_labels) != 1
+            or (match := re.fullmatch(rf"{prefix}-green/(\d+)/(\d+)", next(iter(green_labels)))) is None
+        ):
             raise ValueError(f"Invalid or inconsistent green context ranges: {sorted(green_labels)}")
         green_sms = {op: sms for op, sms in zip(("ag", "rs"), map(int, match.groups()), strict=True) if sms > 0}
-    rs_tma_store = bool(labels["nvls-gemm-rs-tma-store"])
-    graph = labels["nvls-gemm-graph"]
+    rs_tma_store = bool(labels[f"{prefix}-rs-tma-store"])
+    graph = labels[f"{prefix}-graph"]
     if graph:
-        if labels["nvls-gemm"]:
+        if labels[prefix]:
             raise ValueError("Trace contains both eager and CUDA Graph launch ranges")
-        kernels, gemm_count, shard = _graph_kernels(db, graph, delay_count=len(delays_us))
-        return kernels, gemm_count, shard, delays_us, green_sms, rs_tma_store
-    kernels, shard = _eager_kernels(db, labels["nvls-gemm"])
+        kernels, compute_count, shard = _graph_kernels(db, graph, compute=compute, delay_count=len(delays_us))
+        return kernels, compute_count, shard, delays_us, green_sms, rs_tma_store
+    kernels, shard = _eager_kernels(db, labels[prefix], compute=compute)
     return kernels, None, shard, delays_us, green_sms, rs_tma_store
 
 
@@ -371,12 +388,17 @@ def _rounds(
     round_count: int,
     payload: int,
     collectives: tuple[str, ...],
-    gemm_count: int,
+    compute_count: int,
     graph_replay: bool,
     ag_shard_bytes: int | None,
+    compute: str = "gemm",
+    background_gemm_count: int = 0,
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
-    gemms = ("gemm",) if graph_replay and gemm_count else tuple(f"gemm/{index}" for index in range(gemm_count))
-    operations = collectives + gemms
+    compute_ops = (
+        (compute,) if graph_replay and compute_count else tuple(f"{compute}/{index}" for index in range(compute_count))
+    )
+    background_ops = tuple(f"{BACKGROUND_GEMM}/{index}" for index in range(background_gemm_count))
+    operations = collectives + compute_ops + background_ops
     captured_ranks = range(rank_offset, rank_offset + ranks)
     trials = range(round_count)
     expected = {(rank, trial, op) for rank in captured_ranks for trial in trials for op in operations}
@@ -401,7 +423,7 @@ def _rounds(
     overlap_errors = []
     starts = defaultdict(list)
     finishes = defaultdict(list)
-    metric_region = collectives[-1] if collectives else "gemm"
+    metric_region = collectives[-1] if collectives else compute
     for rank in captured_ranks:
         identities = {(k.pid, k.gpu) for trial in trials for op in operations for k in kernels[rank, trial, op]}
         if len(identities) != 1:
@@ -424,8 +446,10 @@ def _rounds(
                     raise ValueError(
                         f"Rank {rank}, round {trial}, expected one symmetric {op.upper()} kernel, found {launches}"
                     )
-            if gemms:
-                by_op["gemm"] = [k for op in gemms for k in kernels[rank, trial, op]]
+            if compute_ops:
+                by_op[compute] = [k for op in compute_ops for k in kernels[rank, trial, op]]
+            if background_ops:
+                by_op[BACKGROUND_GEMM] = [k for op in background_ops for k in kernels[rank, trial, op]]
             if not graph_replay:
                 streams = [{(k.green_context, k.stream) for k in launches} for launches in by_op.values()]
                 if any(len(ids) != 1 for ids in streams) or len(set().union(*streams)) != len(streams):
@@ -435,26 +459,40 @@ def _rounds(
             finishes[trial].append(max(span[-1][1] for span in spans.values()))
             ag_spans = spans.get("ag", [])
             rs_spans = spans.get("rs", [])
-            mm_spans = spans.get("gemm", [])
+            compute_spans = spans.get(compute, [])
             # Every captured CE multicast source writes to all ranks, including
             # during gaps in this rank's own copy activity.
             ag_activity = multicast_spans.get(trial, ag_spans)
             ag_rs = _intersection(rs_spans, ag_activity)
-            rs_gemm = _intersection(rs_spans, mm_spans)
-            triple = _intersection(ag_rs, mm_spans)
+            rs_compute = _intersection(rs_spans, compute_spans)
+            triple = _intersection(ag_rs, compute_spans)
             windows[gpu, trial, metric_region] = ag_activity if metric_region == "ag" else spans[metric_region]
             if len(collectives) == 2:
                 windows[gpu, trial, "ag_rs"] = ag_rs
-                if gemms:
-                    windows[gpu, trial, "ag_rs_gemm"] = triple
-                overlap = triple if gemms else ag_rs
-            elif collectives and gemms:
-                overlap = rs_gemm if metric_region == "rs" else _intersection(ag_activity, mm_spans)
-                windows[gpu, trial, f"{metric_region}_gemm"] = overlap
+                if compute_ops:
+                    windows[gpu, trial, f"ag_rs_{compute}"] = triple
+                overlap = triple if compute_ops else ag_rs
+            elif collectives and compute_ops:
+                overlap = rs_compute if metric_region == "rs" else _intersection(ag_activity, compute_spans)
+                windows[gpu, trial, f"{metric_region}_{compute}"] = overlap
             else:
                 overlap = None
             if overlap is not None and not overlap:
                 overlap_errors.append(f"rank {rank}, round {trial}")
+            background_fields: OutputRow = {}
+            if background_ops:
+                background_spans = spans[BACKGROUND_GEMM]
+                background_overlap = _intersection(compute_spans, background_spans)
+                overlap_ns = _duration(background_overlap)
+                windows[gpu, trial, BACKGROUND_GEMM] = background_spans
+                windows[gpu, trial, "gemm_background_gemm"] = background_overlap
+                background_fields = {
+                    "background_gemm_start_ns": background_spans[0][0],
+                    "background_gemm_end_ns": background_spans[-1][1],
+                    "background_gemm_active_ns": _duration(background_spans),
+                    "gemm_overlap_background_gemm_ns": overlap_ns,
+                    "gemm_overlap_background_gemm_pct": overlap_ns / _duration(compute_spans) * 100,
+                }
             ag_start, ag_end = (ag_spans[0][0], ag_spans[-1][1]) if ag_spans else (None, None)
             rs_ns = _duration(rs_spans)
             rows.append(
@@ -473,9 +511,9 @@ def _rounds(
                     ),
                     "rs_start_ns": rs_spans[0][0] if rs_spans else None,
                     "rs_end_ns": rs_spans[-1][1] if rs_spans else None,
-                    "gemm_start_ns": mm_spans[0][0] if mm_spans else None,
-                    "gemm_end_ns": mm_spans[-1][1] if mm_spans else None,
-                    "gemm_active_ns": _duration(mm_spans),
+                    f"{compute}_start_ns": compute_spans[0][0] if compute_spans else None,
+                    f"{compute}_end_ns": compute_spans[-1][1] if compute_spans else None,
+                    f"{compute}_active_ns": _duration(compute_spans),
                     "ag_logical_gb_per_s": (
                         payload / (ag_end - ag_start)
                         if ag_shard_bytes is None and ag_start is not None and ag_end is not None
@@ -483,8 +521,9 @@ def _rounds(
                     ),
                     "rs_logical_gb_per_s": payload / rs_ns if rs_ns else None,
                     "rs_overlap_ag_pct": _duration(ag_rs) / rs_ns * 100 if rs_ns and ag_spans else None,
-                    "rs_overlap_gemm_pct": _duration(rs_gemm) / rs_ns * 100 if rs_ns else None,
-                    "rs_overlap_ag_gemm_pct": _duration(triple) / rs_ns * 100 if rs_ns and ag_spans else None,
+                    f"rs_overlap_{compute}_pct": _duration(rs_compute) / rs_ns * 100 if rs_ns else None,
+                    f"rs_overlap_ag_{compute}_pct": _duration(triple) / rs_ns * 100 if rs_ns and ag_spans else None,
+                    **background_fields,
                 }
             )
     for trial in range(1, round_count):
@@ -623,7 +662,8 @@ def _summary(
     payload: int,
     collectives: tuple[str, ...],
     mode: str,
-    gemm_count: int,
+    compute: str,
+    compute_count: int,
     graph_replay: bool,
     ag_transport: str | None,
     ag_shard_bytes: int | None,
@@ -673,7 +713,7 @@ def _summary(
         "ranks": ranks,
         "rank_offset": rank_offset,
         "round_count": round_count,
-        "gemms_per_round": gemm_count,
+        f"{compute}s_per_round": compute_count,
         "gpu_metrics_frequency_hz": frequency,
         "logical_payload_bytes_per_rank": payload if collectives else None,
         "overlap_valid": not overlap_errors,
@@ -701,59 +741,77 @@ def _write_csv(path: Path, rows: list[OutputRow]) -> None:
         writer.writerows(rows)
 
 
-def main() -> int:
+def main(*, compute: str = "gemm") -> int:
     """Read one Nsight SQLite export and write the per-round and aggregate reports."""
+    compute_name = COMPUTE_NAMES[compute]
+    no_compute = f"no-{compute}"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sqlite", type=Path, required=True)
     parser.add_argument("--size-mib", type=int, help="Full AG output or RS input per rank, required for collectives")
     parser.add_argument("--ranks", type=int, required=True, help="Number of ranks captured in this trace")
     parser.add_argument("--rank-offset", type=int, default=0, help="First global rank captured in this trace")
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, help="Expected measured rounds (default: 10)")
-    parser.add_argument("--mode", choices=("gemm", "no-gemm"), required=True)
+    parser.add_argument("--mode", choices=(compute, no_compute), required=True)
     parser.add_argument("--no-ag", dest="ag", action="store_false", help="Expect no AllGather")
     parser.add_argument("--no-rs", dest="rs", action="store_false", help="Expect no ReduceScatter")
-    parser.add_argument("--gemm-count", type=int, help="Expected GEMMs per round in GEMM mode (infer if omitted)")
+    parser.add_argument(
+        f"--{compute}-count",
+        dest="compute_count",
+        type=int,
+        help=f"Expected {compute_name} calls per round in {compute_name} mode (infer if omitted)",
+    )
+    if compute == "gemm":
+        parser.add_argument("--background-gemm-count", type=int, help="Expected full-size background GEMMs per round")
+    else:
+        parser.set_defaults(background_gemm_count=None)
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     collectives = tuple(op for op, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
-    enabled_ops = (*collectives, "gemm") if args.mode == "gemm" else collectives
-    if not collectives and args.mode == "no-gemm":
-        parser.error("Expect AllGather, ReduceScatter, or GEMM")
+    has_compute = args.mode == compute
+    enabled_ops = (*collectives, compute) if has_compute else collectives
+    if not enabled_ops:
+        parser.error(f"Expect AllGather, ReduceScatter, or {compute_name}")
     if (args.size_mib is None and collectives) or (args.size_mib is not None and args.size_mib <= 0):
         parser.error("A positive --size-mib is required for collective traces")
     if min(args.frequency_hz, args.ranks, args.rounds) <= 0:
         parser.error("Expected positive frequency, captured rank count, and round count")
     if args.rank_offset < 0:
         parser.error("Expected nonnegative rank offset")
-    if args.gemm_count is not None and args.gemm_count <= 0:
-        parser.error("Expected positive GEMM count")
+    if args.compute_count is not None and args.compute_count <= 0:
+        parser.error(f"Expected positive {compute_name} count")
+    if args.background_gemm_count is not None and (args.background_gemm_count <= 0 or not has_compute or collectives):
+        parser.error("--background-gemm-count must be positive and requires --mode gemm --no-ag --no-rs")
     payload = (args.size_mib or 0) << 20
-    metric_region = collectives[-1] if collectives else "gemm"
+    metric_region = collectives[-1] if collectives else compute
     try:
         with closing(sqlite3.connect(f"{args.sqlite.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            kernels, graph_count, ag_shard_bytes, delays_us, green_sms, rs_tma_store = _kernels(db)
+            kernels, graph_count, ag_shard_bytes, delays_us, green_sms, rs_tma_store = _kernels(db, compute=compute)
             if rs_tma_store and not args.rs:
                 raise ValueError("Trace declares an RS TMA store with --no-rs")
             if delays_us.keys() - set(enabled_ops):
                 raise ValueError("Trace declares a delay for a disabled operation")
-            if (args.mode == "no-gemm" and green_sms.keys() - set(collectives)) or (
+            if (not has_compute and green_sms.keys() - set(collectives)) or (
                 "ag" in green_sms and ag_shard_bytes is not None
             ):
                 raise ValueError("Trace declares an SM partition incompatible with the workload")
             graph_replay = graph_count is not None
-            gemm_count = 0
+            if args.background_gemm_count and graph_replay:
+                raise ValueError("--background-gemm-count requires an eager trace")
+            compute_count = 0
             if graph_count is not None:
-                gemm_count = graph_count
-                if bool(gemm_count) != (args.mode == "gemm"):
-                    raise ValueError(f"CUDA Graph declares {gemm_count} GEMMs in {args.mode} mode")
-                if gemm_count and args.gemm_count is not None and gemm_count != args.gemm_count:
-                    raise ValueError(f"CUDA Graph declares {gemm_count} GEMMs, expected {args.gemm_count}")
-            elif args.mode == "gemm":
-                gemm_count = args.gemm_count or len({op for _, _, op in kernels if op.startswith("gemm/")})
-                if not gemm_count:
-                    raise ValueError("GEMM mode requires at least one captured GEMM launch")
+                compute_count = graph_count
+                if bool(compute_count) != has_compute:
+                    raise ValueError(f"CUDA Graph declares {compute_count} {compute_name}s in {args.mode} mode")
+                if compute_count and args.compute_count is not None and compute_count != args.compute_count:
+                    raise ValueError(
+                        f"CUDA Graph declares {compute_count} {compute_name}s, expected {args.compute_count}"
+                    )
+            elif has_compute:
+                compute_count = args.compute_count or len({op for _, _, op in kernels if op.startswith(f"{compute}/")})
+                if not compute_count:
+                    raise ValueError(f"{compute_name} mode requires at least one captured {compute_name} launch")
             rounds, windows, overlap_errors = _rounds(
                 kernels,
                 ranks=args.ranks,
@@ -761,9 +819,11 @@ def main() -> int:
                 round_count=args.rounds,
                 payload=payload,
                 collectives=collectives,
-                gemm_count=gemm_count,
+                compute_count=compute_count,
                 graph_replay=graph_replay,
                 ag_shard_bytes=ag_shard_bytes,
+                compute=compute,
+                background_gemm_count=args.background_gemm_count or 0,
             )
             ag_transport = _ag_transport(kernels, ag_shard_bytes=ag_shard_bytes)
             green_context_ids = _green_context_ids(kernels, green_sms) if green_sms else {}
@@ -779,7 +839,8 @@ def main() -> int:
             payload=payload,
             collectives=collectives,
             mode=args.mode,
-            gemm_count=gemm_count,
+            compute=compute,
+            compute_count=compute_count,
             graph_replay=graph_replay,
             ag_transport=ag_transport,
             ag_shard_bytes=ag_shard_bytes,
@@ -791,6 +852,14 @@ def main() -> int:
             summary["delay_us"] = delays_us
         if green_sms:
             summary.update(green_sms=green_sms, green_context_ids=green_context_ids)
+        if args.background_gemm_count:
+            overlap_pct = [row["gemm_overlap_background_gemm_pct"] for row in rounds]
+            summary["background_gemms_per_round"] = args.background_gemm_count
+            summary["gemm_overlap_background_gemm_pct"] = {
+                "median": median(overlap_pct),
+                "min": min(overlap_pct),
+                "max": max(overlap_pct),
+            }
         (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if overlap_errors and not delays_us:
             raise ValueError(f"Missing requested GPU overlap for {len(overlap_errors)} launches: {overlap_errors[:6]}")

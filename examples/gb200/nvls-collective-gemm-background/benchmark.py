@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run selected symmetric NCCL collectives and BF16 GEMMs in lockstep."""
+"""Run selected symmetric NCCL collectives and a BF16 workload in lockstep."""
 
 from __future__ import annotations
 
@@ -46,7 +46,10 @@ RS_TMA_NCCL_VERSION = "2.32.3-rs-tma-store"
 AG_PAUSE_NCCL_VERSION = "2.32.3-cta-pause"
 AG_PAUSE_ENV = "NCCL_SYM_AG_STMC_PAUSE_CYCLES"
 DEFAULT_ROUNDS = 10
-DEFAULT_GEMM_COUNT = 20
+DEFAULT_COMPUTE_COUNT = 20
+DEFAULT_GEMM_SHAPE = (4096, 8192, 7168)
+RMSNORM_SHAPE = (4096, 7168)
+RMSNORM_EPS = 1e-6
 WARMUP_ROUNDS = 3
 _NCCL_BFLOAT16 = 9
 _NCCL_SUM = 0
@@ -197,6 +200,7 @@ def _enqueue_round(
     control: torch.cuda.Stream,
     timing: _RoundTiming,
     *,
+    compute_name: str,
     capture: bool,
     round_index: int | None,
     ce_shard_bytes: int | None = None,
@@ -214,10 +218,10 @@ def _enqueue_round(
                 torch.cuda._sleep(cycles)
             begin.record(stream)
             for index, launch in enumerate(launches):
-                operation = f"gemm/{index}" if name == "gemm" else name
+                operation = f"{name}/{index}" if name in (compute_name, "background_gemm") else name
                 if name == "ag" and ce_shard_bytes is not None:
                     operation = f"ag-ce/{ce_shard_bytes}"
-                label = f"nvls-gemm/{rank}/{round_index}/{operation}"
+                label = f"nvls-{compute_name}/{rank}/{round_index}/{operation}"
                 with nvtx.range(label) if round_index is not None else nullcontext():
                     launch()
             end.record(stream)
@@ -235,6 +239,7 @@ def _capture_round(
     operations: list[_Operation],
     control: torch.cuda.Stream,
     *,
+    compute_name: str,
     cleanup: ExitStack,
     delay_cycles: dict[str, int] | None = None,
 ) -> _CapturedRound:
@@ -250,7 +255,15 @@ def _capture_round(
     # Keep tensors and timing events alive until the graph has been destroyed.
     cleanup.callback(reset_graph, operations, timing)
     with torch.cuda.graph(graph, stream=control):
-        _enqueue_round(operations, control, timing, capture=True, round_index=None, delay_cycles=delay_cycles)
+        _enqueue_round(
+            operations,
+            control,
+            timing,
+            compute_name=compute_name,
+            capture=True,
+            round_index=None,
+            delay_cycles=delay_cycles,
+        )
     return graph, timing
 
 
@@ -259,6 +272,7 @@ def _run_round(
     control: torch.cuda.Stream,
     gate: LaunchGate,
     *,
+    compute_name: str,
     round_index: int | None,
     captured: _CapturedRound | None = None,
     ce_shard_bytes: int | None = None,
@@ -268,13 +282,14 @@ def _run_round(
 
     gate.arm(control)
     try:
-        # Queue communication before GEMM. The same event releases all streams,
+        # Queue communication before compute. The same event releases all streams,
         # with NCCL on the higher-priority streams.
         if captured is None:
             _enqueue_round(
                 operations,
                 control,
                 timing,
+                compute_name=compute_name,
                 capture=False,
                 round_index=round_index,
                 ce_shard_bytes=ce_shard_bytes,
@@ -282,8 +297,8 @@ def _run_round(
             )
         else:
             graph, _ = captured
-            gemm_count = next((len(launches) for name, _, launches in operations if name == "gemm"), 0)
-            label = f"nvls-gemm-graph/{dist.get_rank()}/{round_index}/{gemm_count}"
+            compute_count = next((len(launches) for name, _, launches in operations if name == compute_name), 0)
+            label = f"nvls-{compute_name}-graph/{dist.get_rank()}/{round_index}/{compute_count}"
             if ce_shard_bytes is not None:
                 label += f"/ce/{ce_shard_bytes}"
             with torch.cuda.stream(control), nvtx.range(label) if round_index is not None else nullcontext():
@@ -299,7 +314,7 @@ def _run_round(
         control.synchronize()
     if gate.watchdog_fired():
         raise RuntimeError("CUDA launch gate timed out before the whole round was queued")
-    # A local join is insufficient if another rank's GEMMs are still running.
+    # A local join is insufficient if another rank's compute is still running.
     dist.barrier()
     return timing.read()
 
@@ -485,8 +500,49 @@ def _default_green_ctas(
 
 def _green_requests(args: argparse.Namespace) -> dict[str, int | None]:
     requests = (("ag", args.ag, args.green_ag), ("rs", args.rs, args.green_rs))
-    # GEMM can use the same SM budget with the communication streams idle.
-    return {name: sms for name, enabled, sms in requests if (enabled or args.gemm) and sms != 0}
+    # Compute can use the same SM budget with the communication streams idle.
+    return {name: sms for name, enabled, sms in requests if (enabled or args.compute) and sms != 0}
+
+
+def _gemm_workload(
+    shape: tuple[int, int, int], device: torch.device, generator: torch.Generator
+) -> tuple[Callable[[], None], torch.Tensor, Callable[[], torch.Tensor]]:
+    m, n, k = shape
+    a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=generator)
+    b = torch.randn((k, n), dtype=torch.bfloat16, device=device, generator=generator)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    def launch() -> None:
+        torch.mm(a, b, out=out)
+
+    def reference() -> torch.Tensor:
+        return (a[-4:].float() @ b[:, -4:].float()).to(out.dtype)
+
+    return launch, out[-4:, -4:], reference
+
+
+def _rmsnorm_workload(
+    device: torch.device, generator: torch.Generator
+) -> tuple[Callable[[], None], torch.Tensor, Callable[[], torch.Tensor]]:
+    try:
+        import transformer_engine.pytorch  # noqa: F401 - initialize Transformer Engine
+        import transformer_engine_torch as tex
+    except ImportError as exc:
+        raise RuntimeError("The RMSNorm benchmark requires CUDA Transformer Engine") from exc
+
+    inputs = torch.randn(RMSNORM_SHAPE, dtype=torch.bfloat16, device=device, generator=generator)
+    weight = torch.randn(RMSNORM_SHAPE[1], dtype=torch.bfloat16, device=device, generator=generator)
+    out = torch.empty_like(inputs)
+
+    def launch() -> None:
+        tex.rmsnorm_fwd(inputs, weight, RMSNORM_EPS, out, None, tex.DType.kBFloat16, 0, False)
+
+    def reference() -> torch.Tensor:
+        rows = inputs[-4:].float()
+        inverse_rms = torch.rsqrt(rows.square().mean(dim=-1, keepdim=True) + RMSNORM_EPS)
+        return (rows[:, -4:] * inverse_rms * weight[-4:].float()).to(out.dtype)
+
+    return launch, out[-4:, -4:], reference
 
 
 def _run(
@@ -501,20 +557,23 @@ def _run(
     collectives = tuple(name for name, enabled in (("ag", args.ag), ("rs", args.rs)) if enabled)
     if collectives and size_bytes % (world * 2) != 0:
         raise ValueError("Use a communication size divisible into equal BF16 shards across all ranks")
-    enabled_ops = (*collectives, "gemm") if args.gemm else collectives
+    compute_name = args.compute_name
+    nvtx_prefix = f"nvls-{compute_name}"
+    enabled_ops = (*collectives, compute_name) if args.compute else collectives
     green_requests = _green_requests(args)
-    requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), ("gemm", args.delay_gemm))
+    requested_delays = (("ag", args.delay_ag), ("rs", args.delay_rs), (compute_name, args.delay_compute))
     delays_us = {name: us for name, us in requested_delays if name in enabled_ops and us > 0}
     ce_shard_bytes = size_bytes // world if args.copy_engine else None
     ag_kernel = TMA_AG_KERNEL if args.tma_ag else "AllGather_STMC"
-    gemm_count = args.gemm_count if args.gemm else 0
-    mode = "gemm" if args.gemm else "no-gemm"
+    compute_count = args.compute_count if args.compute else 0
+    background_count = args.background_gemm_count
+    mode = compute_name if args.compute else f"no-{compute_name}"
     if len(collectives) == 2:
         workload = mode
     elif collectives:
         workload = f"{collectives[0]}-{mode}"
     else:
-        workload = "gemm-only"
+        workload = f"{compute_name}-only"
     execution = "graph" if args.cuda_graph else "eager"
     ag_transport = None
     transport_tag = ""
@@ -529,6 +588,7 @@ def _run(
     if args.tma_rs:
         transport_tag += "tma-rs-"
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
+    background_tag = f"-background-gemms{background_count}" if background_count else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
     green_tag = ""
     for name, sms in green_requests.items():
@@ -538,10 +598,12 @@ def _run(
             green_tag += f"-green-{name}{-sms}cta"
         else:
             green_tag += f"-green-{name}{sms}sm"
-    shape = "x".join(map(str, args.gemm_shape))
+    shape = args.gemm_shape if compute_name == "gemm" else RMSNORM_SHAPE
+    shape_tag = "x".join(map(str, shape))
     case_name = args.case_name or (
-        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}{payload_tag}{delay_tag}{green_tag}-"
-        f"gemm{shape}-count{gemm_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
+        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}"
+        f"{payload_tag}{delay_tag}{green_tag}{background_tag}-"
+        f"{compute_name}{shape_tag}-count{compute_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
     library = None
     nccl_version = None
@@ -571,11 +633,11 @@ def _run(
             library=args.green_lib,
             reserved_sms=green_requests,
             auto_ctas=green_auto_ctas,
-            priorities={name: low_priority if name == "gemm" else high_priority for name in enabled_ops},
+            priorities={name: low_priority if name == compute_name else high_priority for name in enabled_ops},
             cleanup=cleanup,
         )
         green_sms = {name: green_partition_sms[name] for name in green_requests}
-        green_label = f"nvls-gemm-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
+        green_label = f"{nvtx_prefix}-green/{green_sms.get('ag', 0)}/{green_sms.get('rs', 0)}"
     if collectives:
         _check_nccl_env(ce_shard_bytes, ag_kernel=ag_kernel)
         if args.cuda_graph:
@@ -624,35 +686,43 @@ def _run(
         # NCCL's implicit launch ordering follows enqueue order across communicators.
         operations.sort(key=lambda operation: delays_us.get(operation[0], 0.0))
 
-    if args.gemm:
-        m, n, k = args.gemm_shape
+    compute_checks: list[tuple[torch.Tensor, Callable[[], torch.Tensor], float]] = []
+    if args.compute:
         generator = torch.Generator(device=device).manual_seed(2026 + rank)
-        a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=generator)
-        b = torch.randn((k, n), dtype=torch.bfloat16, device=device, generator=generator)
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-        gemm_stream = green_streams.get("gemm")
-        if gemm_stream is None:
-            gemm_stream = torch.cuda.Stream(device=device, priority=low_priority)
-
-        def gemm() -> None:
-            torch.mm(a, b, out=out)
-
-        operations.append(("gemm", gemm_stream, (gemm,) * gemm_count))
+        if compute_name == "gemm":
+            launch_compute, sample, read_reference = _gemm_workload(args.gemm_shape, device, generator)
+        else:
+            launch_compute, sample, read_reference = _rmsnorm_workload(device, generator)
+        compute_stream = green_streams.get(compute_name)
+        if compute_stream is None:
+            compute_stream = torch.cuda.Stream(device=device, priority=low_priority)
+        compute_checks.append((sample, read_reference, 0.125 if compute_name == "gemm" else 0.002))
+        if background_count:
+            background_generator = torch.Generator(device=device).manual_seed(2026 + world + rank)
+            launch_background, background_sample, read_background_reference = _gemm_workload(
+                DEFAULT_GEMM_SHAPE, device, background_generator
+            )
+            background_stream = torch.cuda.Stream(device=device, priority=low_priority)
+            # Queue the full GEMM first. The gate releases both streams together.
+            operations.append(("background_gemm", background_stream, (launch_background,) * background_count))
+            compute_checks.append((background_sample, read_background_reference, 0.125))
+        operations.append((compute_name, compute_stream, (launch_compute,) * compute_count))
 
     # Connect each operation once before holding any CUDA stream behind the gate.
     for collective in communicators.values():
         collective.launch()
         collective.stream.synchronize()
-    if args.gemm:
-        gemm_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(gemm_stream):
-            gemm()
+    initializing_stream = torch.cuda.current_stream()
+    for _, stream, launches in operations[len(communicators) :]:
+        stream.wait_stream(initializing_stream)
+        with torch.cuda.stream(stream):
+            launches[0]()
     torch.cuda.synchronize(device)
     delay_cycles = {}
     delay_label = None
     if delays_us:
-        delay_ops = ("ag", "rs", "gemm") if "gemm" in delays_us else ("ag", "rs")
-        delay_label = "nvls-gemm-delay-us/" + "/".join(str(delays_us.get(name, 0.0)) for name in delay_ops)
+        delay_ops = ("ag", "rs", compute_name) if compute_name in delays_us else ("ag", "rs")
+        delay_label = f"{nvtx_prefix}-delay-us/" + "/".join(str(delays_us.get(name, 0.0)) for name in delay_ops)
         cycles_per_us = _calibrate_sleep_cycles_per_ms() / 1000
         for name, us in delays_us.items():
             cycles = us * cycles_per_us
@@ -663,19 +733,20 @@ def _run(
     gate = LaunchGate(timeout_s=30.0)
     cleanup.callback(gate.close)
     for _ in range(WARMUP_ROUNDS):
-        _run_round(operations, control, gate, round_index=None, delay_cycles=delay_cycles)
+        _run_round(operations, control, gate, compute_name=compute_name, round_index=None, delay_cycles=delay_cycles)
 
     captured = None
     if args.cuda_graph:
-        captured = _capture_round(operations, control, cleanup=cleanup, delay_cycles=delay_cycles)
+        captured = _capture_round(
+            operations, control, compute_name=compute_name, cleanup=cleanup, delay_cycles=delay_cycles
+        )
         for _ in range(WARMUP_ROUNDS):
-            _run_round(operations, control, gate, round_index=None, captured=captured)
+            _run_round(operations, control, gate, compute_name=compute_name, round_index=None, captured=captured)
 
     for collective in communicators.values():
         collective.output.zero_()
-    if args.gemm:
-        sample = out[-4:, -4:]
-        reference = (a[-4:].float() @ b[:, -4:].float()).to(out.dtype)
+    validation = [(sample, read_reference(), atol) for sample, read_reference, atol in compute_checks]
+    for sample, _, _ in validation:
         sample.fill_(float("nan"))
     torch.cuda.synchronize(device)
     dist.barrier()
@@ -688,16 +759,17 @@ def _run(
             time.sleep(2 / args.frequency_hz)
         dist.barrier()
         with (
-            nvtx.range(f"nvls-gemm-case/{case_name}"),
+            nvtx.range(f"{nvtx_prefix}-case/{case_name}"),
             nvtx.range(delay_label) if delay_label is not None else nullcontext(),
             nvtx.range(green_label) if green_label is not None else nullcontext(),
-            nvtx.range("nvls-gemm-rs-tma-store") if rs_tma_store else nullcontext(),
+            nvtx.range(f"{nvtx_prefix}-rs-tma-store") if rs_tma_store else nullcontext(),
         ):
             timings = [
                 _run_round(
                     operations,
                     control,
                     gate,
+                    compute_name=compute_name,
                     round_index=index,
                     captured=captured,
                     ce_shard_bytes=ce_shard_bytes,
@@ -732,8 +804,8 @@ def _run(
             _validate_nccl_routing(
                 nccl_log, expected=expected, shard_bytes=size_bytes // world, expected_ctas=expected_ctas
             )
-    if args.gemm:
-        torch.testing.assert_close(sample, reference, rtol=0.02, atol=0.125)
+    for sample, reference, atol in validation:
+        torch.testing.assert_close(sample, reference, rtol=0.02, atol=atol)
     case_data = {
         "case_name": case_name,
         "collectives": collectives,
@@ -741,12 +813,19 @@ def _run(
         "ag_transport": ag_transport,
         "rs_transport": ("ldmc-tma-store" if rs_tma_store else "ldmc") if args.rs else None,
         "cuda_graph": args.cuda_graph,
-        "gemm_shape_mnk": args.gemm_shape if args.gemm else None,
-        "gemms_per_round": gemm_count,
+        f"{compute_name}s_per_round": compute_count,
         "round_count": args.rounds,
         "sample_frequency_hz": args.frequency_hz,
         "min_compute_capability": min_compute_capability,
     }
+    if compute_name == "gemm":
+        case_data["gemm_shape_mnk"] = shape if args.compute else None
+        if background_count:
+            case_data["background_gemm_shape_mnk"] = DEFAULT_GEMM_SHAPE
+            case_data["background_gemms_per_round"] = background_count
+    else:
+        case_data["rmsnorm_shape"] = shape if args.compute else None
+        case_data["rmsnorm_eps"] = RMSNORM_EPS if args.compute else None
     if args.ag_pause_cycles is not None:
         case_data["ag_pause_cycles"] = args.ag_pause_cycles
     data = {
@@ -766,7 +845,7 @@ def _run(
         "cuda_version": torch.version.cuda,
         "payload_bytes_per_collective": size_bytes if collectives else None,
         "communication_priority": high_priority if collectives else None,
-        "gemm_priority": low_priority if args.gemm else None,
+        f"{compute_name}_priority": low_priority if args.compute else None,
         "rounds": timings,
     }
     if delays_us:
@@ -846,14 +925,29 @@ def _check_distributed_devices(total_gpus: int | None) -> tuple[torch.device, tu
     return torch.device("cuda", local_rank), min_compute_capability
 
 
-def main() -> None:
+def main(*, compute_name: str = "gemm") -> None:
     """Launch one measured case from torch.distributed.run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", type=int, help="Verify the total number of ranks launched by torchrun")
     parser.add_argument("--size-mib", type=int, default=1024)
-    parser.add_argument("--gemm-shape", type=_gemm_shape, default=(4096, 8192, 7168), metavar="M,N,K")
+    if compute_name == "gemm":
+        parser.add_argument("--gemm-shape", type=_gemm_shape, default=DEFAULT_GEMM_SHAPE, metavar="M,N,K")
+        parser.add_argument(
+            "--background-gemm-count",
+            type=int,
+            default=0,
+            metavar="N",
+            help="Run N full-size BF16 GEMMs on a separate stream per round in eager GEMM-only mode",
+        )
+    else:
+        parser.set_defaults(background_gemm_count=0)
+    compute_label = "GEMM" if compute_name == "gemm" else "RMSNorm"
     parser.add_argument(
-        "--gemm-count", type=int, default=DEFAULT_GEMM_COUNT, help="GEMMs per measured round (default: %(default)s)"
+        f"--{compute_name}-count",
+        dest="compute_count",
+        type=int,
+        default=DEFAULT_COMPUTE_COUNT,
+        help=f"{compute_label} calls per measured round (default: %(default)s)",
     )
     parser.add_argument("--case-name", help="Case name recorded in the Nsight timeline and results")
     parser.add_argument("--no-ag", dest="ag", action="store_false", help="Skip AllGather")
@@ -867,7 +961,7 @@ def main() -> None:
             const=None,
             default=0,
             metavar="SMS",
-            help=f"Reserve SMs for {operation}, including with --no-{op} in GEMM mode (bare flag: auto)",
+            help=f"Reserve SMs for {operation}, including with --no-{op} in {compute_label} mode (bare flag: auto)",
         )
         partition.add_argument(
             f"--green-{op}-ctas",
@@ -889,7 +983,12 @@ def main() -> None:
         help="Delay ReduceScatter after round start",
     )
     parser.add_argument(
-        "--delay-gemm", type=_delay_us, default=0.0, metavar="US", help="Delay the first GEMM in each round"
+        f"--delay-{compute_name}",
+        dest="delay_compute",
+        type=_delay_us,
+        default=0.0,
+        metavar="US",
+        help=f"Delay the first {compute_label} in each round",
     )
     parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay one whole round per rank")
     parser.add_argument("--copy-engine", action="store_true", help="Use multicast copy engine for AllGather")
@@ -910,11 +1009,12 @@ def main() -> None:
     parser.add_argument("--nccl-lib", type=Path, help="Verify the NCCL library loaded for collective runs")
     parser.add_argument("--output-dir", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--gemm", action="store_true")
-    mode.add_argument("--no-gemm", dest="gemm", action="store_false")
+    mode.add_argument(f"--{compute_name}", dest="compute", action="store_true")
+    mode.add_argument(f"--no-{compute_name}", dest="compute", action="store_false")
+    parser.set_defaults(compute_name=compute_name)
     args = parser.parse_args()
-    if not (args.ag or args.rs or args.gemm):
-        parser.error("Enable AllGather, ReduceScatter, or GEMM")
+    if not (args.ag or args.rs or args.compute):
+        parser.error(f"Enable AllGather, ReduceScatter, or {compute_label}")
     if args.copy_engine and not args.ag:
         parser.error("--copy-engine requires AllGather")
     if args.tma_ag and not args.ag:
@@ -942,12 +1042,18 @@ def main() -> None:
         parser.error("--green-ag needs the AllGather CUDA kernel path")
     if _green_requests(args) and args.green_lib is None:
         parser.error("Run the launcher to build --green-lib for green contexts")
+    if args.background_gemm_count < 0:
+        parser.error("--background-gemm-count must be nonnegative")
+    if args.background_gemm_count and (
+        not args.compute or args.ag or args.rs or args.cuda_graph or _green_requests(args)
+    ):
+        parser.error("--background-gemm-count requires an eager GEMM-only case on the full GPU")
     if args.gpus is not None and args.gpus <= 0:
         parser.error("--gpus must be positive")
     if args.size_mib <= 0 or not 10 <= args.frequency_hz <= 200000:
         parser.error("Use a positive communication size and a metric frequency of 10 to 200000 Hz")
-    if args.gemm_count <= 0:
-        parser.error("--gemm-count must be positive")
+    if args.compute_count <= 0:
+        parser.error(f"--{compute_name}-count must be positive")
     if args.rounds <= 0:
         parser.error("--rounds must be positive")
 

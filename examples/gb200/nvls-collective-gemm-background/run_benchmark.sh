@@ -5,8 +5,8 @@
 set -euo pipefail
 
 usage() {
-    cat <<'USAGE'
-Profile symmetric AllGather, ReduceScatter, and BF16 GEMM.
+    cat <<USAGE
+Profile symmetric AllGather, ReduceScatter, and BF16 $compute_label.
 Run this launcher on every host. Collective runs need one NVLink multicast domain.
 The launcher checks GPU availability on all hosts before resetting clocks or profiling.
 
@@ -16,48 +16,62 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
   --no-ag            Skip AllGather
-  --no-rs            Skip ReduceScatter (combine with --no-ag for GEMM only)
+  --no-rs            Skip ReduceScatter (combine with --no-ag for $compute_label only)
   --green-ag [SMS]   Reserve SMs for AllGather (bare flag: size from NCCL's CTA model)
   --green-rs [SMS]   Reserve SMs for ReduceScatter (bare flag: size from NCCL's CTA model)
-                     GEMM runs keep these reservations even with --no-ag or --no-rs
+                     $compute_label runs keep these reservations even with --no-ag or --no-rs
   --green-ag-ctas N  Fix AllGather at N CTAs and reserve at least N SMs
   --green-rs-ctas N  Fix ReduceScatter at N CTAs and reserve at least N SMs
   --ag-pause-cycles N  AllGather multicast pause in cycles per 4 KiB tile (2.32.3-cta-pause)
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
-  --delay-gemm US    Delay the first GEMM in each round (default: 0)
-  --gemm              Run only with background GEMM
-  --no-gemm           Run only without background GEMM
+  --delay-$compute_name US    Delay the first $compute_label in each round (default: 0)
+  --$compute_name             Run only with background $compute_label
+  --no-$compute_name          Run only without background $compute_label
   --rounds N          Measured rounds per mode, positive integer (default: 10)
   --profile-ranks LIST|all
                       Comma-separated global ranks to trace (default: all)
-  --gemm-count N      GEMM calls per measured round (default: 20)
+  --$compute_name-count N     $compute_label calls per measured round (default: 20)
   --cuda-graph        Capture one round per rank and replay it for each measured round
   --copy-engine       Use multicast copy-engine AllGather (default: AllGather_STMC)
   --tma-ag            Use NCCL's AllGather_TmaSTMC on Blackwell or newer
   --tma-rs            Use ReduceScatter_LDMC with TMA stores from NCCL 2.32.3-rs-tma-store
-  --gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
+  $shape_help
   --size-mib N        Full AG output and full RS input per rank (default: 1024)
   --sample-khz N      GPU metric sampling rate in kHz, 1-200 (default: 20)
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Override NSYS_BIN or NsightSystems-2026.6.1/bin/nsys
   --nccl-lib PATH     Preload libnccl.so.2 for collective runs (or set NCCL_LIB)
   --log-dir DIR       Parent directory for logs, timing JSON and Nsight reports
-                     (default: results/gb200/nvls-collective-gemm-background in the repo)
+                     (default: results/gb200/nvls-collective-$compute_name-background in the repo)
   --node-dir          Use a nodeN subdirectory on single-host runs too
   --case-id NN        Two-digit prefix for the case directory and report name
   --skip-clock-reset  Profile with the GPUs' current clock settings (automatic on Hopper)
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
+    if [[ "$compute_name" == gemm ]]; then
+        printf '%s\n' '  --background-gemm-count N  Run N full-size GEMMs per round alongside the foreground GEMM (eager only)'
+    fi
 }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
-results_root="$repo_root/results/gb200/nvls-collective-gemm-background"
+compute_name=gemm
+compute_label=GEMM
+benchmark_path="$script_dir/benchmark.py"
+shape_help="--gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)"
+if [[ "${1:-}" == --rmsnorm-workload ]]; then
+    shift
+    compute_name=rmsnorm
+    compute_label=RMSNorm
+    benchmark_path="$repo_root/examples/gb200/nvls-collective-rmsnorm-background/benchmark.py"
+    shape_help="RMSNorm shape: 4096 tokens x 7168 hidden elements"
+fi
+results_root="$repo_root/results/gb200/nvls-collective-$compute_name-background"
 total_gpus=4
 nnodes="${NNODES:-}"
 node_rank="${NODE_RANK:-${RANK:-}}"
@@ -67,7 +81,8 @@ nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
 nccl_lib="${NCCL_LIB:-}"
 metrics_set="file:$script_dir/gb200-hbm-nvlink.config"
 shape=4096,8192,7168
-gemm_count=20
+compute_count=20
+background_gemm_count=0
 rounds=10
 profile_ranks=all
 size_mib=1024
@@ -81,7 +96,7 @@ green_rs=0
 ag_pause_cycles=
 delay_ag=0
 delay_rs=0
-delay_gemm=0
+delay_compute=0
 cuda_graph=false
 copy_engine=false
 tma_ag=false
@@ -121,8 +136,9 @@ while (( $# )); do
             fi
             shift
             ;;
-        --gemm|--no-gemm)
-            [[ -z "$mode" || "$mode" == "${1#--}" ]] || die "--gemm and --no-gemm are mutually exclusive"
+        "--$compute_name"|"--no-$compute_name")
+            [[ -z "$mode" || "$mode" == "${1#--}" ]] \
+                || die "--$compute_name and --no-$compute_name are mutually exclusive"
             mode="${1#--}"
             shift
             ;;
@@ -132,7 +148,13 @@ while (( $# )); do
             ag_pause_cycles="$2"
             shift 2
             ;;
-        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|--gemm-count|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|--delay-gemm)
+        --background-gemm-count)
+            [[ "$compute_name" == gemm ]] || die "$1 requires the GEMM workload"
+            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "$1 needs a positive integer"
+            background_gemm_count="$2"
+            shift 2
+            ;;
+        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|"--$compute_name-count"|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|"--delay-$compute_name")
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --gpu|--gpus) total_gpus="$2" ;;
@@ -142,11 +164,14 @@ while (( $# )); do
                 --master-port) master_port="$2" ;;
                 --delay-ag) delay_ag="$2" ;;
                 --delay-rs|--delay) delay_rs="$2" ;;
-                --delay-gemm) delay_gemm="$2" ;;
+                "--delay-$compute_name") delay_compute="$2" ;;
                 --rounds) rounds="$2" ;;
                 --profile-ranks) profile_ranks="$2" ;;
-                --gemm-shape) shape="$2" ;;
-                --gemm-count) gemm_count="$2" ;;
+                --gemm-shape)
+                    [[ "$compute_name" == gemm ]] || die "--gemm-shape requires the GEMM workload"
+                    shape="$2"
+                    ;;
+                "--$compute_name-count") compute_count="$2" ;;
                 --size-mib) size_mib="$2" ;;
                 --sample-khz) sample_khz="$2" ;;
                 --metrics-set) metrics_set="$2" ;;
@@ -168,12 +193,13 @@ collectives=
 collective_args=()
 pause_tag=
 delay_tag=
-gemm_delay_tag=
+compute_delay_tag=
 [[ "$delay_ag" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-ag needs a number in microseconds"
 [[ "$delay_rs" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-rs needs a number in microseconds"
-[[ "$delay_gemm" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || die "--delay-gemm needs a number in microseconds"
-if [[ "$delay_gemm" != -* && "$delay_gemm" =~ [1-9] ]]; then
-    gemm_delay_tag="-gemm-delay${delay_gemm#+}us"
+[[ "$delay_compute" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] \
+    || die "--delay-$compute_name needs a number in microseconds"
+if [[ "$delay_compute" != -* && "$delay_compute" =~ [1-9] ]]; then
+    compute_delay_tag="-$compute_name-delay${delay_compute#+}us"
 fi
 if $run_ag; then
     collectives=ag
@@ -208,8 +234,17 @@ if $tma_rs; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2}"
 fi
 if [[ -z "$collectives" ]]; then
-    [[ "$mode" != no-gemm ]] || die "enable AllGather, ReduceScatter, or GEMM"
-    mode=gemm
+    [[ "$mode" != "no-$compute_name" ]] || die "enable AllGather, ReduceScatter, or $compute_label"
+    mode="$compute_name"
+fi
+background_gemm_args=()
+background_gemm_tag=
+if [[ "$background_gemm_count" != 0 ]]; then
+    [[ "$mode" == gemm && -z "$collectives" ]] || die "--background-gemm-count requires --gemm --no-ag --no-rs"
+    ! $cuda_graph || die "--background-gemm-count requires eager runs"
+    [[ "$green_ag" == 0 && "$green_rs" == 0 ]] || die "--background-gemm-count requires a full GPU"
+    background_gemm_args=(--background-gemm-count "$background_gemm_count")
+    background_gemm_tag="-full-background-gemms${background_gemm_count}"
 fi
 
 [[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] || die "--gpus needs a positive total GPU count"
@@ -232,8 +267,14 @@ if (( nnodes > 1 )); then
         || die "multi-host runs need a base master port in 2..65534"
     preflight_port=$((master_port - 1))
 fi
-[[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
-[[ "$gemm_count" =~ ^[1-9][0-9]*$ ]] || die "--gemm-count must be a positive integer"
+shape_args=()
+shape_tag=shape4096x7168
+if [[ "$compute_name" == gemm ]]; then
+    [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
+    shape_args=(--gemm-shape "$shape")
+    shape_tag="mnk${shape//,/x}"
+fi
+[[ "$compute_count" =~ ^[1-9][0-9]*$ ]] || die "--$compute_name-count must be a positive integer"
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--rounds must be a positive integer"
 [[ "$size_mib" =~ ^[1-9][0-9]{0,8}$ ]] || die "--size-mib must be a positive integer"
 [[ -z "$collectives" ]] || (( (size_mib * 1048576) % (2 * total_gpus) == 0 )) \
@@ -326,7 +367,7 @@ else
 fi
 [[ "$run_time" =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "RUN_TIME must be yyyymmdd-hhmmss"
 timestamp="${run_time:2}"
-modes=(no-gemm gemm)
+modes=("no-$compute_name" "$compute_name")
 [[ -z "$mode" ]] || modes=("$mode")
 
 add_green_partition() {
@@ -345,10 +386,10 @@ add_green_partition() {
 }
 
 case_name() {
-    local count=0 graph_tag= transport_tag= capture_tag= workload=gemm-only operation_delay_tag="$delay_tag"
-    if [[ "$1" == gemm ]]; then
-        count="$gemm_count"
-        operation_delay_tag+="$gemm_delay_tag"
+    local count=0 graph_tag= transport_tag= capture_tag= workload="$compute_name-only" operation_delay_tag="$delay_tag"
+    if [[ "$1" == "$compute_name" ]]; then
+        count="$compute_count"
+        operation_delay_tag+="$compute_delay_tag"
     fi
     [[ -z "$collectives" ]] || workload="$collectives-${size_mib}MiB-$1"
     if $cuda_graph; then
@@ -365,7 +406,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "${case_id:+$case_id-}$workload-gemms${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-mnk${shape//,/x}-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${background_gemm_tag}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -398,10 +439,10 @@ capture_failed=false
 for mode in "${modes[@]}"; do
     green_args=()
     green_tag=
-    if $run_ag || [[ "$mode" == gemm ]]; then
+    if $run_ag || [[ "$mode" == "$compute_name" ]]; then
         add_green_partition ag "$green_ag"
     fi
-    if $run_rs || [[ "$mode" == gemm ]]; then
+    if $run_rs || [[ "$mode" == "$compute_name" ]]; then
         add_green_partition rs "$green_rs"
     fi
     case_tag="$(case_name "$mode")"
@@ -433,7 +474,7 @@ for mode in "${modes[@]}"; do
     rendezvous=(--standalone)
     if (( nnodes > 1 )); then
         port="$master_port"
-        [[ "$mode" != gemm ]] || port=$((master_port + 1))
+        [[ "$mode" != "$compute_name" ]] || port=$((master_port + 1))
         rendezvous=(--nnodes="$nnodes" --node_rank="$node_rank" --master_addr="$master_addr" --master_port="$port")
         if [[ -n "$collectives" ]]; then
             worker+=(NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-$gloo_ifname}")
@@ -457,10 +498,11 @@ for mode in "${modes[@]}"; do
         "${worker[@]}" uv run --active --no-sync python -m torch.distributed.run "${rendezvous[@]}" --nproc_per_node="$gpus_per_host"
     )
     benchmark=(
-        "$script_dir/benchmark.py" --size-mib "$size_mib" --gemm-shape "$shape" "--$mode" --output-dir "$case_dir"
-        --gpus "$total_gpus" --gemm-count "$gemm_count" --rounds "$rounds"
+        "$benchmark_path" --size-mib "$size_mib" "${shape_args[@]+"${shape_args[@]}"}" "--$mode" --output-dir "$case_dir"
+        --gpus "$total_gpus" "--$compute_name-count" "$compute_count" --rounds "$rounds"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
         "${collective_args[@]+"${collective_args[@]}"}" "${green_args[@]+"${green_args[@]}"}"
+        "${background_gemm_args[@]+"${background_gemm_args[@]}"}"
     )
     if [[ -n "$green_tag" ]]; then
         cuda_home="${CUDA_HOME:-/usr/local/cuda}"
@@ -471,8 +513,8 @@ for mode in "${modes[@]}"; do
         )
         benchmark+=(--green-lib "$green_lib")
     fi
-    if [[ "$mode" == gemm && -n "$gemm_delay_tag" ]]; then
-        benchmark+=(--delay-gemm "${delay_gemm#+}")
+    if [[ "$mode" == "$compute_name" && -n "$compute_delay_tag" ]]; then
+        benchmark+=("--delay-$compute_name" "${delay_compute#+}")
     fi
     if $cuda_graph; then
         benchmark+=(--cuda-graph)

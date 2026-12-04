@@ -22,6 +22,30 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 `--no-gemm` 单跑通信对照。`--dry-run` 查看对应的采集命令和启用的时钟操作。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
 
+### 全尺寸 GEMM 对 TP=4 GEMM 的影响
+
+| 配置 | 输入 | 每卡 BF16 权重 | 每卡输出 |
+| --- | --- | --- | --- |
+| 默认 | `4096 × 7168` | `7168 × 8192`，58,720,256 参数，112 MiB | `4096 × 8192` |
+| TP=4 | `4096 × 7168` | `7168 × 2048`，14,680,064 参数，28 MiB | `4096 × 2048` |
+
+TP=4 用例沿输出维 `N` 做列并行分片。每卡仍处理 4096 个 token，每个 token 的输入宽度仍为 7168。两组都使用整卡 SM 调度和 eager 启动。
+
+| 组号 | 测量负载 | 背景负载 |
+| --- | --- | --- |
+| `01` | 每轮 20 次 TP=4 GEMM | 空闲 |
+| `02` | 每轮 20 次 TP=4 GEMM | 每轮 20 次原尺寸 GEMM |
+
+第 02 组先入队背景 GEMM，两条普通优先级 CUDA 流由同一个 event 放行。各自使用独立的输入、权重和输出缓冲区。两组的 TP=4 GEMM 输入使用相同的随机种子。
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influence_on_tp4_gemm.sh --dry-run
+```
+
+单跑一组可传 `--case-id 01` 或 `--case-id 02`。比较同一 rank 两组的 `gemm_ms` 以及从本轮共同起点计时的 `gemm_completion_ms`。第 02 组的 `background_gemm_ms` 记录背景 GEMM 序列耗时。
+
+导出 Nsight SQLite 后，向下方的分析入口传 `--mode gemm --no-ag --no-rs`。第 02 组额外传 `--background-gemm-count 20`，或填写本次每轮实际背景 GEMM 次数。`rounds.csv` 的 `gemm_overlap_background_gemm_pct` 表示 TP=4 GEMM 的 kernel 活跃时间有多少比例与背景 kernel 重叠。同尺寸的归一化对照见 [RMSNorm 实验](../nvls-collective-rmsnorm-background/README.md)。
+
 ### 4 卡 AG 与 NCCL-EP
 
 MoE dispatch/combine 与对称 AG 的四卡对照，以及 AG 的 SM 分区配置，见 [NVLS Collective QoS](../nvls-collective-qos/README.md)。
