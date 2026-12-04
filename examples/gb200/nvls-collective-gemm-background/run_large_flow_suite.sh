@@ -14,7 +14,7 @@ compute_name=gemm
 compute_label=GEMM
 benchmark_args=()
 case "${1:-}" in
-    gemm-tp4|comm-gemm|comm-pause-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
+    comm-gemm|comm-pause-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
     rmsnorm)
         compute_name=rmsnorm
         compute_label=RMSNorm
@@ -27,7 +27,6 @@ first_case=1
 last_case=5
 case "$suite" in
     gemm) last_case=13 ;;
-    gemm-tp4) last_case=2 ;;
     tma-ag)
         first_case=6
         last_case=9
@@ -35,9 +34,7 @@ case "$suite" in
 esac
 
 usage() {
-    if [[ "$suite" == gemm-tp4 ]]; then
-        printf 'Run TP4 GEMM alone and alongside full-size GEMM on %s (default: %s GPUs).\n' "$platform" "$default_gpus"
-    elif [[ "$suite" == comm-pause-gemm ]]; then
+    if [[ "$suite" == comm-pause-gemm ]]; then
         printf 'Sweep the AllGather pause in matched AG + RS + GEMM cases on GB200 (default: %s GPUs).\n' "$default_gpus"
     elif [[ "$suite" == comm-gemm ]]; then
         printf 'Run matched Green Context GEMM cases on %s, defaulting to %s GPUs on one host.\n' \
@@ -48,9 +45,9 @@ usage() {
         printf 'Run the %s %s large-flow cases on %s %s GPUs on one host by default.\n' \
             "$((last_case - first_case + 1))" "$suite_label" "$default_gpus" "$platform"
     fi
-    if [[ "$suite" != gemm-tp4 ]]; then
-        printf 'The default collective payload is %s MiB per rank.\n' "$default_size_mib"
-    fi
+    cat <<USAGE
+The default collective payload is $default_size_mib MiB per rank.
+USAGE
     if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
         printf 'This sweep defaults to 10 GEMMs per round and allows up to %s MiB per collective per rank.\n' \
             "$max_comm_size_mib"
@@ -72,6 +69,7 @@ USAGE
     cat <<USAGE
   --case-id NN        Run only the case with this two-digit ID
   --log-dir DIR       Parent directory for all case outputs
+  --size-mib N        Full AG output and full RS input per rank
   --$compute_name-count N     $compute_label calls per measured round
   --rounds N          Measured rounds per case
   --sample-khz N      GPU metric sampling rate in kHz
@@ -79,22 +77,14 @@ USAGE
                       Global ranks to profile
   --metrics-set SET   Nsight metric set alias or file:PATH
   --nsys PATH         Nsight Systems executable
+  --nccl-lib PATH     NCCL library (defaults to stock 2.32.3 for the TMA and CE suites)
   --dry-run           Show the commands without running the benchmark
   -h, --help
 USAGE
-    if [[ "$suite" != gemm-tp4 ]]; then
-        printf '%s\n' '  --size-mib N        Full AG output and full RS input per rank' \
-            '  --nccl-lib PATH     NCCL library (defaults to stock 2.32.3 for the TMA and CE suites)'
-        if [[ "$compute_name" == gemm ]]; then
-            printf '  --gemm-shape M,N,K  BF16 GEMM shape\n'
-        fi
+    if [[ "$compute_name" == gemm ]]; then
+        printf '  --gemm-shape M,N,K  BF16 GEMM shape\n'
     fi
     case "$suite" in
-        gemm-tp4)
-            printf '%s\n' \
-                '  --background-gemm-count N  Full-size GEMMs per measured round in case 02 (default: 20)' \
-                '  --skip-clock-reset         Profile with the current GPU clocks'
-            ;;
         gemm)
             cat <<'USAGE'
   --tma-ag            Use TMA AllGather in cases with AG (Blackwell or newer)
@@ -137,22 +127,10 @@ dry_run=false
 tma_ag=false
 tma_rs=false
 pause_cuda_graph=true
-background_gemm_count=20
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dry-run) dry_run=true; common_args+=("$1"); shift ;;
-        --skip-clock-reset)
-            [[ "$suite" == gemm-tp4 ]] || die "unknown suite argument: $1 (see --help)"
-            common_args+=("$1")
-            shift
-            ;;
-        --background-gemm-count)
-            [[ "$suite" == gemm-tp4 ]] || die "$1 requires the TP4 GEMM suite"
-            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "$1 needs a positive integer"
-            background_gemm_count="$2"
-            shift 2
-            ;;
         --no-cuda-graph)
             [[ "$suite" == comm-pause-gemm ]] || die "$1 requires the communication pause sweep"
             pause_cuda_graph=false
@@ -197,7 +175,6 @@ while (( $# )); do
         --log-dir|--gemm-shape|"--$compute_name-count"|--rounds|--sample-khz|--profile-ranks|--metrics-set|--nsys)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             [[ "$1" != --gemm-shape || "$compute_name" == gemm ]] || die "$1 requires the GEMM workload"
-            [[ "$1" != --gemm-shape || "$suite" != gemm-tp4 ]] || die "The TP4 GEMM shape is fixed at 4096,2048,7168"
             common_args+=("$1" "$2")
             shift 2
             ;;
@@ -269,7 +246,7 @@ elif [[ "$suite" == comm-pause-gemm ]]; then
     required_nccl_version=2.32.3-cta-pause
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-cta-with-pause/$build_dir/lib/libnccl.so.2}"
 fi
-if [[ "$suite" != gemm && "$suite" != gemm-tp4 && "$suite" != comm-gemm ]]; then
+if [[ "$suite" != gemm && "$suite" != comm-gemm ]]; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3/$build_dir/lib/libnccl.so.2}"
     if ! $dry_run && [[ -z "$selected_case_id" ]]; then
         check_nccl_library "$nccl_lib" "$required_nccl_version"
@@ -337,12 +314,6 @@ run_comm_pause_group() {
 }
 
 case "$suite" in
-    gemm-tp4)
-        tp4_args=(--gemm --no-ag --no-rs --gemm-shape 4096,2048,7168)
-        run_case 01 'TP4 GEMM baseline' "${tp4_args[@]}"
-        run_case 02 'TP4 GEMM alongside full-size GEMM' "${tp4_args[@]}" \
-            --background-gemm-count "$background_gemm_count"
-        ;;
     comm-pause-gemm)
         case_number=1
         run_comm_pause_group "$ag_ctas" "$rs_ctas" "${pauses[@]}"

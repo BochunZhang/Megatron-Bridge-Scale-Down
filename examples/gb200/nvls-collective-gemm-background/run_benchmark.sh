@@ -51,9 +51,6 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --dry-run           Show commands without touching GPUs or creating files
   -h, --help
 USAGE
-    if [[ "$compute_name" == gemm ]]; then
-        printf '%s\n' '  --background-gemm-count N  Run N full-size GEMMs per round alongside the foreground GEMM (eager only)'
-    fi
 }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -82,7 +79,6 @@ nccl_lib="${NCCL_LIB:-}"
 metrics_set="file:$script_dir/gb200-hbm-nvlink.config"
 shape=4096,8192,7168
 compute_count=20
-background_gemm_count=0
 rounds=10
 profile_ranks=all
 size_mib=1024
@@ -146,12 +142,6 @@ while (( $# )); do
             [[ "${2:-}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( $2 <= 4294967295 )) \
                 || die "--ag-pause-cycles needs a nonnegative uint32 cycle count"
             ag_pause_cycles="$2"
-            shift 2
-            ;;
-        --background-gemm-count)
-            [[ "$compute_name" == gemm ]] || die "$1 requires the GEMM workload"
-            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "$1 needs a positive integer"
-            background_gemm_count="$2"
             shift 2
             ;;
         --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|"--$compute_name-count"|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|"--delay-$compute_name")
@@ -236,15 +226,6 @@ fi
 if [[ -z "$collectives" ]]; then
     [[ "$mode" != "no-$compute_name" ]] || die "enable AllGather, ReduceScatter, or $compute_label"
     mode="$compute_name"
-fi
-background_gemm_args=()
-background_gemm_tag=
-if [[ "$background_gemm_count" != 0 ]]; then
-    [[ "$mode" == gemm && -z "$collectives" ]] || die "--background-gemm-count requires --gemm --no-ag --no-rs"
-    ! $cuda_graph || die "--background-gemm-count requires eager runs"
-    [[ "$green_ag" == 0 && "$green_rs" == 0 ]] || die "--background-gemm-count requires a full GPU"
-    background_gemm_args=(--background-gemm-count "$background_gemm_count")
-    background_gemm_tag="-full-background-gemms${background_gemm_count}"
 fi
 
 [[ "$total_gpus" =~ ^[1-9][0-9]{0,5}$ ]] || die "--gpus needs a positive total GPU count"
@@ -406,7 +387,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${background_gemm_tag}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {
@@ -502,7 +483,6 @@ for mode in "${modes[@]}"; do
         --gpus "$total_gpus" "--$compute_name-count" "$compute_count" --rounds "$rounds"
         --frequency-hz "$frequency_hz" "${nccl_args[@]+"${nccl_args[@]}"}"
         "${collective_args[@]+"${collective_args[@]}"}" "${green_args[@]+"${green_args[@]}"}"
-        "${background_gemm_args[@]+"${background_gemm_args[@]}"}"
     )
     if [[ -n "$green_tag" ]]; then
         cuda_home="${CUDA_HOME:-/usr/local/cuda}"

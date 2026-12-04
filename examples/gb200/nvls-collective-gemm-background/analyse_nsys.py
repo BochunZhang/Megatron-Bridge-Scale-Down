@@ -22,7 +22,6 @@ from typing import NamedTuple
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ROUNDS = 10
 COMPUTE_NAMES = {"gemm": "GEMM", "rmsnorm": "RMSNorm"}
-BACKGROUND_GEMM = "background_gemm"
 DELAY_KERNEL = re.compile(r"(?:^|::|\s)spin_kernel(?:\(.*\))?$")
 TMA_AG_KERNEL = "ncclSymkDevKernel_AllGather_TmaSTMC"
 COLLECTIVE_OPS = {
@@ -158,10 +157,7 @@ def _ce_shard_bytes(shards: set[int | None]) -> int | None:
 
 
 def _eager_kernels(db: sqlite3.Connection, labels: list[str], *, compute: str) -> tuple[Launches, int | None]:
-    operations = rf"ag|rs|{compute}/\d+"
-    if compute == "gemm":
-        operations += rf"|{BACKGROUND_GEMM}/\d+"
-    op_label = re.compile(rf"nvls-{compute}/(\d+)/(\d+)/({operations})")
+    op_label = re.compile(rf"nvls-{compute}/(\d+)/(\d+)/(ag|rs|{compute}/\d+)")
     ce_label = re.compile(rf"nvls-{compute}/(\d+)/(\d+)/ag-ce/(\d+)")
     ce_labels = {}
     shards: set[int | None] = set()
@@ -392,13 +388,11 @@ def _rounds(
     graph_replay: bool,
     ag_shard_bytes: int | None,
     compute: str = "gemm",
-    background_gemm_count: int = 0,
 ) -> tuple[list[OutputRow], dict[tuple[int, int, str], list[Interval]], list[str]]:
     compute_ops = (
         (compute,) if graph_replay and compute_count else tuple(f"{compute}/{index}" for index in range(compute_count))
     )
-    background_ops = tuple(f"{BACKGROUND_GEMM}/{index}" for index in range(background_gemm_count))
-    operations = collectives + compute_ops + background_ops
+    operations = collectives + compute_ops
     captured_ranks = range(rank_offset, rank_offset + ranks)
     trials = range(round_count)
     expected = {(rank, trial, op) for rank in captured_ranks for trial in trials for op in operations}
@@ -448,8 +442,6 @@ def _rounds(
                     )
             if compute_ops:
                 by_op[compute] = [k for op in compute_ops for k in kernels[rank, trial, op]]
-            if background_ops:
-                by_op[BACKGROUND_GEMM] = [k for op in background_ops for k in kernels[rank, trial, op]]
             if not graph_replay:
                 streams = [{(k.green_context, k.stream) for k in launches} for launches in by_op.values()]
                 if any(len(ids) != 1 for ids in streams) or len(set().union(*streams)) != len(streams):
@@ -479,20 +471,6 @@ def _rounds(
                 overlap = None
             if overlap is not None and not overlap:
                 overlap_errors.append(f"rank {rank}, round {trial}")
-            background_fields: OutputRow = {}
-            if background_ops:
-                background_spans = spans[BACKGROUND_GEMM]
-                background_overlap = _intersection(compute_spans, background_spans)
-                overlap_ns = _duration(background_overlap)
-                windows[gpu, trial, BACKGROUND_GEMM] = background_spans
-                windows[gpu, trial, "gemm_background_gemm"] = background_overlap
-                background_fields = {
-                    "background_gemm_start_ns": background_spans[0][0],
-                    "background_gemm_end_ns": background_spans[-1][1],
-                    "background_gemm_active_ns": _duration(background_spans),
-                    "gemm_overlap_background_gemm_ns": overlap_ns,
-                    "gemm_overlap_background_gemm_pct": overlap_ns / _duration(compute_spans) * 100,
-                }
             ag_start, ag_end = (ag_spans[0][0], ag_spans[-1][1]) if ag_spans else (None, None)
             rs_ns = _duration(rs_spans)
             rows.append(
@@ -523,7 +501,6 @@ def _rounds(
                     "rs_overlap_ag_pct": _duration(ag_rs) / rs_ns * 100 if rs_ns and ag_spans else None,
                     f"rs_overlap_{compute}_pct": _duration(rs_compute) / rs_ns * 100 if rs_ns else None,
                     f"rs_overlap_ag_{compute}_pct": _duration(triple) / rs_ns * 100 if rs_ns and ag_spans else None,
-                    **background_fields,
                 }
             )
     for trial in range(1, round_count):
@@ -760,10 +737,6 @@ def main(*, compute: str = "gemm") -> int:
         type=int,
         help=f"Expected {compute_name} calls per round in {compute_name} mode (infer if omitted)",
     )
-    if compute == "gemm":
-        parser.add_argument("--background-gemm-count", type=int, help="Expected full-size background GEMMs per round")
-    else:
-        parser.set_defaults(background_gemm_count=None)
     parser.add_argument("--frequency-hz", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -781,8 +754,6 @@ def main(*, compute: str = "gemm") -> int:
         parser.error("Expected nonnegative rank offset")
     if args.compute_count is not None and args.compute_count <= 0:
         parser.error(f"Expected positive {compute_name} count")
-    if args.background_gemm_count is not None and (args.background_gemm_count <= 0 or not has_compute or collectives):
-        parser.error("--background-gemm-count must be positive and requires --mode gemm --no-ag --no-rs")
     payload = (args.size_mib or 0) << 20
     metric_region = collectives[-1] if collectives else compute
     try:
@@ -797,8 +768,6 @@ def main(*, compute: str = "gemm") -> int:
             ):
                 raise ValueError("Trace declares an SM partition incompatible with the workload")
             graph_replay = graph_count is not None
-            if args.background_gemm_count and graph_replay:
-                raise ValueError("--background-gemm-count requires an eager trace")
             compute_count = 0
             if graph_count is not None:
                 compute_count = graph_count
@@ -823,7 +792,6 @@ def main(*, compute: str = "gemm") -> int:
                 graph_replay=graph_replay,
                 ag_shard_bytes=ag_shard_bytes,
                 compute=compute,
-                background_gemm_count=args.background_gemm_count or 0,
             )
             ag_transport = _ag_transport(kernels, ag_shard_bytes=ag_shard_bytes)
             green_context_ids = _green_context_ids(kernels, green_sms) if green_sms else {}
@@ -852,14 +820,6 @@ def main(*, compute: str = "gemm") -> int:
             summary["delay_us"] = delays_us
         if green_sms:
             summary.update(green_sms=green_sms, green_context_ids=green_context_ids)
-        if args.background_gemm_count:
-            overlap_pct = [row["gemm_overlap_background_gemm_pct"] for row in rounds]
-            summary["background_gemms_per_round"] = args.background_gemm_count
-            summary["gemm_overlap_background_gemm_pct"] = {
-                "median": median(overlap_pct),
-                "min": min(overlap_pct),
-                "max": max(overlap_pct),
-            }
         (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if overlap_errors and not delays_us:
             raise ValueError(f"Missing requested GPU overlap for {len(overlap_errors)} launches: {overlap_errors[:6]}")

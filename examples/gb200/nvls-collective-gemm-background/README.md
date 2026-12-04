@@ -22,29 +22,20 @@ bash examples/gb200/nvls-collective-gemm-background/run_benchmark.sh \
 
 `--no-gemm` 单跑通信对照。`--dry-run` 查看对应的采集命令和启用的时钟操作。默认 GPU 指标配置面向 GB200，H20 和 H800 采集时可用 `--metrics-set gh100`。 [Nsight Systems GPU 指标](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#available-metrics)
 
-### 全尺寸 GEMM 对 TP=4 GEMM 的影响
+### 通信对 TP=4 GEMM 的影响
 
 | 配置 | 输入 | 每卡 BF16 权重 | 每卡输出 |
 | --- | --- | --- | --- |
 | 默认 | `4096 × 7168` | `7168 × 8192`，58,720,256 参数，112 MiB | `4096 × 8192` |
 | TP=4 | `4096 × 7168` | `7168 × 2048`，14,680,064 参数，28 MiB | `4096 × 2048` |
 
-TP=4 用例沿输出维 `N` 做列并行分片。每卡仍处理 4096 个 token，每个 token 的输入宽度仍为 7168。两组都使用整卡 SM 调度和 eager 启动。
-
-| 组号 | 测量负载 | 背景负载 |
-| --- | --- | --- |
-| `01` | 每轮 20 次 TP=4 GEMM | 空闲 |
-| `02` | 每轮 20 次 TP=4 GEMM | 每轮 20 次原尺寸 GEMM |
-
-第 02 组先入队背景 GEMM，两条普通优先级 CUDA 流由同一个 event 放行。各自使用独立的输入、权重和输出缓冲区。两组的 TP=4 GEMM 输入使用相同的随机种子。
+TP=4 用例沿输出维 `N` 做列并行分片，每卡保持 4096 个 token 和 7168 维输入。套件复用下方的 Green Context 通信扫描。每档使用相同的 SM 配额，依次运行纯 TP=4 GEMM 和 TP=4 GEMM 加通信，分别测 AG、RS 和 AG + RS 的影响。默认每轮执行 10 次 GEMM，每项通信的每卡逻辑载荷为 4096 MiB。
 
 ```bash
-bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influence_on_tp4_gemm.sh --dry-run
+bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influence_on_tp4_gemm.sh --dry-run
 ```
 
-单跑一组可传 `--case-id 01` 或 `--case-id 02`。比较同一 rank 两组的 `gemm_ms` 以及从本轮共同起点计时的 `gemm_completion_ms`。第 02 组的 `background_gemm_ms` 记录背景 GEMM 序列耗时。
-
-导出 Nsight SQLite 后，向下方的分析入口传 `--mode gemm --no-ag --no-rs`。第 02 组额外传 `--background-gemm-count 20`，或填写本次每轮实际背景 GEMM 次数。`rounds.csv` 的 `gemm_overlap_background_gemm_pct` 表示 TP=4 GEMM 的 kernel 活跃时间有多少比例与背景 kernel 重叠。同尺寸的归一化对照见 [RMSNorm 实验](../nvls-collective-rmsnorm-background/README.md)。
+默认 4 卡共跑 23 组，其中 `22` 与 `23` 是 AG + RS 的配对用例，可用 `--case-id NN` 单独运行。比较同一 rank 配对用例的 `gemm_ms`，并用 Nsight trace 核对实际重叠。同尺寸的归一化对照见 [RMSNorm 实验](../nvls-collective-rmsnorm-background/README.md)。
 
 ### 4 卡 AG 与 NCCL-EP
 
@@ -86,9 +77,9 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_l
 
 `01` 组在整卡上单独运行 GEMM。之后依次扫描 AG 和 RS，从 1 CTA 到各自上限。每档先采集 baseline，保留通信分区并只运行 GEMM，再采集 influence，在相同分区配置上执行通信与 GEMM。最后两组使用各自上限，同时保留 AG 和 RS 分区，分别采集两项通信都空闲和两项通信都运行的情况。用各 rank 计时 JSON 的 `gemm_ms` 做同组配对比较。
 
-两个入口默认每轮连续执行 10 次 GEMM。GB200 默认每卡 AG 输出和 RS 输入各为 4096 MiB，每组采集 10 轮，GPU Metrics 以 20 kHz 采样。4 卡的 1024 MiB 采集中，AG 4 CTA 和 RS 6 CTA 的完成时间约为 2.1 ms，10 次同形状 GEMM 约为 2.9–3.2 ms。4096 MiB 为延长重叠窗口留出余量，覆盖率以实际 trace 为准。
+这些入口默认每轮连续执行 10 次 GEMM。GB200 默认每卡 AG 输出和 RS 输入各为 4096 MiB，每组采集 10 轮，GPU Metrics 以 20 kHz 采样。4 卡的 1024 MiB 采集中，AG 4 CTA 和 RS 6 CTA 的完成时间约为 2.1 ms，10 次默认形状 GEMM 约为 2.9–3.2 ms。4096 MiB 为延长重叠窗口留出余量，覆盖率以实际 trace 为准。
 
-Hopper 8 卡入口默认每卡 AG 输出和 RS 输入各为 8192 MiB，每组采集 3 轮。GPU Metrics 以 2 kHz 采样，只采集 DRAM 读写与 NVLink 收发的请求和响应用户数据，提供流量计数、GB/s 和吞吐占比。两个入口均可用 `--size-mib N` 指定每项通信每卡的逻辑载荷，上限为 8192 MiB。CUDA 和 NVTX 时间线用于匹配实际重叠的 GEMM kernel。 [Hopper 指标配置](hopper-hbm-nvlink.config)
+Hopper 8 卡入口默认每卡 AG 输出和 RS 输入各为 8192 MiB，每组采集 3 轮。GPU Metrics 以 2 kHz 采样，只采集 DRAM 读写与 NVLink 收发的请求和响应用户数据，提供流量计数、GB/s 和吞吐占比。可用 `--size-mib N` 指定每项通信每卡的逻辑载荷，上限为 8192 MiB。CUDA 和 NVTX 时间线用于匹配实际重叠的 GEMM kernel。 [Hopper 指标配置](hopper-hbm-nvlink.config)
 
 | 平台 | 总卡数 | AG 上限（CTA） | RS 上限（CTA） | 用例数 |
 | --- | ---: | ---: | ---: | ---: |
@@ -112,7 +103,7 @@ bash examples/gb200/nvls-collective-gemm-background/run_gb200_comm_influnce_on_g
     --gpus 32 --nnodes 8 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --dry-run
 ```
 
-两个入口都支持 `--case-id NN` 选择单组。执行采集时去掉 `--dry-run`。
+可用 `--case-id NN` 选择单组。执行采集时去掉 `--dry-run`。
 
 ### AG pause 下通信对 GEMM 的影响
 

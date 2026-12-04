@@ -339,43 +339,6 @@ def test_tma_trace_uses_collective_kernel_names_and_rs_marker(monkeypatch, graph
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("offset, overlap_ns", [(0, 8), (40, 0)], ids=["partial", "serialized"])
-def test_background_gemm_trace_measures_foreground_overlap(monkeypatch, offset, overlap_ns):
-    spec = importlib.util.spec_from_file_location("gb200_nvls_gemm_analyse", EXAMPLE / "analyse_nsys.py")
-    assert spec is not None and spec.loader is not None
-    analyse = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(analyse)
-    records = [
-        ("nvls-gemm/0/0/gemm/0", 10, 20, 1, 0, 1, "gemm_kernel", 1, 0, 0, 1),
-        ("nvls-gemm/0/0/gemm/1", 27, 32, 1, 0, 1, "gemm_kernel", 1, 0, 0, 2),
-        ("nvls-gemm/0/0/background_gemm/0", 12 + offset, 16 + offset, 1, 0, 2, "gemm_kernel", 1, 0, 0, 3),
-        ("nvls-gemm/0/0/background_gemm/1", 19 + offset, 30 + offset, 1, 0, 2, "gemm_kernel", 1, 0, 0, 4),
-    ]
-    monkeypatch.setattr(analyse, "_activity_records", Mock(return_value=records))
-    kernels, shard = analyse._eager_kernels(None, [record[0] for record in records], compute="gemm")
-    rows, windows, overlap_errors = analyse._rounds(
-        kernels,
-        ranks=1,
-        rank_offset=0,
-        round_count=1,
-        payload=0,
-        collectives=(),
-        compute_count=2,
-        graph_replay=False,
-        ag_shard_bytes=shard,
-        background_gemm_count=2,
-    )
-    assert not overlap_errors
-    assert rows[0]["gemm_active_ns"] == 15
-    assert rows[0]["background_gemm_active_ns"] == 15
-    assert rows[0]["background_gemm_start_ns"] == 12 + offset
-    assert rows[0]["background_gemm_end_ns"] == 30 + offset
-    assert rows[0]["gemm_overlap_background_gemm_ns"] == overlap_ns
-    assert rows[0]["gemm_overlap_background_gemm_pct"] == pytest.approx(overlap_ns / 15 * 100)
-    assert windows[0, 0, "gemm_background_gemm"] == ([(12, 16), (19, 20), (27, 30)] if overlap_ns else [])
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("suite", "gpus", "metrics_set", "compute", "shape"),
     [
@@ -474,42 +437,15 @@ def test_large_flow_suite_writes_numbered_outputs(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("options", "case_ids", "background_count"),
-    [
-        pytest.param((), ("01", "02"), "20", id="matched-pair"),
-        pytest.param(("--case-id", "02", "--background-gemm-count", "32"), ("02",), "32", id="single-case"),
-    ],
-)
-def test_tp4_gemm_suite_keeps_the_same_foreground(monkeypatch, tmp_path, options, case_ids, background_count):
-    monkeypatch.setenv("RUN_TIME", "20261201-123456")
-    launcher = EXAMPLE / "run_gb200_gemm_influence_on_tp4_gemm.sh"
-    log_root = tmp_path / "bench logs"
+def test_tp4_comm_suite_rejects_a_gemm_shape_override():
+    launcher = EXAMPLE / "run_gb200_comm_influence_on_tp4_gemm.sh"
     result = subprocess.run(
-        ["bash", str(launcher), "--dry-run", "--log-dir", str(log_root), "--gemm-count", "18", *options],
-        cwd=tmp_path,
-        check=True,
+        [str(launcher), "--dry-run", "--gemm-shape", "4096,8192,7168"],
         capture_output=True,
         text=True,
     )
-    commands = [shlex.split(line) for line in result.stdout.splitlines()]
-    launches = [cmd for cmd in commands if str(EXAMPLE / "benchmark.py") in cmd]
-    assert tuple(cmd[0] for cmd in commands if cmd and cmd[0].isdigit()) == case_ids
-    for case_id, launch in zip(case_ids, launches, strict=True):
-        assert {"--gemm", "--no-ag", "--no-rs"}.issubset(launch)
-        assert "--cuda-graph" not in launch
-        assert launch[launch.index("--gemm-shape") + 1] == "4096,2048,7168"
-        assert launch[launch.index("--gemm-count") + 1] == "18"
-        output_dir = Path(launch[launch.index("--output-dir") + 1])
-        assert output_dir.parent == log_root
-        assert output_dir.name.startswith(f"{case_id}-gemm-only-gemms18-")
-        if case_id == "01":
-            assert "--background-gemm-count" not in launch
-            assert "full-background-gemms" not in output_dir.name
-        else:
-            assert launch[launch.index("--background-gemm-count") + 1] == background_count
-            assert f"-full-background-gemms{background_count}-" in output_dir.name
-    assert not log_root.exists()
+    assert result.returncode == 1
+    assert "The TP4 GEMM shape is fixed at 4096,2048,7168" in result.stderr
 
 
 @pytest.mark.unit
@@ -661,14 +597,24 @@ def test_transport_suites_pair_cases_and_select_nccl_build(
         pytest.param("gb200", 16, 1, 2, id="gb200-16"),
         pytest.param("gb200", 32, 1, 1, id="gb200-32"),
         pytest.param("gb200", 64, 1, 1, id="gb200-64"),
+        pytest.param("gb200-tp4", 4, 4, 6, id="gb200-tp4-4-default"),
+        pytest.param("gb200-tp4", 8, 2, 4, id="gb200-tp4-8"),
+        pytest.param("gb200-tp4", 16, 1, 2, id="gb200-tp4-16"),
+        pytest.param("gb200-tp4", 32, 1, 1, id="gb200-tp4-32"),
+        pytest.param("gb200-tp4", 64, 1, 1, id="gb200-tp4-64"),
         pytest.param("hopper", 8, 2, 2, id="h20-8"),
     ],
 )
 def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_path, platform, gpus, ag_cap, rs_cap):
     monkeypatch.setenv("RUN_TIME", "20261201-123456")
-    script_prefix = "run_gb200" if platform == "gb200" else "run_hopper_8gpu"
-    script = EXAMPLE / f"{script_prefix}_comm_influnce_on_gemm.sh"
-    gpu_args = ["--gpus", str(gpus)] if platform == "gb200" and gpus != 4 else []
+    hopper = platform == "hopper"
+    script_name = {
+        "gb200": "run_gb200_comm_influnce_on_gemm.sh",
+        "gb200-tp4": "run_gb200_comm_influence_on_tp4_gemm.sh",
+        "hopper": "run_hopper_8gpu_comm_influnce_on_gemm.sh",
+    }[platform]
+    script = EXAMPLE / script_name
+    gpu_args = ["--gpus", str(gpus)] if not hopper and gpus != 4 else []
     log_root = tmp_path / "bench logs"
     output = subprocess.check_output([str(script), "--dry-run", "--log-dir", str(log_root), *gpu_args], text=True)
     commands = [shlex.split(line) for line in output.splitlines()]
@@ -678,12 +624,12 @@ def test_comm_influence_suite_pairs_idle_and_active_partitions(monkeypatch, tmp_
     partitions.append((ag_cap, rs_cap))
     case_ids = [f"{i:02d}" for i in range(1, 2 * len(partitions) + 2)]
     assert [cmd[0] for cmd in commands if cmd and cmd[0].isdigit()] == case_ids
-    assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (len(case_ids) if platform == "gb200" else 0)
-    hopper = platform == "hopper"
+    assert sum("--reset-gpu-clocks" in cmd for cmd in commands) == (0 if hopper else len(case_ids))
     metrics_file = "hopper-hbm-nvlink.config" if hopper else "gb200-hbm-nvlink.config"
     assert (EXAMPLE / metrics_file).is_file()
     frequency_hz = "2000" if hopper else "20000"
     benchmark_defaults = {
+        "--gemm-shape": "4096,2048,7168" if platform == "gb200-tp4" else "4096,8192,7168",
         "--size-mib": "8192" if hopper else "4096",
         "--gemm-count": "10",
         "--rounds": "3" if hopper else "10",
