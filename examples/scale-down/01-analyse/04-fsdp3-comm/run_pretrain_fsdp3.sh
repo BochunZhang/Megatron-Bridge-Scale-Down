@@ -64,6 +64,7 @@ RUN_DATE="${RUN_DATE:-$(date +%y%m%d-%H%M%S)}"
 RUN_NAME=""
 STABLE_RESULT_DIR=false
 UNLOCK_GPU_CLOCKS=false
+KEEP_GPU_CLOCKS=false
 DRY_RUN=false
 PRINT_RESULT_DIR=false
 RESUME=false
@@ -147,8 +148,9 @@ Options:
                                  (moe_router_force_load_balancing), so tokens spread
                                  uniformly over experts; benchmark only, the loss is
                                  not meaningful. Names get "-fb"
-  --dtype|--precision bf16|mxfp8|nvfp4|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa
+  --dtype|--precision bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa
                                  Compute mode (default: bf16)
+                                 fp8-linear-fp8-dpa uses tensorwise FP8 with FP8 parameter gather.
   --mxfp8                        Same as --dtype mxfp8
   --grad-comm-dtype bf16|fp32    Gradient reduce-scatter dtype for FSDP2/3
                                  (default: follow the recipe)
@@ -190,6 +192,7 @@ Options:
   --results-root PATH            Result root
   --override KEY=VALUE           Additional run_recipe.py override (repeatable)
   --unlock                       Restore automatic GPU clocks (TDP lock by default)
+  --keep-gpu-clocks              Use the system's current GPU clock policy
   --resume                       Skip a completed case; archive a failed or
                                  incomplete result and rerun it
   --dry-run                      Print the resolved command and exit
@@ -280,6 +283,7 @@ while [[ $# -gt 0 ]]; do
         --stable-result-dir) STABLE_RESULT_DIR=true; shift;;
         --override) need_value "$@"; EXTRA_OVERRIDES+=("$2"); shift 2;;
         --unlock) UNLOCK_GPU_CLOCKS=true; shift;;
+        --keep-gpu-clocks) KEEP_GPU_CLOCKS=true; shift;;
         --resume) RESUME=true; shift;;
         --dry-run) DRY_RUN=true; shift;;
         --print-result-dir) PRINT_RESULT_DIR=true; shift;;
@@ -302,9 +306,13 @@ DENSE=false
 [[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b ]] && DENSE=true
 RECIPE="${RECIPE:-${DEFAULT_RECIPE}}"
 case "${DTYPE}" in
-    bf16|mxfp8|nvfp4|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa) ;;
-    *) echo "--precision must be bf16, mxfp8, nvfp4, mxfp8-linear-fp8-dpa, or nvfp4-linear-fp8-dpa" >&2; exit 2;;
+    bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa) ;;
+    *) echo "Unsupported --precision ${DTYPE}. See --help for supported modes." >&2; exit 2;;
 esac
+if [[ "${KEEP_GPU_CLOCKS}" == true && "${UNLOCK_GPU_CLOCKS}" == true ]]; then
+    echo "--keep-gpu-clocks and --unlock are mutually exclusive" >&2
+    exit 2
+fi
 case "${PROFILE}" in none|nsys|pytorch) ;; *) echo "--profile must be none, nsys or pytorch" >&2; exit 2;; esac
 if [[ "${PROFILE}" == pytorch && -n "${METRIC_FREQUENCY}" ]]; then
     echo "--metric requires Nsight Systems and cannot be used with --profile pytorch" >&2; exit 2
@@ -742,6 +750,11 @@ case "${DISPATCHER}" in
         ;;
 esac
 case "${DTYPE}" in
+    fp8-linear-fp8-dpa)
+        OVERRIDES+=("mixed_precision.fp8=hybrid" "mixed_precision.fp8_recipe=tensorwise"
+            "mixed_precision.fp8_param_gather=true" "mixed_precision.reuse_grad_buf_for_mxfp8_param_ag=false")
+        [[ "${DENSE}" == false ]] && OVERRIDES+=("model.moe_router_padding_for_fp8=true")
+        ;;
     mxfp8|mxfp8-linear-fp8-dpa)
         OVERRIDES+=("mixed_precision.fp8=e4m3" "mixed_precision.fp8_recipe=mxfp8" "mixed_precision.fp8_param_gather=false" "mixed_precision.reuse_grad_buf_for_mxfp8_param_ag=false")
         [[ "${DENSE}" == false ]] && OVERRIDES+=("model.moe_router_padding_for_fp8=true")
@@ -844,7 +857,11 @@ if (( ${#WORKER_ENV[@]} > 0 )); then
     COMMAND+=(env "${WORKER_ENV[@]}")
 fi
 COMMAND+=(uv run --no-sync python "${TRAIN_ARGS[@]}")
-GPU_CLOCK_MODE=$(gpu_clock_mode "${UNLOCK_GPU_CLOCKS}")
+if [[ "${KEEP_GPU_CLOCKS}" == true ]]; then
+    GPU_CLOCK_MODE=system
+else
+    GPU_CLOCK_MODE=$(gpu_clock_mode "${UNLOCK_GPU_CLOCKS}")
+fi
 
 INFO=(
     "model=${MODEL}" "recipe=${RECIPE}" "fsdp=${FSDP_LEVEL}" "overlap=${OVERLAP}" "symmetric=${SYMMETRIC}" "dtype=${DTYPE}" "layers=${LAYERS_TAG}" "attention=${ATTENTION}"
@@ -882,7 +899,9 @@ fi
 source "${REPO_ROOT}/scripts/scale-down/common/gloo_socket_ifname.sh"
 resolve_gloo_socket_ifname "${NNODES}" >&2
 INFO+=("gloo_socket_ifname=${GLOO_SOCKET_IFNAME}")
-configure_gpu_clocks "${UNLOCK_GPU_CLOCKS}"
+if [[ "${KEEP_GPU_CLOCKS}" == false ]]; then
+    configure_gpu_clocks "${UNLOCK_GPU_CLOCKS}"
+fi
 if [[ -n "${ARCHIVE_DIR}" ]]; then
     mv "${RESULT_DIR}" "${ARCHIVE_DIR}"
     echo "archived incomplete or failed attempt: ${ARCHIVE_DIR}" >&2

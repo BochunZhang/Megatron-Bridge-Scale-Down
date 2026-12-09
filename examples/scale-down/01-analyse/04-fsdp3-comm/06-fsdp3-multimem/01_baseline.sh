@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Licensed under the Apache License, Version 2.0.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "${script_dir}/../../../../.." && pwd)"
+model=27b
+num_experts=""
+gpu_override=""
+output_dir="${RESULTS_ROOT:-${repo_root}/results/01-analyse/04-fsdp3-comm}/06-fsdp3-multimem/01-baseline/$(date +%y%m%d-%H%M%S)"
+run_options=()
+
+usage() {
+    cat <<'USAGE'
+Usage: 01_baseline.sh [--model 27b|2.4t] [--num-experts N] [--gpu N]
+                      [--output-dir DIR] [--dry-run]
+
+Profiles a single-node Megatron-FSDP3 run with serialized, high-priority
+multimem AllGather and ReduceScatter. The default is 27B with eight full-attention
+layers. The 2.4T model uses four full-attention layers and 64 experts by default.
+GB200 uses four GPUs by default and accepts --gpu. H20 and H800 use every visible GPU.
+Hopper cases share attention head dimension 128 for the FP8 DPA comparison.
+USAGE
+}
+
+die() { printf '%s\n' "$*" >&2; exit 2; }
+
+while (( $# )); do
+    case "$1" in
+        --model|--num-experts|--gpu|--output-dir)
+            [[ -n "${2:-}" && "$2" != -* ]] || die "$1 requires a value"
+            case "$1" in
+                --model) model="$2";;
+                --num-experts) num_experts="$2";;
+                --gpu) gpu_override="$2";;
+                --output-dir) output_dir="$2";;
+            esac
+            shift 2
+            ;;
+        --dry-run) run_options+=(--dry-run); shift;;
+        -h|--help) usage; exit 0;;
+        *) die "Unknown option: $1";;
+    esac
+done
+
+case "${model}" in
+    27b)
+        [[ -z "${num_experts}" ]] || die "--num-experts requires --model 2.4t"
+        model_args=(--num-layers 8)
+        ;;
+    2.4t)
+        num_experts="${num_experts:-64}"
+        [[ "${num_experts}" =~ ^[1-9][0-9]*$ ]] || die "--num-experts must be a positive integer"
+        model_args=(--num-layers 4 --num-experts "${num_experts}" --dispatcher alltoall)
+        ;;
+    *) die "--model must be 27b or 2.4t";;
+esac
+
+inventory=$(bash "${repo_root}/scripts/scale-down/common/nvidia_gpu_info.sh")
+IFS=$'\t' read -r gpu_model visible_gpus <<< "${inventory}"
+hardware_args=()
+head_dim_tag=""
+hopper=false
+case " ${gpu_model} " in
+    *" GB200 "*) gpus="${gpu_override:-4}";;
+    *" H20 "*|*" H800 "*)
+        [[ -z "${gpu_override}" ]] || die "Hopper uses all visible GPUs. Select them with CUDA_VISIBLE_DEVICES."
+        gpus="${visible_gpus}"
+        hopper=true
+        # Keep the attention projections identical across the Hopper precision cases.
+        hardware_args=(--override model.kv_channels=128)
+        head_dim_tag="-head_dim_128"
+        ;;
+    *) die "Unsupported GPU model for this baseline: ${gpu_model}";;
+esac
+[[ "${gpus}" =~ ^[1-9][0-9]?$ ]] || die "--gpu must be a positive GPU count"
+(( gpus >= 3 && gpus <= visible_gpus )) ||
+    die "Multimem requires at least three GPUs. Requested ${gpus}, visible ${visible_gpus}."
+printf 'FSDP3 multimem on %s, DP=%s, results=%s\n' "${gpu_model}" "${gpus}" "${output_dir}" >&2
+
+# This is a single-node torchrun job, so Gloo can use loopback on any host.
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
+common=(
+    --model "${model}" "${model_args[@]}" --full --seq 4096
+    --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "${gpus}" --nproc-per-node "${gpus}" --nnodes 1 --node-rank 0
+    --mbs 1 --gbs "$((4 * gpus))" --cuda-graph off --keep-gpu-clocks
+    --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'
+    --override dataset.create_attention_mask=false
+    --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 --nsys-report-only
+    --results-root "${output_dir}" --stable-result-dir
+    ${hardware_args[@]+"${hardware_args[@]}"} ${run_options[@]+"${run_options[@]}"}
+)
+
+failed=0
+run_case() {
+    local precision="$1" ag_dtype="$2" rs_dtype="$3"
+    local name="train_${precision}-ag_${ag_dtype}-rs_${rs_dtype}${head_dim_tag}"
+    if ! env -u NCCL_ALGO -u NCCL_PROTO NCCL_COMM_SPLIT_SHARE_RESOURCES=0 \
+        bash "${script_dir}/../run_pretrain_fsdp3.sh" "${common[@]}" \
+        --precision "${precision}" --grad-comm-dtype "${rs_dtype}" --run-name "${name}"; then
+        printf 'Failed baseline case %s\n' "${name}" >&2
+        failed=1
+    fi
+}
+
+run_case bf16 bf16 bf16
+run_case bf16 bf16 fp32
+if [[ "${hopper}" == true ]]; then
+    run_case fp8-linear-fp8-dpa fp8 fp32
+fi
+exit "${failed}"

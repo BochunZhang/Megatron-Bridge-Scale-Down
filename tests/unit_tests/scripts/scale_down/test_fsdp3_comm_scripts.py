@@ -59,6 +59,58 @@ def _sweep(tmp_path: Path, *args: str) -> list[str]:
     return _commands(result.stderr)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("gpu_model", "visible_devices", "gpus", "moe"),
+    [
+        ("NVIDIA GB200", "", 4, False),
+        ("NVIDIA H800 80GB HBM3", "", 8, False),
+        ("NVIDIA H20", "1,3,5,GPU-00000007", 4, True),
+    ],
+)
+def test_multimem_baseline_uses_platform_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gpu_model: str, visible_devices: str, gpus: int, moe: bool
+) -> None:
+    inventory = "\n".join(f"{index}, GPU-{index:08x}, {gpu_model}" for index in range(8))
+    nvidia_smi = tmp_path / "nvidia-smi"
+    nvidia_smi.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(inventory)}\n")
+    nvidia_smi.chmod(0o755)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    baseline = EXAMPLE / "06-fsdp3-multimem/01_baseline.sh"
+    model_args = ("--model", "2.4t") if moe else ()
+    # Provide the GPU mask explicitly for the shared helper that sanitizes inherited launcher variables.
+    gpu_env = {"CUDA_VISIBLE_DEVICES": visible_devices} if visible_devices else {}
+    result = _run(baseline, "--dry-run", "--output-dir", str(tmp_path), *model_args, **gpu_env)
+    assert result.returncode == 0, result.stderr
+    hopper = "GB200" not in gpu_model
+    rs_dtypes = ("bf16", "fp32", "fp32") if hopper else ("bf16", "fp32")
+    commands = _commands(result.stderr)
+    assert len(commands) == len(rs_dtypes)
+    multimem = "nccl_sym_kernel=AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC"
+    assert result.stderr.count(multimem) == len(commands)
+    assert result.stderr.count("gpu_clocks=system") == len(commands)
+
+    for index, (command, rs_dtype) in enumerate(zip(commands, rs_dtypes, strict=True)):
+        args = shlex.split(command)
+        assert f"--nproc_per_node={gpus}" in args and "--standalone" in args
+        assert "dist.create_all_gather_group=false" in args and "dist.create_reduce_scatter_group=false" in args
+        assert "dist.high_priority_stream_groups=[dp_cp,ep_dp]" in args
+        assert "ddp.nccl_ub=true" in args and "ddp.data_parallel_sharding_strategy=optim_grads_params" in args
+        assert "model.tensor_model_parallel_size=1" in args and "model.expert_model_parallel_size=1" in args
+        assert "train.train_iters=10" in args and "profiling.use_nsys_profiler=true" in args
+        assert "profiling.profile_step_start=7" in args and "profiling.profile_step_end=8" in args
+        assert "model.linear_attention_freq=1" in args and f"model.num_layers={4 if moe else 8}" in args
+        assert ("model.num_moe_experts=64" in args) == moe
+        assert ("model.kv_channels=128" in args) == hopper
+        grad_comm = next(arg for arg in args if arg.startswith("ddp.megatron_fsdp_grad_comm_dtype="))
+        assert grad_comm.endswith(f"name:{rs_dtype}}}")
+        assert ("mixed_precision.fp8_param_gather=true" in args) == (index == 2)
+        assert ("mixed_precision.fp8_dot_product_attention=true" in args) == (index == 2)
+        assert ("NVTE_FP8_DPA_BWD=1" in args) == (index == 2)
+
+
 def test_benchmark_requires_a_model():
     result = _run(BENCHMARK, "--dry-run")
     assert result.returncode == 2
@@ -73,7 +125,7 @@ def test_all_numbered_studies_use_the_requested_gpu_clocks(options: tuple[str, .
     env = {"OUTPUT_DIR": "", "NVME_PATH": "", "NCCL_LIB": ""}
     result = _run(ALL_STUDIES, "--dry-run", *options, **env)
     assert result.returncode == 0, result.stderr
-    studies = sorted(set(EXAMPLE.glob("[0-9][0-9]-*/[0-9][0-9]_*.sh")) - {CP_ADAPTIVE_PAUSE_STUDY})
+    studies = sorted(set(EXAMPLE.glob("0[1-5]-*/[0-9][0-9]_*.sh")) - {CP_ADAPTIVE_PAUSE_STUDY})
     assert studies
     assert [line for line in result.stderr.splitlines() if line.startswith("Study ")] == [
         f"Study {study.relative_to(EXAMPLE)}" for study in studies
@@ -1064,7 +1116,7 @@ def test_cp_adaptive_pause_study_rejects_existing_single_node_results(tmp_path: 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "script",
-    sorted(set(EXAMPLE.glob("[0-9][0-9]-*/[0-9][0-9]_*.sh")) - {DDP_CP_TP_STUDY, FSDP_STUDY, CP_ADAPTIVE_PAUSE_STUDY}),
+    sorted(set(EXAMPLE.glob("0[1-5]-*/[0-9][0-9]_*.sh")) - {DDP_CP_TP_STUDY, FSDP_STUDY, CP_ADAPTIVE_PAUSE_STUDY}),
     ids=lambda p: p.stem,
 )
 def test_numbered_studies_skip_existing_case_directories(tmp_path: Path, script: Path):
