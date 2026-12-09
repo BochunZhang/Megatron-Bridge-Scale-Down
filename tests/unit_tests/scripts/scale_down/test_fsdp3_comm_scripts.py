@@ -61,15 +61,22 @@ def _sweep(tmp_path: Path, *args: str) -> list[str]:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("gpu_model", "visible_devices", "gpus", "moe"),
+    ("gpu_model", "visible_devices", "gpus", "moe", "fp32_rs_only"),
     [
-        ("NVIDIA GB200", "", 4, False),
-        ("NVIDIA H800 80GB HBM3", "", 8, False),
-        ("NVIDIA H20", "1,3,5,GPU-00000007", 4, True),
+        ("NVIDIA GB200", "", 4, False, False),
+        ("NVIDIA H800 80GB HBM3", "", 8, False, False),
+        ("NVIDIA H800 80GB HBM3", "0,1,2,3", 4, False, True),
+        ("NVIDIA H20", "1,3,5,GPU-00000007", 4, True, False),
     ],
 )
 def test_multimem_baseline_uses_platform_matrix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gpu_model: str, visible_devices: str, gpus: int, moe: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gpu_model: str,
+    visible_devices: str,
+    gpus: int,
+    moe: bool,
+    fp32_rs_only: bool,
 ) -> None:
     inventory = "\n".join(f"{index}, GPU-{index:08x}, {gpu_model}" for index in range(8))
     nvidia_smi = tmp_path / "nvidia-smi"
@@ -79,25 +86,32 @@ def test_multimem_baseline_uses_platform_matrix(
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
 
     baseline = EXAMPLE / "06-fsdp3-multimem/01_baseline.sh"
-    model_args = ("--model", "2.4t") if moe else ()
+    options = ["--model", "2.4t"] if moe else []
+    if fp32_rs_only:
+        options.append("--fp32-rs-only")
     # Provide the GPU mask explicitly for the shared helper that sanitizes inherited launcher variables.
     gpu_env = {"CUDA_VISIBLE_DEVICES": visible_devices} if visible_devices else {}
-    result = _run(baseline, "--dry-run", "--output-dir", str(tmp_path), *model_args, **gpu_env)
+    result = _run(baseline, "--dry-run", "--output-dir", str(tmp_path), *options, **gpu_env)
     assert result.returncode == 0, result.stderr
     hopper = "GB200" not in gpu_model
-    rs_dtypes = ("bf16", "fp32", "fp32") if hopper else ("bf16", "fp32")
+    cases = [("bf16", "bf16"), ("bf16", "fp32")]
+    if hopper:
+        cases.append(("fp8", "fp32"))
+    if fp32_rs_only:
+        cases = [case for case in cases if case[1] == "fp32"]
     commands = _commands(result.stderr)
-    assert len(commands) == len(rs_dtypes)
+    assert len(commands) == len(cases)
     multimem = "nccl_sym_kernel=AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC"
     assert result.stderr.count(multimem) == len(commands)
     assert result.stderr.count("gpu_clocks=system") == len(commands)
 
-    for index, (command, rs_dtype) in enumerate(zip(commands, rs_dtypes, strict=True)):
+    for command, (precision, rs_dtype) in zip(commands, cases, strict=True):
         args = shlex.split(command)
         assert f"--nproc_per_node={gpus}" in args and "--standalone" in args
         assert "dist.create_all_gather_group=false" in args and "dist.create_reduce_scatter_group=false" in args
         assert "dist.high_priority_stream_groups=[dp_cp,ep_dp]" in args
         assert "ddp.nccl_ub=true" in args and "ddp.data_parallel_sharding_strategy=optim_grads_params" in args
+        assert "ddp.gradient_reduce_div_fusion=false" in args
         assert "model.tensor_model_parallel_size=1" in args and "model.expert_model_parallel_size=1" in args
         assert "train.train_iters=10" in args and "profiling.use_nsys_profiler=true" in args
         assert "profiling.profile_step_start=7" in args and "profiling.profile_step_end=8" in args
@@ -106,10 +120,11 @@ def test_multimem_baseline_uses_platform_matrix(
         assert ("model.kv_channels=128" in args) == hopper
         grad_comm = next(arg for arg in args if arg.startswith("ddp.megatron_fsdp_grad_comm_dtype="))
         assert grad_comm.endswith(f"name:{rs_dtype}}}")
-        assert ("mixed_precision.fp8_param_gather=true" in args) == (index == 2)
-        assert ("mixed_precision.fp8_dot_product_attention=true" in args) == (index == 2)
-        assert ("NVTE_DPA_FP8_RECIPE=DelayedScaling" in args) == (index == 2)
-        assert ("NVTE_FP8_DPA_BWD=1" in args) == (index == 2)
+        fp8 = precision == "fp8"
+        assert ("mixed_precision.fp8_param_gather=true" in args) == fp8
+        assert ("mixed_precision.fp8_dot_product_attention=true" in args) == fp8
+        assert ("NVTE_DPA_FP8_RECIPE=DelayedScaling" in args) == fp8
+        assert ("NVTE_FP8_DPA_BWD=1" in args) == fp8
 
 
 def test_benchmark_requires_a_model():

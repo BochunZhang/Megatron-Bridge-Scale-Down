@@ -8,19 +8,21 @@ repo_root="$(cd "${script_dir}/../../../../.." && pwd)"
 model=27b
 num_experts=""
 gpu_override=""
+fp32_rs_only=false
 output_dir="${RESULTS_ROOT:-${repo_root}/results/01-analyse/04-fsdp3-comm}/06-fsdp3-multimem/01-baseline/$(date +%y%m%d-%H%M%S)"
 run_options=()
 
 usage() {
     cat <<'USAGE'
 Usage: 01_baseline.sh [--model 27b|2.4t] [--num-experts N] [--gpu N]
-                      [--output-dir DIR] [--dry-run]
+                      [--fp32-rs-only] [--output-dir DIR] [--dry-run]
 
 Profiles a single-node Megatron-FSDP3 run with serialized, high-priority
 multimem AllGather and ReduceScatter. The default is 27B with eight full-attention
 layers. The 2.4T model uses four full-attention layers and 64 experts by default.
 GB200 uses four GPUs by default and accepts --gpu. H20 and H800 use every visible GPU.
 Hopper cases share attention head dimension 128 for the FP8 DPA comparison.
+Use --fp32-rs-only to rerun the cases that communicate gradients in FP32.
 USAGE
 }
 
@@ -38,6 +40,7 @@ while (( $# )); do
             esac
             shift 2
             ;;
+        --fp32-rs-only) fp32_rs_only=true; shift;;
         --dry-run) run_options+=(--dry-run); shift;;
         -h|--help) usage; exit 0;;
         *) die "Unknown option: $1";;
@@ -86,6 +89,8 @@ common=(
     --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "${gpus}" --nproc-per-node "${gpus}" --nnodes 1 --node-rank 0
     --mbs 1 --gbs "$((4 * gpus))" --cuda-graph off --keep-gpu-clocks
     --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'
+    # LDMC supports SUM. Apply gradient scaling before RS instead of using NCCL PREMUL_SUM.
+    --override ddp.gradient_reduce_div_fusion=false
     --override dataset.create_attention_mask=false
     --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 --nsys-report-only
     --results-root "${output_dir}" --stable-result-dir
@@ -104,7 +109,9 @@ run_case() {
     fi
 }
 
-run_case bf16 bf16 bf16
+if [[ "${fp32_rs_only}" == false ]]; then
+    run_case bf16 bf16 bf16
+fi
 run_case bf16 bf16 fp32
 if [[ "${hopper}" == true ]]; then
     run_case fp8-linear-fp8-dpa fp8 fp32
