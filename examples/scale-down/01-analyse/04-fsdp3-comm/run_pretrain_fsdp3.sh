@@ -150,7 +150,8 @@ Options:
                                  not meaningful. Names get "-fb"
   --dtype|--precision bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa
                                  Compute mode (default: bf16)
-                                 fp8-linear-fp8-dpa uses tensorwise FP8 with FP8 parameter gather.
+                                 fp8-linear-fp8-dpa uses tensorwise FP8 with FP8 parameter gather
+                                 and delayed-scaling FP8 attention for Hopper.
   --mxfp8                        Same as --dtype mxfp8
   --grad-comm-dtype bf16|fp32    Gradient reduce-scatter dtype for FSDP2/3
                                  (default: follow the recipe)
@@ -840,7 +841,12 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
 fi
 WORKER_ENV=()
 if [[ "${DTYPE}" == *-linear-fp8-dpa ]]; then
-    WORKER_ENV+=("NVTE_DPA_FP8_RECIPE=Float8CurrentScaling" "NVTE_FP8_DPA_BWD=1")
+    dpa_recipe=Float8CurrentScaling
+    if [[ "${DTYPE}" == fp8-linear-fp8-dpa ]]; then
+        # Transformer Engine supports delayed-scaling FP8 DPA on Hopper.
+        dpa_recipe=DelayedScaling
+    fi
+    WORKER_ENV+=("NVTE_DPA_FP8_RECIPE=${dpa_recipe}" "NVTE_FP8_DPA_BWD=1")
 fi
 if [[ -n "${MEGATRON_LM_DIR:-}" ]]; then
     [[ -d "${MEGATRON_LM_DIR}/megatron/core" ]] || {

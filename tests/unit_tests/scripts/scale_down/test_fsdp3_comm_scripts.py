@@ -108,6 +108,7 @@ def test_multimem_baseline_uses_platform_matrix(
         assert grad_comm.endswith(f"name:{rs_dtype}}}")
         assert ("mixed_precision.fp8_param_gather=true" in args) == (index == 2)
         assert ("mixed_precision.fp8_dot_product_attention=true" in args) == (index == 2)
+        assert ("NVTE_DPA_FP8_RECIPE=DelayedScaling" in args) == (index == 2)
         assert ("NVTE_FP8_DPA_BWD=1" in args) == (index == 2)
 
 
