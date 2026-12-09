@@ -5,10 +5,17 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../../../.." && pwd)"
-if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != --dry-run ]]; then
-    printf 'Usage: %s [--dry-run]\n' "${0##*/}" >&2
-    exit 2
-fi
+precision=fp8-linear-fp8-dpa
+dry_run=false
+while (( $# )); do
+    case "$1" in
+        --bf16) precision=bf16;;
+        --dry-run) dry_run=true;;
+        -h|--help) printf 'Usage: %s [--bf16] [--dry-run]\n' "${0##*/}"; exit 0;;
+        *) printf 'Usage: %s [--bf16] [--dry-run]\n' "${0##*/}" >&2; exit 2;;
+    esac
+    shift
+done
 
 inventory=$(bash "${repo_root}/scripts/scale-down/common/nvidia_gpu_info.sh")
 IFS=$'\t' read -r gpu_model visible_gpus <<< "${inventory}"
@@ -21,14 +28,20 @@ printf 'Using 8 of %s visible %s GPUs with TP=2, DP=4 and SP enabled.\n' "${visi
 output_dir="${RESULTS_ROOT:-${repo_root}/results/01-analyse/04-fsdp3-comm}/${script_dir##*/}/02-tp-with-fsdp3/$(date +%y%m%d-%H%M%S)"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 common=(
-    --model 27b --num-layers 8 --full --seq 4096 --precision fp8-linear-fp8-dpa
+    --model 27b --num-layers 8 --full --seq 4096 --precision "${precision}"
     --tp 2 --cp 1 --ep 1 --gpu 8 --nproc-per-node 8 --nnodes 1 --node-rank 0
     --mbs 1 --gbs 16 --cuda-graph off --keep-gpu-clocks
     --override model.kv_channels=128 --override dataset.create_attention_mask=false
     --override ddp.gradient_reduce_div_fusion=false
     --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 --nsys-report-only
-    --results-root "${output_dir}" --stable-result-dir "$@"
+    --results-root "${output_dir}" --stable-result-dir
 )
+if [[ "${precision}" == bf16 ]]; then
+    # Match the FP8 cases' cuDNN fused attention backend.
+    common+=(--label-dtype-and-dp
+        --override 'model.attention_backend={_target_:megatron.core.transformer.enums.AttnBackend,_args_:[2],_call_:true}')
+fi
+[[ "${dry_run}" == false ]] || common+=(--dry-run)
 fsdp=(
     --fsdp 3 --symmetric --multimem --grad-comm-dtype bf16
     --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'

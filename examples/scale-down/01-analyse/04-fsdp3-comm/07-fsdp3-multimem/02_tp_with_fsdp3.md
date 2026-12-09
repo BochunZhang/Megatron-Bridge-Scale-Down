@@ -8,7 +8,9 @@
 | `02-fsdp3-tp` | Megatron FSDP-3 | 关 | FSDP 逐层预取，DP 通信请求 multimem |
 | `03-fsdp3-tp-overlap` | Megatron FSDP-3 | 开 | FSDP 逐层预取，DP 通信请求 multimem |
 
-三组共用 Qwen3.5-27B 的 8 层 full-attention 裁剪模型，head dim 128，seq 4096，MBS 1，GBS 16，每步 4 个 microbatch。沿用 FP8 Linear 和 FP8 DPA、BF16 梯度通信，关闭 CUDA Graph，用 mock data 训练 10 步，在 `[7, 8)` 采集 Nsight Systems CUDA/NVTX 时间线。两个 FSDP-3 case 使用相同的高优先级 DP stream、对称注册、Multimem AG/RS 和反向 AG 调度。
+三组共用 Qwen3.5-27B 的 8 层 full-attention 裁剪模型，head dim 128，seq 4096，MBS 1，GBS 16，每步 4 个 microbatch。关闭 CUDA Graph，用 mock data 训练 10 步，在 `[7, 8)` 采集 Nsight Systems CUDA/NVTX 时间线。两个 FSDP-3 case 使用相同的高优先级 DP stream、对称注册、Multimem AG/RS 和反向 AG 调度。
+
+默认使用 FP8 Linear 和 FP8 DPA。传入 `--bf16` 后，三个 case 均使用 BF16 Linear、BF16 DPA 和 BF16 参数 all-gather。两套精度均使用 cuDNN fused attention 和 BF16 梯度 reduce-scatter。
 
 ## 运行
 
@@ -16,6 +18,7 @@
 
 ```bash
 bash examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/02_tp_with_fsdp3.sh
+bash examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/02_tp_with_fsdp3.sh --bf16
 ```
 
 可设置 `RESULTS_ROOT` 指定产物根目录，也可传 `--dry-run` 展开命令。三组顺序运行，分别保存 `command.txt`、`config.yaml`、`train.log` 和原始 `.nsys-rep`。任一组失败时，作业仍尝试其余组，并在结束时返回失败。
@@ -24,4 +27,5 @@ bash examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/02_tp_with_f
 
 - 三组均完成 10 步、loss 有限，并且各自生成非空 `.nsys-rep`。检查配置中的 TP/DP/SP 和 TP overlap 开关。
 - Case 1 核对 DP 参数 AG 位于 `optimizer_step` 的 NVTX 范围内。Case 2 和 3 按 rank 查证 `AllGather_STMC` 和 `ReduceScatter_LDMC`，并区分 DP collectives 与 TP 通信。
+- BF16 对照核对 Linear 和 DPA 的计算精度、参数 AG 的 BF16 dtype，以及 RS 的 BF16 SUM kernel。
 - 比较 case 2 和 3 的 TP 通信与 GEMM 重叠、DP AG/RS 与 TP 通信重叠，以及迭代时间。
