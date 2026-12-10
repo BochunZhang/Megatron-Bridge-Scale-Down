@@ -16,10 +16,11 @@ export NCCL_LIB=/path/to/compiled/libnccl.so.2
 # 按可见型号默认 GB200 4 卡或 Hopper 8 卡。Hopper 4 卡加 --gpus 4。
 bash "$study/02_single_sm_with_pause_benefit.sh" --dry-run
 bash "$study/02_single_sm_with_pause_benefit.sh"
-bash "$study/02_single_sm_with_pause_benefit.sh" --profile nsys --pause 0,0 --pause 1024,0 --pause 0,1024
+bash "$study/02_single_sm_with_pause_benefit.sh" --pause 0,0 --pause 1024,0 --pause 0,1024
+bash "$study/02_single_sm_with_pause_benefit.sh" --profile none
 ```
 
-结果默认写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-training/02-single-sm-with-pause/`。用 `RESULTS_ROOT` 指定存储根目录时，脚本仍保留 `03-nccl-motivation/01-fsdp3-influnce-on-training/` 子路径。
+每组默认用 Nsight Systems 2026.6.1 采集训练日志的 iteration 13，步耗时对照用 `--profile none`。结果写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-gemm/02_single_sm_with_pause_benefit/`。指定 `RESULTS_ROOT` 后仍沿用 `03-nccl-motivation/01-fsdp3-influnce-on-gemm/02_single_sm_with_pause_benefit/` 子路径。
 
 ## 验收与解读
 

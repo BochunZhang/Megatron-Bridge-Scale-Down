@@ -9,7 +9,7 @@ launcher="${repo_root}/examples/scale-down/01-analyse/04-fsdp3-comm/run_pretrain
 study="$1"
 shift
 gpus=""
-profile=none
+profile=nsys
 dry_run=false
 nccl_lib="${NCCL_LIB:-}"
 pause_pairs=()
@@ -23,7 +23,7 @@ usage() {
     fi
     cat <<'USAGE'
   --gpus 4|8            GPUs on one node (GB200: default 4; Hopper: default 8)
-  --profile none|nsys   Timing or steady-state CUDA trace (default: none)
+  --profile none|nsys   Nsight Systems trace by default; use none for timing
   --nccl-lib PATH       Preload this NCCL library (or set NCCL_LIB)
   --dry-run             Print the resolved cases
 USAGE
@@ -77,16 +77,19 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 run_date="$(date +%y%m%d-%H%M%S)"
 results_root="${RESULTS_ROOT:-${repo_root}/results}"
 results_root="${results_root%/}"
-study_path="03-nccl-motivation/${study_dir##*/}"
-case "/${results_root}/" in
-    *"/${study_path}/"*) ;;
-    */03-nccl-motivation/) results_root+="/${study_dir##*/}";;
-    *) results_root+="/${study_path}";;
-esac
+study_path="03-nccl-motivation/01-fsdp3-influnce-on-gemm"
 if [[ "${study}" == pause ]]; then
-    results_root+="/02-single-sm-with-pause"
+    experiment_dir=02_single_sm_with_pause_benefit
     nccl_lib="${nccl_lib:-${repo_root}/nccl/nccl-2.32.3-multimem-ag-rs/${nccl_build}/lib/libnccl.so.2}"
+else
+    experiment_dir=01_single_sm_benefit
 fi
+case "/${results_root}/" in
+    *"/${study_path}/${experiment_dir}/"*) ;;
+    *"/${study_path}/"*) results_root+="/${experiment_dir}";;
+    */03-nccl-motivation/) results_root+="/${study_path#*/}/${experiment_dir}";;
+    *) results_root+="/${study_path}/${experiment_dir}";;
+esac
 output_dir="${results_root}/${platform}-${gpus}gpu/${run_date}-$$"
 [[ -z "${nccl_lib}" || "${nccl_lib}" == /* ]] || nccl_lib="${PWD}/${nccl_lib}"
 cd "${repo_root}"
@@ -164,5 +167,8 @@ if [[ "${study}" == pause ]]; then
 else
     NCCL_SYM_CTAS=0 "${launch[@]}" "${common[@]}" "${fsdp[@]}" --run-name fsdp3-default
     NCCL_SYM_CTAS=1 "${launch[@]}" "${common[@]}" "${fsdp[@]}" --run-name fsdp3-1cta
+    if [[ "${platform}" == gb200 && "${gpus}" == 4 ]]; then
+        NCCL_SYM_CTAS=2 "${launch[@]}" "${common[@]}" "${fsdp[@]}" --run-name fsdp3-2cta
+    fi
     NCCL_SYM_CTAS=0 "${launch[@]}" "${common[@]}" "${ddp[@]}" --run-name ddp-forward-overlap
 fi
