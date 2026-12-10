@@ -3,8 +3,8 @@
 # Licensed under the Apache License, Version 2.0.
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "${script_dir}/../../../.." && pwd)"
+study_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "${study_dir}/../../../.." && pwd)"
 launcher="${repo_root}/examples/scale-down/01-analyse/04-fsdp3-comm/run_pretrain_fsdp3.sh"
 study="$1"
 shift
@@ -75,7 +75,7 @@ export NVTE_FWD_LAYERNORM_SM_MARGIN="${rms_margin}" NVTE_BWD_LAYERNORM_SM_MARGIN
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 
 run_date="$(date +%y%m%d-%H%M%S)"
-results_root="${RESULTS_ROOT:-${repo_root}/results/03-comm-observation/${script_dir##*/}}"
+results_root="${RESULTS_ROOT:-${repo_root}/results/03-nccl-motivation/${study_dir##*/}}"
 if [[ "${study}" == pause ]]; then
     results_root+="/02-single-sm-with-pause"
     nccl_lib="${nccl_lib:-${repo_root}/nccl/nccl-2.32.3-multimem-ag-rs/${nccl_build}/lib/libnccl.so.2}"

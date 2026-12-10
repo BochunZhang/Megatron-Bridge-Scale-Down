@@ -1,6 +1,6 @@
-# FSDP-3 单 SM Multimem Pause 实验
+# FSDP-3 Multimem 通信对 GEMM 的影响
 
-把 `AllGather_STMC` 和 `ReduceScatter_LDMC` 各固定为每卡 1 CTA，测量增加每个 warp 发完完整 4 KiB tile 后的 pause 能否降低 GEMM 的耗时增幅，以及延长的通信是否抵消这部分收益。训练沿用 [01 的 4K 配置](01_single_sm_benefit.md)。微基准独立测 AG 或 RS 与训练代表形状的 GEMM 并跑。
+各固定 AG 和 RS 为每卡 1 CTA，分别测量两种通信的 pause 对代表性 GEMM 的影响。GEMM 形状取自 [4K 训练配置](../01-fsdp3-influnce-on-training/01_single_sm_benefit.md)。[端到端训练测量](../01-fsdp3-influnce-on-training/02_single_sm_with_pause_benefit.md)
 
 ## 历史实验里的 5%–10%
 
@@ -54,34 +54,26 @@ GB200 历史 head dim 256 的 QKV forward/dgrad/wgrad 分别为 **12 / 3 / 15** 
 | `mlp-fc2` | MLP down forward | `4096 × 5120 × 17408` | 长 K、窄输出，GB200 实测 3 波，H800 rank 0 p50 约 913 µs |
 | `mlp-fc1` | MLP gate + up forward | `4096 × 34816 × 5120` | 每层的大宽度 GEMM，GB200 实测 29 波，H800 rank 0 p50 约 1984 µs |
 
-## 运行 02
-
-训练脚本与 01 共用模型、调度和 RMSNorm SM margin。两者都在前向与反向给通信留 SM，GB200 4 卡每卡留 8 个，Hopper 4 卡留 4 个，Hopper 8 卡留 2 个。FSDP-3 共用 DP communicator，反向保持 `RS → 梯度 shard add → 后续 AG`。训练每步 4 个 microbatch，30 步。默认依次扫 AG 和 RS 的相同 pause 值 `0,256,1024,2048,4096`。可重复传 `--pause AG,RS` 隔离其中一项，或验证微基准挑出的组合。
+## 运行
 
 微基准复用现有的 [comm influence on GEMM](../../../gb200/nvls-collective-gemm-background/run_benchmark.sh)。每个形状先跑纯 GEMM，再对每个 pause 值分别跑 AG+GEMM 和 RS+GEMM。各组都保留相同的 Green Context 分区，通信发射各 1 CTA，实际物理分区大小见 `green_partition_sms`。GEMM 使用 BF16 `X @ Wᵀ`，每轮执行 4 次，共 10 个测量轮。AG 用 612 MiB BF16 输出，RS 用 1224 MiB FP32 SUM 输入，取自 H800 4K trace 中间层约 611.6 MiB / 1223.2 MiB 的每卡通信。GPU trace 记录实际 GEMM kernel 和重叠，训练用 TE，微基准用 `torch.mm`。
 
-使用已经编译的 `libnccl.so.2`，版本后缀为 `2.32.3-multimem-ag-rs`。GB200 使用 `build`，Hopper 使用 `build-sm_90`。以 `--nccl-lib` 或 `NCCL_LIB` 指定现有安装。新版在 STMC 和 LDMC 分别读取 `NCCL_SYM_AG_STMC_PAUSE_CYCLES` 与 `NCCL_SYM_RS_LDMC_PAUSE_CYCLES`，01 和 02 可用同一个 `--nccl-lib` 参数固定运行库。训练以已安装的支持 symmetric MemPool 的 Bridge/PyTorch 环境启动，按 01 指定 `MEGATRON_LM_DIR`。微基准需要 CUDA 13 Green Context 和 Nsight Systems。[Pause 构建说明](../../../../install/install-nccl-2.32.3-multimem-ag-rs.sh) · [Green Context 分区规则](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html)
+使用已经编译的 `2.32.3-multimem-ag-rs` 库。GB200 使用 `build`，Hopper 使用 `build-sm_90`。可用 `--nccl-lib` 或 `NCCL_LIB` 指定库路径。微基准需要 CUDA 13 Green Context 和 Nsight Systems。[Pause 构建说明](../../../../install/install-nccl-2.32.3-multimem-ag-rs.sh) · [Green Context 分区规则](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/green-contexts.html)
 
 ```bash
-study=examples/scale-down/03-comm-observation/01-fsdp3-influnce-on-gemm
-export MEGATRON_LM_DIR=/path/to/megatron-lm
+study=examples/scale-down/03-nccl-motivation/02-fsdp3-influnce-on-gemm
 export NCCL_LIB=/path/to/compiled/libnccl.so.2
 
-# 训练，按可见型号默认 GB200 4 卡或 Hopper 8 卡
-bash "$study/02_single_sm_with_pause_benefit.sh" --dry-run
-bash "$study/02_single_sm_with_pause_benefit.sh"
-bash "$study/02_single_sm_with_pause_benefit.sh" --profile nsys --pause 0,0 --pause 1024,0 --pause 0,1024
-
-# 独立微基准，在对应 GPU 主机上运行
-bash "$study/02_gb200_comm_influence_on_gemm.sh"
+# 在对应 GPU 主机上运行。GB200 默认 4 卡，Hopper 默认 8 卡。
+bash "$study/01_gb200_comm_influence_on_gemm.sh"
 bash "$study/02_hopper_comm_influence_on_gemm.sh"
 bash "$study/02_hopper_comm_influence_on_gemm.sh" --gpus 4 --gemm mlp-fc2 --pauses 0,1024,4096
 ```
 
-两个微基准入口都可用 `--dry-run`。训练和微基准的产物分别在实验结果根目录的 `02-single-sm-with-pause/` 和 `02-gemm-pause/` 下，可用 `RESULTS_ROOT` 指定根目录。
+两个入口都可用 `--dry-run`。结果默认写入 `results/03-nccl-motivation/02-fsdp3-influnce-on-gemm/02-gemm-pause/`。可用 `RESULTS_ROOT` 覆盖 GEMM 实验的结果根目录。
 
 ## 如何判断能否接近零影响
 
-1. 核对 `2.32.3-multimem-ag-rs` 运行库、实际 STMC/LDMC kernel、每卡 1 CTA 和 pause 值。训练 trace 检查 RMSNorm 与通信有实际重叠机会，并检查后续 backward AG 在 GPU 上执行前等待 RS 后的 add 完成。
+1. 核对 `2.32.3-multimem-ag-rs` 运行库、实际 STMC/LDMC kernel、每卡 1 CTA 和 pause 值。
 2. 在同 rank、同 GEMM kernel 与配额下，用纯 GEMM 基线比较批次 `gemm_ms` 和全重叠单 kernel 的耗时。用 NVLink user-data 计数确认采样窗口内正在传数据，使用 CUDA event 与 Nsight GPU 区间分别统计整轮和单 kernel。对各平台、形状和 AG/RS 至少独立重复三轮。全重叠样本的耗时差及重复测量的不确定范围均落在 ±1% 内时，记作该形状与通信模式下的近零影响。
-3. 同时记录逻辑带宽 `完整 buffer bytes / 最慢 rank 完成时长`、并跑整轮 `makespan_ms` 和训练中暴露在 GEMM 外的通信或等待。用关闭 profiler 的 iteration 11–30 中位步耗时，比较同库、同 1 CTA 的 `0,0` 组和每个 pause 组合。只有稳态步耗时改善超过重复波动，才计为训练净收益。
+3. 同时记录逻辑带宽 `完整 buffer bytes / 最慢 rank 完成时长` 和并跑整轮 `makespan_ms`，观察 GEMM 好转时通信尾部的变化。

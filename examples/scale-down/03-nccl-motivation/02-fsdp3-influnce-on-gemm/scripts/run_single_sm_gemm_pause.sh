@@ -5,12 +5,12 @@ set -euo pipefail
 
 platform="$1"
 shift
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "${script_dir}/../../../.." && pwd)"
+study_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "${study_dir}/../../../.." && pwd)"
 benchmark_dir="${repo_root}/examples/gb200/nvls-collective-gemm-background"
 case "${platform}" in
-    gb200) default_gpus=4; nccl_build=build; sample_khz=20;;
-    hopper) default_gpus=8; nccl_build=build-sm_90; sample_khz=2;;
+    gb200) entry_number=01; default_gpus=4; nccl_build=build; sample_khz=20;;
+    hopper) entry_number=02; default_gpus=8; nccl_build=build-sm_90; sample_khz=2;;
 esac
 gpus="${default_gpus}"
 nccl_lib="${NCCL_LIB:-${repo_root}/nccl/nccl-2.32.3-multimem-ag-rs/${nccl_build}/lib/libnccl.so.2}"
@@ -43,7 +43,7 @@ while (( $# )); do
             shift 2;;
         --dry-run) dry_run=true; shift;;
         -h|--help)
-            printf 'Usage: 02_%s_comm_influence_on_gemm.sh [options]\n' "${platform}"
+            printf 'Usage: %s_%s_comm_influence_on_gemm.sh [options]\n' "${entry_number}" "${platform}"
             printf '  --gpus N        GPUs on one node (default: %s)\n' "${default_gpus}"
             cat <<'USAGE'
   --gemm NAME     attn-out, mlp-fc1 or mlp-fc2 (repeatable, default: all three)
@@ -63,7 +63,7 @@ for cycles in "${pause_counts[@]}"; do
     (( cycles <= 4294967295 )) || die "--pauses values must fit in uint32"
 done
 
-results_root="${RESULTS_ROOT:-${repo_root}/results/03-comm-observation/${script_dir##*/}}"
+results_root="${RESULTS_ROOT:-${repo_root}/results/03-nccl-motivation/${study_dir##*/}}"
 output_dir="${results_root}/02-gemm-pause/${platform}-${gpus}gpu/$(date +%y%m%d-%H%M%S)-$$"
 # Use the same measured Green Context allocation in the compute-only and overlap runs.
 common=(
@@ -76,7 +76,7 @@ if [[ "${dry_run}" == true ]]; then
 else
     [[ -r "${nccl_lib}" ]] || die "Cannot read NCCL library ${nccl_lib}"
     grep -aFq 'NCCL version 2.32.3-multimem-ag-rs+cuda' "${nccl_lib}" ||
-        die "Experiment 02 requires NCCL 2.32.3-multimem-ag-rs at ${nccl_lib}"
+        die "The GEMM pause sweep requires NCCL 2.32.3-multimem-ag-rs at ${nccl_lib}"
     # run_benchmark.sh prepends the requested NCCL to the remaining preloads.
     IFS=': ' read -r -a preloads <<< "${LD_PRELOAD:-}"
     remaining_preloads=""

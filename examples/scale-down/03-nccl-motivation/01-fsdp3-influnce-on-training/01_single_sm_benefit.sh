@@ -3,4 +3,4 @@
 # Licensed under the Apache License, Version 2.0.
 set -euo pipefail
 
-exec bash "$(dirname "${BASH_SOURCE[0]}")/run_single_sm_training.sh" pause "$@"
+exec bash "$(dirname "${BASH_SOURCE[0]}")/scripts/run_single_sm_training.sh" baseline "$@"
