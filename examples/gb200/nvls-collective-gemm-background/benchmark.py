@@ -588,6 +588,7 @@ def _run(
     payload_tag = f"-{args.size_mib}MiB" if collectives else ""
     delay_tag = "".join(f"-{name}-delay{us}us" for name, us in delays_us.items())
     green_tag = ""
+    cta_tag = f"-comm{args.comm_ctas}cta" if args.comm_ctas is not None else ""
     for name, sms in green_requests.items():
         if sms is None:
             green_tag += f"-green-{name}-auto"
@@ -598,7 +599,8 @@ def _run(
     shape = args.gemm_shape if compute_name == "gemm" else RMSNORM_SHAPE
     shape_tag = "x".join(map(str, shape))
     case_name = args.case_name or (
-        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}{payload_tag}{delay_tag}{green_tag}-"
+        f"{workload}-{execution}-{transport_tag}gpus{world}-node{rank // local_world}"
+        f"{payload_tag}{delay_tag}{cta_tag}{green_tag}-"
         f"{compute_name}{shape_tag}-count{compute_count}-rounds{args.rounds}-{args.frequency_hz / 1000:g}kHz"
     )
     library = None
@@ -610,6 +612,8 @@ def _run(
     green_streams, green_sms, green_partition_sms, green_auto_ctas = {}, {}, {}, {}
     green_fixed_ctas = {name: -sms for name, sms in green_requests.items() if sms is not None and sms < 0}
     fixed_comm_ctas = {name: green_fixed_ctas[name] for name in collectives if name in green_fixed_ctas}
+    if args.comm_ctas is not None:
+        fixed_comm_ctas = dict.fromkeys(collectives, args.comm_ctas)
     green_label = None
     relaxed_coscheduling = False
     if green_requests:
@@ -667,7 +671,7 @@ def _run(
                 priority=high_priority,
                 cleanup=cleanup,
                 stream=green_streams.get(name),
-                cta_count=green_fixed_ctas.get(name, green_auto_ctas.get(name)),
+                cta_count=fixed_comm_ctas.get(name, green_auto_ctas.get(name)),
                 relaxed_coscheduling=relaxed_coscheduling,
             )
             for name in collectives
@@ -810,6 +814,8 @@ def _run(
         case_data["rmsnorm_eps"] = RMSNORM_EPS if args.compute else None
     if args.ag_pause_cycles is not None:
         case_data["ag_pause_cycles"] = args.ag_pause_cycles
+    if args.comm_ctas is not None:
+        case_data["comm_ctas"] = fixed_comm_ctas
     data = {
         **case_data,
         "rank": rank,
@@ -943,6 +949,7 @@ def main(*, compute_name: str = "gemm") -> None:
             help=f"Fix {operation} at N CTAs and reserve at least N SMs",
         )
     parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
+    parser.add_argument("--comm-ctas", type=int, metavar="N", help="Fix enabled collectives at N CTAs")
     parser.add_argument("--ag-pause-cycles", type=int, help="Verify the AllGather pause cycles set by the launcher")
     parser.add_argument(
         "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
@@ -996,6 +1003,17 @@ def main(*, compute_name: str = "gemm") -> None:
         parser.error("--tma-rs requires ReduceScatter")
     if args.tma_ag and args.copy_engine:
         parser.error("--tma-ag and --copy-engine are mutually exclusive")
+    if args.comm_ctas is not None:
+        if args.comm_ctas <= 0:
+            parser.error("--comm-ctas must be positive")
+        if args.copy_engine or not (args.ag or args.rs):
+            parser.error("--comm-ctas requires CUDA kernel collectives")
+        for op, request, ctas in (
+            ("ag", args.green_ag, args.green_ag_ctas),
+            ("rs", args.green_rs, args.green_rs_ctas),
+        ):
+            if request is None or (ctas is not None and ctas != args.comm_ctas):
+                parser.error(f"Use --green-{op}-ctas {args.comm_ctas} to size a partition for --comm-ctas")
     if args.ag_pause_cycles is not None:
         if not args.ag or args.copy_engine:
             parser.error("--ag-pause-cycles requires the AllGather CUDA kernel path")

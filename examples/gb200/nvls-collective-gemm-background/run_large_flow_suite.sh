@@ -15,7 +15,9 @@ compute_label=GEMM
 comm_compute_count=10
 benchmark_args=()
 fixed_gemm_shape=
+hopper_gemm_comm=false
 case "${1:-}" in
+    hopper-gemm-comm) hopper_gemm_comm=true; shift ;;
     comm-gemm|comm-pause-gemm|tma-ag|tma-rs-store|ce) suite="$1"; shift ;;
     comm-gemm-tp4|comm-pause-gemm-tp4)
         suite="${1%-tp4}"
@@ -78,6 +80,8 @@ USAGE
   --master-addr ADDR  Rendezvous host (default: MASTER_ADDR or DLC_MASTER_ADDR)
   --master-port PORT  Base rendezvous port (default: MASTER_PORT or 29500)
 USAGE
+    elif $hopper_gemm_comm; then
+        printf '  --gpu, --gpus N     GPUs on one host, 4 or 8 (default: %s)\n' "$default_gpus"
     fi
     cat <<USAGE
   --case-id NN        Run only the case with this two-digit ID
@@ -101,6 +105,9 @@ USAGE
     fi
     case "$suite" in
         gemm)
+            if [[ -n "$comm_ctas" ]]; then
+                printf '  --comm-ctas N       Fix CTAs per collective (default: %s)\n' "$default_comm_ctas"
+            fi
             cat <<'USAGE'
   --tma-ag            Use TMA AllGather in cases with AG (Blackwell or newer)
   --tma-rs            Use the NCCL RS TMA store build in cases with RS
@@ -118,6 +125,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 gpus="$default_gpus"
 nnodes=1
+default_comm_ctas=
 default_size_mib=1024
 max_comm_size_mib=8192
 common_args=(--metrics-set "$metrics_set")
@@ -142,6 +150,12 @@ if [[ "$platform" == Hopper ]]; then
         common_args+=(--rounds 3 --sample-khz 2)
     fi
 fi
+if $hopper_gemm_comm; then
+    default_comm_ctas=2
+    last_case=17
+    common_args+=(--sample-khz 2)
+fi
+comm_ctas="$default_comm_ctas"
 size_mib="$default_size_mib"
 nccl_lib="${NCCL_LIB:-}"
 nccl_rs_tma_lib="$repo_root/nccl/nccl-2.32.3-rs-tma-store/$build_dir/lib/libnccl.so.2"
@@ -164,6 +178,12 @@ while (( $# )); do
             selected_case_id="$2"
             shift 2
             ;;
+        --comm-ctas)
+            [[ -n "$default_comm_ctas" ]] || die "unknown suite argument: $1 (see --help)"
+            [[ "${2:-}" =~ ^[12]$ ]] || die "--comm-ctas must be 1 or 2 for this Hopper suite"
+            comm_ctas="$2"
+            shift 2
+            ;;
         --tma-ag|--tma-rs)
             [[ "$suite" == gemm ]] || die "$1 is selected per case by the $suite suite"
             if [[ "$1" == --tma-ag ]]; then tma_ag=true; else tma_rs=true; fi
@@ -180,11 +200,16 @@ while (( $# )); do
             nccl_rs_tma_lib="$2"
             shift 2
             ;;
-        --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port)
+        --gpu|--gpus)
+            [[ "$platform" == GB200 ]] || $hopper_gemm_comm || die "unknown suite argument: $1 (see --help)"
+            [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
+            gpus="$2"
+            shift 2
+            ;;
+        --nnodes|--node-rank|--master-addr|--master-port)
             [[ "$platform" == GB200 ]] || die "unknown suite argument: $1 (see --help)"
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
-                --gpu|--gpus) gpus="$2" ;;
                 --nnodes) nnodes="$2" ;;
                 *) common_args+=("$1" "$2") ;;
             esac
@@ -204,6 +229,9 @@ while (( $# )); do
         *) die "unknown suite argument: $1 (see --help)" ;;
     esac
 done
+if $hopper_gemm_comm && [[ "$gpus" != 4 && "$gpus" != 8 ]]; then
+    die "Hopper GEMM influence on communication requires --gpus 4 or 8"
+fi
 if [[ "$suite" == comm-gemm || "$suite" == comm-pause-gemm ]]; then
     [[ "$size_mib" =~ ^[1-9][0-9]{0,3}$ ]] && (( size_mib <= max_comm_size_mib )) \
         || die "--size-mib must be in 1..$max_comm_size_mib for the communication impact sweep"
@@ -262,6 +290,8 @@ fi
 suite_name="${script_name%.sh}"
 if [[ "$platform" == GB200 ]]; then
     suite_name="run_gb200_${gpus}gpu_${suite_name#run_gb200_}"
+elif $hopper_gemm_comm; then
+    suite_name="run_hopper_${gpus}gpu_${suite_name#run_hopper_${default_gpus}gpu_}"
 fi
 suite_results="$repo_root/results/gb200/nvls-collective-$compute_name-background/$suite_name"
 common_args=(--log-dir "$suite_results" "${common_args[@]}")
@@ -312,6 +342,9 @@ run_case() {
     if ! $dry_run && [[ -n "$selected_case_id" && "$suite" != gemm && "$suite" != comm-gemm ]] \
         && [[ " $* " != *' --no-ag '* || " $* " != *' --no-rs '* ]]; then
         check_nccl_library "$case_lib" "$case_version"
+    fi
+    if [[ -n "$comm_ctas" && ( " $* " != *' --no-ag '* || " $* " != *' --no-rs '* ) ]]; then
+        case_args+=(--comm-ctas "$comm_ctas")
     fi
     if [[ -n "$case_lib" ]]; then
         case_args+=(--nccl-lib "$case_lib")
@@ -393,6 +426,10 @@ case "$suite" in
             --green-ag-ctas "$ag_ctas" --green-rs-ctas "$rs_ctas"
         ;;
     gemm)
+        green_partitions=(--green-ag --green-rs)
+        if [[ -n "$comm_ctas" ]]; then
+            green_partitions=(--green-ag-ctas "$comm_ctas" --green-rs-ctas "$comm_ctas")
+        fi
         run_case 01 'AG + RS' "--no-$compute_name"
         run_case 02 "$compute_label" "--$compute_name" --no-ag --no-rs
         run_case 03 "$compute_label + AG + RS" "--$compute_name"
@@ -403,10 +440,16 @@ case "$suite" in
         run_case 08 "$compute_label + RS" "--$compute_name" --no-ag
         run_case 09 "$compute_label + RS delayed by 10 us" "--$compute_name" --no-ag --delay-rs 10
         run_case 10 "$compute_label delayed by 10 us + RS" "--$compute_name" --no-ag "--delay-$compute_name" 10
-        run_case 11 "Green $compute_label + AG + RS" "--$compute_name" --green-ag --green-rs
+        run_case 11 "Green $compute_label + AG + RS" "--$compute_name" "${green_partitions[@]}"
         run_case 12 "Green $compute_label with idle AG and RS partitions" \
-            "--$compute_name" --no-ag --no-rs --green-ag --green-rs
+            "--$compute_name" --no-ag --no-rs "${green_partitions[@]}"
         run_case 13 "$compute_label delayed by 10 us + AG + RS" "--$compute_name" "--delay-$compute_name" 10
+        if [[ -n "$comm_ctas" ]]; then
+            run_case 14 'AG only' --no-gemm --no-rs
+            run_case 15 'RS only' --no-gemm --no-ag
+            run_case 16 'AG + RS (CUDA Graph)' --no-gemm --cuda-graph
+            run_case 17 'Green AG + RS' --no-gemm "${green_partitions[@]}"
+        fi
         ;;
     tma-ag)
         run_case 06 'STMC AllGather' --no-rs --no-gemm

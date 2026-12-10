@@ -22,6 +22,7 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
                      $compute_label runs keep these reservations even with --no-ag or --no-rs
   --green-ag-ctas N  Fix AllGather at N CTAs and reserve at least N SMs
   --green-rs-ctas N  Fix ReduceScatter at N CTAs and reserve at least N SMs
+  --comm-ctas N     Fix each enabled collective at N CTAs without reserving SMs
   --ag-pause-cycles N  AllGather multicast pause in cycles per 4 KiB tile (2.32.3-cta-pause)
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
@@ -89,6 +90,7 @@ run_ag=true
 run_rs=true
 green_ag=0
 green_rs=0
+comm_ctas=
 ag_pause_cycles=
 delay_ag=0
 delay_rs=0
@@ -142,6 +144,11 @@ while (( $# )); do
             [[ "${2:-}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( $2 <= 4294967295 )) \
                 || die "--ag-pause-cycles needs a nonnegative uint32 cycle count"
             ag_pause_cycles="$2"
+            shift 2
+            ;;
+        --comm-ctas)
+            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "--comm-ctas needs a positive CTA count"
+            comm_ctas="$2"
             shift 2
             ;;
         --gpu|--gpus|--nnodes|--node-rank|--master-addr|--master-port|--rounds|--profile-ranks|--gemm-shape|"--$compute_name-count"|--size-mib|--sample-khz|--metrics-set|--nsys|--nccl-lib|--log-dir|--case-id|--delay-ag|--delay-rs|--delay|"--delay-$compute_name")
@@ -210,6 +217,10 @@ else
     collective_args+=(--no-rs)
 fi
 $run_ag || ! $copy_engine || die "--copy-engine requires AllGather"
+if [[ -n "$comm_ctas" ]]; then
+    [[ -n "$collectives" ]] && ! $copy_engine || die "--comm-ctas requires CUDA kernel collectives"
+    collective_args+=(--comm-ctas "$comm_ctas")
+fi
 ! $copy_engine || [[ "$green_ag" == 0 ]] || die "--green-ag needs the AllGather CUDA kernel path"
 $run_ag || ! $tma_ag || die "--tma-ag requires AllGather"
 $run_rs || ! $tma_rs || die "--tma-rs requires ReduceScatter"
@@ -387,7 +398,7 @@ case_name() {
     fi
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
-    printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
+    printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${comm_ctas:+-comm${comm_ctas}cta}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
 }
 
 case_directory() {

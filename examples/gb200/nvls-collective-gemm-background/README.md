@@ -73,6 +73,26 @@ GEMM、TMA 和 Copy Engine 套件都支持 `--case-id NN`，按各自的两位�
 bash examples/gb200/nvls-collective-gemm-background/run_gb200_gemm_influnce_on_large_flow.sh --case-id 13
 ```
 
+### Hopper GEMM 对通信的影响
+
+[Hopper 启动器](run_hopper_8gpu_gemm_influence_on_comm.sh) 默认使用单节点 8 卡，也支持 `--gpus 4`。两种卡数均默认每项通信每卡 1024 MiB，AG 和 RS 各固定 2 CTA。每组测 10 轮，并跑组每轮执行 20 次 `4096,8192,7168` BF16 GEMM。Nsight Systems 用 Hopper 指标集以 2 kHz 采集 HBM 和 NVLink。上游 NCCL 2.32.3 支持该配置。计时 JSON 保存 CTA 配置，rank 0 的 NCCL 日志须核对实际发射的 `AllGather_STMC` 和 `ReduceScatter_LDMC` 及 CTA 数。
+
+用例 `01`–`13` 沿用 GB200 的负载和编号，`14`–`17` 补齐纯通信基线。Green Context 配对的每项通信均预留相同的 SM 分区。用 `collective_bandwidth.json` 比较同一配对中最慢 rank 的通信完成时间或逻辑带宽中位数，用 CUDA 时间线核对重叠。
+
+| 通信模式 | 无 GEMM | 有 GEMM |
+| --- | ---: | ---: |
+| AG + RS | `01` | `03`、`13` |
+| AG | `14` | `05`–`07` |
+| RS | `15` | `08`–`10` |
+| AG + RS，CUDA Graph | `16` | `04` |
+| AG + RS，Green Context | `17` | `11` |
+
+```bash
+bash examples/gb200/nvls-collective-gemm-background/run_hopper_8gpu_gemm_influence_on_comm.sh --gpus 4 --dry-run
+```
+
+在 SuperPOD 的 `normal` 分区申请单节点 `--gpus-per-node=4 --ntasks-per-node=1`，8 卡测试对应改为 `--gpus-per-node=8` 并省略 `--gpus 4`。加载已有 Hopper 环境后去掉 `--dry-run`，用 `--nccl-lib "$NCCL_HOME/lib/libnccl.so.2"` 固定运行时库。若改用定制 NCCL，先在 `cpu` 分区编译 `sm_90` 库，再用 `--nccl-lib` 指向共享盘上的产物。
+
 ### Green Context 下通信对 GEMM 的影响
 
 `01` 组在整卡上单独运行 GEMM。之后依次扫描 AG 和 RS，从 1 CTA 到各自上限。每档先采集 baseline，保留通信分区并只运行 GEMM，再采集 influence，在相同分区配置上执行通信与 GEMM。最后两组使用各自上限，同时保留 AG 和 RS 分区，分别采集两项通信都空闲和两项通信都运行的情况。用各 rank 计时 JSON 的 `gemm_ms` 做同组配对比较。
