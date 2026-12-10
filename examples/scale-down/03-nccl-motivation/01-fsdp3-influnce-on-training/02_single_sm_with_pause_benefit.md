@@ -19,7 +19,7 @@ bash "$study/02_single_sm_with_pause_benefit.sh"
 bash "$study/02_single_sm_with_pause_benefit.sh" --profile nsys --pause 0,0 --pause 1024,0 --pause 0,1024
 ```
 
-结果默认写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-training/02-single-sm-with-pause/`。可用 `RESULTS_ROOT` 覆盖训练实验的结果根目录。
+结果默认写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-training/02-single-sm-with-pause/`。用 `RESULTS_ROOT` 指定存储根目录时，脚本仍保留 `03-nccl-motivation/01-fsdp3-influnce-on-training/` 子路径。
 
 ## 验收与解读
 

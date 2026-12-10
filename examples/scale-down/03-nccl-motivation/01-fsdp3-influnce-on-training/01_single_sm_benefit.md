@@ -42,7 +42,7 @@ bash "$study" --gpus 4
 bash "$study" --gpus 4 --profile nsys
 ```
 
-脚本复用 [Bridge 公共启动器](../../01-analyse/04-fsdp3-comm/run_pretrain_fsdp3.sh)，按表中顺序逐组运行，每组 30 个训练 step。默认关闭 profiler 测步耗时。另跑 `--profile nsys`，用 Nsight Systems 2026.6.1 采集 step `[12, 13)`（从 0 开始，对应训练日志 iteration 13）。可用 `NSYS_BIN` 指向安装路径。结果按平台和卡数写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-training/`，可用 `RESULTS_ROOT` 覆盖这一级。各组保存 `command.txt`、`launch.json`、`config.yaml`、`run_info.txt`、`train.log`，profile 组还保存 `.nsys-rep`。
+脚本复用 [Bridge 公共启动器](../../01-analyse/04-fsdp3-comm/run_pretrain_fsdp3.sh)，按表中顺序逐组运行，每组 30 个训练 step。默认关闭 profiler 测步耗时。另跑 `--profile nsys`，用 Nsight Systems 2026.6.1 采集 step `[12, 13)`（从 0 开始，对应训练日志 iteration 13）。可用 `NSYS_BIN` 指向安装路径。结果按平台和卡数写入 `results/03-nccl-motivation/01-fsdp3-influnce-on-training/`。用 `RESULTS_ROOT` 指定存储根目录时，脚本仍保留 `03-nccl-motivation/01-fsdp3-influnce-on-training/` 子路径。各组保存 `command.txt`、`launch.json`、`config.yaml`、`run_info.txt`、`train.log`，profile 组还保存 `.nsys-rep`。
 
 ## 验收与解读
 

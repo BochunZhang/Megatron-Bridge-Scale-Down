@@ -75,7 +75,14 @@ export NVTE_FWD_LAYERNORM_SM_MARGIN="${rms_margin}" NVTE_BWD_LAYERNORM_SM_MARGIN
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 
 run_date="$(date +%y%m%d-%H%M%S)"
-results_root="${RESULTS_ROOT:-${repo_root}/results/03-nccl-motivation/${study_dir##*/}}"
+results_root="${RESULTS_ROOT:-${repo_root}/results}"
+results_root="${results_root%/}"
+study_path="03-nccl-motivation/${study_dir##*/}"
+case "/${results_root}/" in
+    *"/${study_path}/"*) ;;
+    */03-nccl-motivation/) results_root+="/${study_dir##*/}";;
+    *) results_root+="/${study_path}";;
+esac
 if [[ "${study}" == pause ]]; then
     results_root+="/02-single-sm-with-pause"
     nccl_lib="${nccl_lib:-${repo_root}/nccl/nccl-2.32.3-multimem-ag-rs/${nccl_build}/lib/libnccl.so.2}"

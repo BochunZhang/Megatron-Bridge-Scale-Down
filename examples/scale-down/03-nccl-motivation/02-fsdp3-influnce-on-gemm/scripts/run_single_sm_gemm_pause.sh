@@ -63,7 +63,14 @@ for cycles in "${pause_counts[@]}"; do
     (( cycles <= 4294967295 )) || die "--pauses values must fit in uint32"
 done
 
-results_root="${RESULTS_ROOT:-${repo_root}/results/03-nccl-motivation/${study_dir##*/}}"
+results_root="${RESULTS_ROOT:-${repo_root}/results}"
+results_root="${results_root%/}"
+study_path="03-nccl-motivation/${study_dir##*/}"
+case "/${results_root}/" in
+    *"/${study_path}/"*) ;;
+    */03-nccl-motivation/) results_root+="/${study_dir##*/}";;
+    *) results_root+="/${study_path}";;
+esac
 output_dir="${results_root}/02-gemm-pause/${platform}-${gpus}gpu/$(date +%y%m%d-%H%M%S)-$$"
 # Use the same measured Green Context allocation in the compute-only and overlap runs.
 common=(

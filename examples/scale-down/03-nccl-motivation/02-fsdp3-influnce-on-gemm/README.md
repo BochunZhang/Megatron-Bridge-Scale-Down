@@ -70,7 +70,7 @@ bash "$study/02_hopper_comm_influence_on_gemm.sh"
 bash "$study/02_hopper_comm_influence_on_gemm.sh" --gpus 4 --gemm mlp-fc2 --pauses 0,1024,4096
 ```
 
-两个入口都可用 `--dry-run`。结果默认写入 `results/03-nccl-motivation/02-fsdp3-influnce-on-gemm/02-gemm-pause/`。可用 `RESULTS_ROOT` 覆盖 GEMM 实验的结果根目录。
+两个入口都可用 `--dry-run`。结果默认写入 `results/03-nccl-motivation/02-fsdp3-influnce-on-gemm/02-gemm-pause/`。用 `RESULTS_ROOT` 指定存储根目录时，脚本仍保留 `03-nccl-motivation/02-fsdp3-influnce-on-gemm/` 子路径。
 
 ## 如何判断能否接近零影响
 
