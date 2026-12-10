@@ -44,13 +44,16 @@ TMA_AG_KERNEL = "AllGather_TmaSTMC"
 RS_KERNEL = "ReduceScatter_LDMC"
 RS_TMA_NCCL_VERSION = "2.32.3-rs-tma-store"
 AG_PAUSE_NCCL_VERSION = "2.32.3-cta-pause"
+MULTIMEM_PAUSE_NCCL_VERSION = "2.32.3-multimem-ag-rs"
 AG_PAUSE_ENV = "NCCL_SYM_AG_STMC_PAUSE_CYCLES"
+RS_PAUSE_ENV = "NCCL_SYM_RS_LDMC_PAUSE_CYCLES"
 DEFAULT_ROUNDS = 10
 DEFAULT_COMPUTE_COUNT = 20
 RMSNORM_SHAPE = (4096, 7168)
 RMSNORM_EPS = 1e-6
 WARMUP_ROUNDS = 3
 _NCCL_BFLOAT16 = 9
+_NCCL_FLOAT32 = 7
 _NCCL_SUM = 0
 _Operation = tuple[str, torch.cuda.Stream, tuple[Callable[[], None], ...]]
 
@@ -103,6 +106,7 @@ class _SymmetricCollective:
         stream: torch.cuda.Stream | None = None,
         cta_count: int | None = None,
         relaxed_coscheduling: bool = False,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         options = dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
         options.config.blocking = 1
@@ -124,7 +128,8 @@ class _SymmetricCollective:
 
         self._rank = dist.get_rank()
         self._world = dist.get_world_size()
-        elements = size_bytes // 2
+        self._nccl_dtype = _NCCL_FLOAT32 if dtype == torch.float32 else _NCCL_BFLOAT16
+        elements = size_bytes // (4 if dtype == torch.float32 else 2)
         self._shard = elements // self._world
         pool = torch.cuda.MemPool(backend.mem_allocator)
         with torch.cuda.use_mem_pool(pool):
@@ -132,17 +137,17 @@ class _SymmetricCollective:
                 self._input = torch.full((self._shard,), self._rank + 1, dtype=torch.bfloat16, device=device)
                 self.output = torch.empty(elements, dtype=torch.bfloat16, device=device)
             else:
-                self._input = torch.empty(elements, dtype=torch.bfloat16, device=device)
+                self._input = torch.empty(elements, dtype=dtype, device=device)
                 for peer, shard in enumerate(self._input.split(self._shard)):
                     shard.fill_(1 + self._rank % 2 + peer % 2)
-                self.output = torch.empty(self._shard, dtype=torch.bfloat16, device=device)
+                self.output = torch.empty(self._shard, dtype=dtype, device=device)
         torch.cuda.synchronize(device)
         backend.register_mem_pool(pool, symm=True)
         cleanup.callback(backend.deregister_mem_pool, pool)
 
     def launch(self, *, launch_completion: torch.cuda.Event | None = None) -> None:
         """Enqueue the native collective on this communicator's high-priority stream."""
-        args = (self._input.data_ptr(), self.output.data_ptr(), self._shard, _NCCL_BFLOAT16)
+        args = (self._input.data_ptr(), self.output.data_ptr(), self._shard, self._nccl_dtype)
         if launch_completion is not None:
             if self._name != "ag":
                 raise ValueError("The launch event is only wired for AllGather")
@@ -364,12 +369,16 @@ def _uses_rs_tma_store(path: Path | None) -> bool:
         return any(banner in line for line in log)
 
 
-def _validate_ag_pause(path: Path, cycles: int) -> None:
+def _validate_pause_settings(path: Path, *, ag_cycles: int | None, rs_cycles: int | None) -> None:
     log = path.read_text(encoding="utf-8", errors="replace")
-    if f"NCCL version {AG_PAUSE_NCCL_VERSION}+cuda" not in log:
-        raise RuntimeError(f"Expected NCCL {AG_PAUSE_NCCL_VERSION} in {path}")
-    if f"{AG_PAUSE_ENV} set by environment to {cycles}." not in log:
-        raise RuntimeError(f"Expected {AG_PAUSE_ENV}={cycles} in {path}")
+    versions = (MULTIMEM_PAUSE_NCCL_VERSION,)
+    if rs_cycles is None:
+        versions += (AG_PAUSE_NCCL_VERSION,)
+    if not any(f"NCCL version {version}+cuda" in log for version in versions):
+        raise RuntimeError(f"Expected NCCL {' or '.join(versions)} in {path}")
+    for env, cycles in ((AG_PAUSE_ENV, ag_cycles), (RS_PAUSE_ENV, rs_cycles)):
+        if cycles is not None and f"{env} set by environment to {cycles}." not in log:
+            raise RuntimeError(f"Expected {env}={cycles} in {path}")
 
 
 def _validate_nccl_routing(
@@ -504,11 +513,13 @@ def _green_requests(args: argparse.Namespace) -> dict[str, int | None]:
 
 
 def _gemm_workload(
-    shape: tuple[int, int, int], device: torch.device, generator: torch.Generator
+    shape: tuple[int, int, int], device: torch.device, generator: torch.Generator, *, layout: str = "nn"
 ) -> tuple[Callable[[], None], torch.Tensor, Callable[[], torch.Tensor]]:
     m, n, k = shape
     a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=generator)
-    b = torch.randn((k, n), dtype=torch.bfloat16, device=device, generator=generator)
+    b = torch.randn((n, k) if layout == "nt" else (k, n), dtype=torch.bfloat16, device=device, generator=generator)
+    if layout == "nt":
+        b = b.t()
     out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
     def launch() -> None:
@@ -607,6 +618,7 @@ def _run(
     nccl_version = None
     nccl_log = None
     rs_tma_store = False
+    pause_requested = args.ag_pause_cycles is not None or args.rs_pause_cycles is not None
     communicators: dict[str, _SymmetricCollective] = {}
     low_priority, high_priority = torch.cuda.Stream.priority_range()
     green_streams, green_sms, green_partition_sms, green_auto_ctas = {}, {}, {}, {}
@@ -646,7 +658,7 @@ def _run(
         log_template = os.environ.get("NCCL_DEBUG_FILE")
         if log_template:
             nccl_log = nccl_debug_path(log_template, hostname=socket.gethostname(), pid=os.getpid())
-        elif args.tma_ag or args.tma_rs or args.ag_pause_cycles is not None or fixed_comm_ctas:
+        elif args.tma_ag or args.tma_rs or pause_requested or fixed_comm_ctas:
             raise RuntimeError(
                 "Run the launcher to configure NCCL_DEBUG_FILE for TMA, pause, or fixed-CTA measurements"
             )
@@ -673,6 +685,7 @@ def _run(
                 stream=green_streams.get(name),
                 cta_count=fixed_comm_ctas.get(name, green_auto_ctas.get(name)),
                 relaxed_coscheduling=relaxed_coscheduling,
+                dtype=torch.float32 if name == "rs" and args.rs_dtype == "fp32" else torch.bfloat16,
             )
             for name in collectives
         }
@@ -689,7 +702,9 @@ def _run(
     if args.compute:
         generator = torch.Generator(device=device).manual_seed(2026 + rank)
         if compute_name == "gemm":
-            launch_compute, sample, read_reference = _gemm_workload(args.gemm_shape, device, generator)
+            launch_compute, sample, read_reference = _gemm_workload(
+                args.gemm_shape, device, generator, layout=args.gemm_layout
+            )
         else:
             launch_compute, sample, read_reference = _rmsnorm_workload(device, generator)
         compute_stream = green_streams.get(compute_name)
@@ -773,8 +788,8 @@ def _run(
 
     for collective in communicators.values():
         collective.validate()
-    if args.ag_pause_cycles is not None and nccl_log is not None:
-        _validate_ag_pause(nccl_log, args.ag_pause_cycles)
+    if nccl_log is not None and pause_requested:
+        _validate_pause_settings(nccl_log, ag_cycles=args.ag_pause_cycles, rs_cycles=args.rs_pause_cycles)
     if rank == 0 and nccl_log is not None:
         expected = {}
         if args.copy_engine:
@@ -801,6 +816,7 @@ def _run(
         "copy_engine": args.copy_engine,
         "ag_transport": ag_transport,
         "rs_transport": ("ldmc-tma-store" if rs_tma_store else "ldmc") if args.rs else None,
+        "rs_dtype": args.rs_dtype if args.rs else None,
         "cuda_graph": args.cuda_graph,
         f"{compute_name}s_per_round": compute_count,
         "round_count": args.rounds,
@@ -809,11 +825,14 @@ def _run(
     }
     if compute_name == "gemm":
         case_data["gemm_shape_mnk"] = shape if args.compute else None
+        case_data["gemm_layout"] = args.gemm_layout if args.compute else None
     else:
         case_data["rmsnorm_shape"] = shape if args.compute else None
         case_data["rmsnorm_eps"] = RMSNORM_EPS if args.compute else None
     if args.ag_pause_cycles is not None:
         case_data["ag_pause_cycles"] = args.ag_pause_cycles
+    if args.rs_pause_cycles is not None:
+        case_data["rs_pause_cycles"] = args.rs_pause_cycles
     if args.comm_ctas is not None:
         case_data["comm_ctas"] = fixed_comm_ctas
     data = {
@@ -920,6 +939,7 @@ def main(*, compute_name: str = "gemm") -> None:
     parser.add_argument("--size-mib", type=int, default=1024)
     if compute_name == "gemm":
         parser.add_argument("--gemm-shape", type=_gemm_shape, default=(4096, 8192, 7168), metavar="M,N,K")
+        parser.add_argument("--gemm-layout", choices=("nn", "nt"), default="nn")
     compute_label = "GEMM" if compute_name == "gemm" else "RMSNorm"
     parser.add_argument(
         f"--{compute_name}-count",
@@ -951,6 +971,10 @@ def main(*, compute_name: str = "gemm") -> None:
     parser.add_argument("--green-lib", type=Path, help="CUDA green context helper built by the launcher")
     parser.add_argument("--comm-ctas", type=int, metavar="N", help="Fix enabled collectives at N CTAs")
     parser.add_argument("--ag-pause-cycles", type=int, help="Verify the AllGather pause cycles set by the launcher")
+    parser.add_argument(
+        "--rs-pause-cycles", type=int, help="Verify the ReduceScatter pause cycles set by the launcher"
+    )
+    parser.add_argument("--rs-dtype", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument(
         "--delay-ag", type=_delay_us, default=0.0, metavar="US", help="Delay AllGather after round start"
     )
@@ -1014,13 +1038,19 @@ def main(*, compute_name: str = "gemm") -> None:
         ):
             if request is None or (ctas is not None and ctas != args.comm_ctas):
                 parser.error(f"Use --green-{op}-ctas {args.comm_ctas} to size a partition for --comm-ctas")
-    if args.ag_pause_cycles is not None:
-        if not args.ag or args.copy_engine:
-            parser.error("--ag-pause-cycles requires the AllGather CUDA kernel path")
-        if not 0 <= args.ag_pause_cycles <= 4294967295:
-            parser.error("--ag-pause-cycles needs a nonnegative uint32 cycle count")
-        if args.nccl_lib is None or os.environ.get(AG_PAUSE_ENV) != str(args.ag_pause_cycles):
-            parser.error(f"Set --nccl-lib and {AG_PAUSE_ENV} via the launcher")
+    if args.ag_pause_cycles is not None and (not args.ag or args.copy_engine):
+        parser.error("--ag-pause-cycles requires the AllGather CUDA kernel path")
+    if args.rs_pause_cycles is not None and (not args.rs or args.tma_rs):
+        parser.error("--rs-pause-cycles requires the ReduceScatter_LDMC path")
+    if args.rs_dtype == "fp32" and not args.rs:
+        parser.error("--rs-dtype fp32 requires ReduceScatter")
+    for op, env, cycles in (("ag", AG_PAUSE_ENV, args.ag_pause_cycles), ("rs", RS_PAUSE_ENV, args.rs_pause_cycles)):
+        if cycles is None:
+            continue
+        if not 0 <= cycles <= 4294967295:
+            parser.error(f"--{op}-pause-cycles needs a nonnegative uint32 cycle count")
+        if args.nccl_lib is None or os.environ.get(env) != str(cycles):
+            parser.error(f"Set --nccl-lib and {env} via the launcher")
     if any(sms is not None and sms < 0 for sms in (args.green_ag, args.green_rs)):
         parser.error("Green context SM counts must be nonnegative")
     for op, ctas in (("ag", args.green_ag_ctas), ("rs", args.green_rs_ctas)):

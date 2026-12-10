@@ -1,0 +1,248 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347..af42ac7b 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -multimem-ag-rs
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
+index a44f152b..bff3dc65 100644
+--- a/src/device/symmetric/all_gather.cuh
++++ b/src/device/symmetric/all_gather.cuh
+@@ -301,7 +301,8 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
+     int t =
+       flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
+     int tn = nBlocks * blockDim.x;
+-    bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank);
++    bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank,
++                                  args->multimemPauseCycles);
+   });
+ 
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
+diff --git a/src/device/symmetric/primitives.cuh b/src/device/symmetric/primitives.cuh
+index 109979cf..e2d5eb29 100644
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -335,10 +335,17 @@ static __device__ __forceinline__ void tmaLoadStoreMc(char* dest, char* smem, ch
+ }
+ #endif
+ 
++static __device__ __forceinline__ void ncclSymkMultimemPause(uint32_t cycles) {
++  if (cycles == 0) return;
++  const uint64_t start = clock64();
++  while (uint64_t(clock64()) - start < cycles) {
++  }
++}
++
+ // TODO: move this into data_ops.cuh
+ template <typename T, bool EnableTma = false>
+ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t, ncclSymPtr<T> input,
+-                                     ncclSymPtr<T> output, size_t nElts, uint32_t rank = 0) {
++                                     ncclSymPtr<T> output, size_t nElts, uint32_t rank = 0, uint32_t pauseCycles = 0) {
+   size_t nBytes = nElts * sizeof(T);
+   uintptr_t inputUptr = reinterpret_cast<uintptr_t>(input.localPtr());
+   uintptr_t outputUptr = reinterpret_cast<uintptr_t>(output.multimemPtr(handler.comm.lsaMultimem));
+@@ -407,6 +414,7 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+         for (int u = 0; u < UnrollPacks; u++) {
+           multimem_st_global(outputUptr + cursor + u * WARP_SIZE * BytePerPack, tmp[u]);
+         }
++        if NCCL_IF_CONSTEXPR (!EnableTma) ncclSymkMultimemPause(pauseCycles);
+       }
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 091805e4..02cf1056 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -399,7 +399,8 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_TmaLD(ncclSymkDevWorkA
+ }
+ 
+ template <typename Red, typename T>
+-static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank = 0) {
++static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank,
++                                      uint32_t pauseCycles) {
+   uintptr_t inputUptr = reinterpret_cast<uintptr_t>(input);
+   uintptr_t outputUptr = reinterpret_cast<uintptr_t>(output);
+   size_t nBytes = nElts * sizeof(T);
+@@ -440,6 +441,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+       for (int u = 0; u < UnrollPacks; u++) {
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+       }
++      ncclSymkMultimemPause(pauseCycles);
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+     }
+@@ -476,7 +478,8 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
+       flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
+     int tn = nBlocks * blockDim.x;
+ 
+-    reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank);
++    reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank,
++                   args->multimemPauseCycles);
+   });
+ 
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
+diff --git a/src/include/sym_kernels.h b/src/include/sym_kernels.h
+index 7138fcde..b4c7d123 100644
+--- a/src/include/sym_kernels.h
++++ b/src/include/sym_kernels.h
+@@ -127,6 +127,7 @@ struct alignas(16) ncclSymkDevWorkArgs {
+   int nMaxChannels;
+   int maxDynamicSmem;
+   uint8_t profilerMode; // ncclDevProfilerMode bits; nonzero means profilerWorkCounters[nMaxChannels] follows
++  uint32_t multimemPauseCycles; // SM cycles per full warp tile in AllGather_STMC or ReduceScatter_LDMC
+   // Variable-length trailing data layout:
+   //   if profilerMode: uint64_t profilerWorkCounters[nMaxChannels] (aligned to 16)
+   //   ncclSymkChannelWorkRange[nChannels] (aligned to 16)
+@@ -190,6 +191,7 @@ const char* ncclSymkKernelIdToString(int kernelId);
+ ncclResult_t ncclGetSymRegType(struct ncclDevrWindow* sendWin, struct ncclDevrWindow* recvWin,
+                                ncclSymRegType_t* winRegType);
+ 
++int64_t ncclSymkMultimemChannels(ncclSymkKernelId kernelId);
+ int ncclSymkLLKernelMask();
+ int ncclSymkDynamicSmemKernelMask();
+ int ncclSymkTmaKernelMask();
+diff --git a/src/scheduler/symmetric_sched.cc b/src/scheduler/symmetric_sched.cc
+index e453d66f..00de3a0d 100644
+--- a/src/scheduler/symmetric_sched.cc
++++ b/src/scheduler/symmetric_sched.cc
+@@ -21,6 +21,8 @@
+ #endif
+ 
+ extern int64_t ncclParamSingleProcMemRegEnable();
++NCCL_PARAM(SymAgStmcPauseCycles, "SYM_AG_STMC_PAUSE_CYCLES", 0)
++NCCL_PARAM(SymRsLdmcPauseCycles, "SYM_RS_LDMC_PAUSE_CYCLES", 0)
+ 
+ ncclDevRedOp_t symkRedOp(ncclRedOp_t redOp, ncclDevRedOp_t devRedOp) {
+   if (redOp == ncclAvg) {
+@@ -274,7 +276,6 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   ssize_t totalCount = 0;  // aligned bytes
+   ssize_t logCount = 0;
+   ssize_t remainCell = 0;
+-  ssize_t cellPerChannel = 0;
+   int workCount = 0, workIndex = 0;
+   size_t cellCount = NCCL_SYM_KERNEL_CELL_SIZE / ncclTypeSize(headTask->datatype); // minimal cell size
+   ncclResult_t ret = ncclSuccess;
+@@ -317,6 +318,19 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+     task = task->next;
+   }
+ 
++  const bool exactChannels = ncclSymkMultimemChannels(kernelId) > 0;
++  const ssize_t totalCells = totalCount / cellCount;
++  if (exactChannels && totalCells < nMaxChannels) {
++    WARN("%s needs at least %d work cells for %d channels, but has %zd",
++         kernelName, nMaxChannels, nMaxChannels, totalCells);
++    return ncclInvalidArgument;
++  }
++  // In exact mode, give the first extraCells channels one more cell each.
++  // Rounding every channel up can leave the last channels unused.
++  const ssize_t baseCells = exactChannels ? totalCells / nMaxChannels : DIVUP(totalCells, nMaxChannels);
++  const ssize_t extraCells = exactChannels ? totalCells % nMaxChannels : 0;
++  auto channelCells = [&](int channel) { return baseCells + (channel < extraCells); };
++
+   plan->kernelArgsSize = ncclSymkDevWorkArgs::calcArgsSize(nMaxChannels, workCount, profilerEnabled);
+   argsBuf = (struct ncclSymkDevWorkArgs*)calloc(1, plan->kernelArgsSize);
+ 
+@@ -326,7 +340,12 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   // phase stamps and their fence at runtime.
+   argsBuf->profilerMode = profilerEnabled ? ncclProfilerDeviceMode(headTask->eActivationMask) : ncclDevProfilerModeNone;
+ 
+-  remainCell = cellPerChannel = DIVUP(DIVUP(totalCount, nMaxChannels), cellCount);
++  int64_t pauseCycles = 0;
++  if (kernelId == ncclSymkKernelId_AllGather_STMC) pauseCycles = ncclParamSymAgStmcPauseCycles();
++  if (kernelId == ncclSymkKernelId_ReduceScatter_LDMC) pauseCycles = ncclParamSymRsLdmcPauseCycles();
++  argsBuf->multimemPauseCycles = pauseCycles <= 0 ? 0 : pauseCycles >= UINT32_MAX ? UINT32_MAX : (uint32_t)pauseCycles;
++
++  remainCell = channelCells(curChannel);
+   workRangePtr = argsBuf->getWorkRange();
+   workBufPtr = argsBuf->getWorks(nMaxChannels);
+ 
+@@ -378,16 +397,16 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+         break;
+       } else if (cellLeft == remainCell) {
+         workRangePtr[curChannel].fracHi = uint16_t(0x10000UL - 1);
+-        remainCell = cellPerChannel;
+         curChannel++;
++        remainCell = channelCells(curChannel);
+         curChannelWork = 0;
+         break;
+       } else {
+         // cellLeft > remainCell; the task is partially scheduled onto the channel
+         cellLeft -= remainCell;
+         workRangePtr[curChannel].fracHi = uint16_t(DIVUP(0x10000L * (taskCell - cellLeft), taskCell) - 1);
+-        remainCell = cellPerChannel;
+         curChannel++;
++        remainCell = channelCells(curChannel);
+         curChannelWork = 0;
+       }
+     }
+@@ -405,7 +424,7 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+       goto fail;
+     }
+   }
+-  if (remainCell < cellPerChannel) curChannel++;
++  if (remainCell < channelCells(curChannel)) curChannel++;
+   // At this point, curChannel indexes the first _empty_ channel.
+ 
+   memcpy(&argsBuf->kcomm, &comm->symkState.kcomm, sizeof(comm->symkState.kcomm));
+diff --git a/src/tuning/sym_model/lsa.cc b/src/tuning/sym_model/lsa.cc
+index 4417aaf8..986bccc3 100644
+--- a/src/tuning/sym_model/lsa.cc
++++ b/src/tuning/sym_model/lsa.cc
+@@ -15,6 +15,20 @@
+ #include <cfloat>
+ #include <cmath>
+ 
++NCCL_PARAM(SymAgStmcChannels, "SYM_AG_STMC_CHANNELS", 0)
++NCCL_PARAM(SymRsLdmcChannels, "SYM_RS_LDMC_CHANNELS", 0)
++
++int64_t ncclSymkMultimemChannels(ncclSymkKernelId kernelId) {
++  switch (kernelId) {
++  case ncclSymkKernelId_AllGather_STMC:
++    return ncclParamSymAgStmcChannels();
++  case ncclSymkKernelId_ReduceScatter_LDMC:
++    return ncclParamSymRsLdmcChannels();
++  default:
++    return 0;
++  }
++}
++
+ static int maxBlocksLsa(struct ncclComm* comm, enum ncclSymkKernelId kernelId) {
+   switch (kernelId) {
+   case ncclSymkKernelId_AllReduce_RSxLDMC_AGxSTMC:
+@@ -52,8 +66,14 @@ ncclResult_t ncclSymkLsaModel(struct ncclTuningInput_t* input, enum ncclSymkKern
+   *nBlocks = 0;
+ 
+   // minCTAs/maxCTAs are resolved (env > per-call > comm) at task-append time.
+-  // NCCL_SYM_CTAS is an explicit override of the resolved bounds.
+-  int nUserCTAs = ncclSymkModelCtasEnvOverride();
++  // The kernel-specific override wins over NCCL_SYM_CTAS and the resolved bounds.
++  int64_t multimemChannels = ncclSymkMultimemChannels(kernelId);
++  if (multimemChannels < 0 || multimemChannels > ncclSymkMaxBlocks) {
++    WARN("Invalid channel count %lld for %s, expected 0..%d", (long long)multimemChannels,
++         ncclSymkKernelIdToString(kernelId), ncclSymkMaxBlocks);
++    return ncclInvalidArgument;
++  }
++  int nUserCTAs = multimemChannels > 0 ? (int)multimemChannels : ncclSymkModelCtasEnvOverride();
+   if (nUserCTAs > 0) nMinBlocks = nMaxBlocks = nUserCTAs;
+ 
+   // Even CTA counts are preferred for optimal performance, except for when CTAs==1.
+diff --git a/src/tuning/sym_model/lsa_a2a.cc b/src/tuning/sym_model/lsa_a2a.cc
+index 8aeedf83..53584101 100644
+--- a/src/tuning/sym_model/lsa_a2a.cc
++++ b/src/tuning/sym_model/lsa_a2a.cc
+@@ -145,7 +145,9 @@ bool ncclSymkLsaA2AModel(const struct ncclTuningInput_t* input, enum ncclSymkKer
+   bool isStoreMulticast = kernelId == ncclSymkKernelId_AllGather_TmaSTMC || kernelId == ncclSymkKernelId_AllGather_STMC;
+   int nRanks = input->comm->nRanks;
+ 
+-  int modeledCtas = activeCtasForEachWork(logicalBytes, requestedCtas);
++  // Explicit STMC channel counts use the scheduler's balanced cell partition.
++  int modeledCtas = ncclSymkMultimemChannels(kernelId) > 0 ? requestedCtas :
++                    activeCtasForEachWork(logicalBytes, requestedCtas);
+   double effectiveCtas = modeledCtas * allGatherCtaScale(parameters, kernelId, nRanks, modeledCtas);
+   double peakBw;
+   double extraLatencyUs;

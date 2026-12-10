@@ -1621,8 +1621,14 @@ def test_symmetric_registers_max_pool_double_buffers_for_fsdp_cases_only(tmp_pat
     result = _run(RUN_ONE, *common, "--results-root", str(tmp_path), NCCL_NVLS_ENABLE="0")
     assert result.returncode == 0, result.stderr
     assert "NCCL_NVLS_ENABLE=1" in result.stderr.splitlines()
-    result = _run(RUN_ONE, *common, "--fsdp", "ddp")
-    assert result.returncode == 2 and "--symmetric requires --fsdp 1, 2 or 3" in result.stderr
+    result = _run(RUN_ONE, *common, "--fsdp", "ddp", "--ddp-overlap", "--multimem", NCCL_SYM_CTAS="1")
+    assert result.returncode == 0, result.stderr
+    (ddp,) = _commands(result.stderr)
+    assert "ddp.nccl_ub=true" in ddp and "ddp.disable_symmetric_registration=false" in ddp
+    assert "ddp.use_megatron_fsdp=false" in ddp and "ddp.overlap_param_gather=true" in ddp
+    assert "ddp.fsdp_double_buffer" not in ddp and "ddp.megatron_fsdp_max_pool_double_buffer" not in ddp
+    assert "nccl_sym_ctas=1" in result.stderr
+    assert "nccl_sym_kernel=AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC" in result.stderr
     result = _run(RUN_ONE, *common, NCCL_ALGO="Ring")
     assert result.returncode == 2 and "--symmetric requires NCCL_ALGO to be unset" in result.stderr
 

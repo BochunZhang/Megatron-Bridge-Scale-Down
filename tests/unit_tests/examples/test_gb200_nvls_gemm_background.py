@@ -781,18 +781,29 @@ def test_comm_pause_suite_rejects_pause_library_without_cta_patch(tmp_path):
 
 
 @pytest.mark.unit
-def test_ag_pause_checks_loaded_build_and_cycle_count(benchmark, tmp_path):
+def test_pause_checks_loaded_build_and_cycle_count(benchmark, tmp_path):
     log = tmp_path / "nccl.log"
     log.write_text(
         "NCCL version 2.32.3-cta-pause+cuda13.0\nNCCL_SYM_AG_STMC_PAUSE_CYCLES set by environment to 5120.\n",
         encoding="utf-8",
     )
-    benchmark._validate_ag_pause(log, 5120)
+    benchmark._validate_pause_settings(log, ag_cycles=5120, rs_cycles=None)
+    with pytest.raises(RuntimeError, match="2.32.3-multimem-ag-rs"):
+        benchmark._validate_pause_settings(log, ag_cycles=None, rs_cycles=5120)
     with pytest.raises(RuntimeError, match="NCCL_SYM_AG_STMC_PAUSE_CYCLES=512 in"):
-        benchmark._validate_ag_pause(log, 512)
+        benchmark._validate_pause_settings(log, ag_cycles=512, rs_cycles=None)
     log.write_text("NCCL version 2.32.3+cuda13.0\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="2.32.3-cta-pause"):
-        benchmark._validate_ag_pause(log, 0)
+        benchmark._validate_pause_settings(log, ag_cycles=0, rs_cycles=None)
+    log.write_text(
+        "NCCL version 2.32.3-multimem-ag-rs+cuda13.0\n"
+        "NCCL_SYM_AG_STMC_PAUSE_CYCLES set by environment to 0.\n"
+        "NCCL_SYM_RS_LDMC_PAUSE_CYCLES set by environment to 1024.\n",
+        encoding="utf-8",
+    )
+    benchmark._validate_pause_settings(log, ag_cycles=0, rs_cycles=1024)
+    with pytest.raises(RuntimeError, match="NCCL_SYM_RS_LDMC_PAUSE_CYCLES=256 in"):
+        benchmark._validate_pause_settings(log, ag_cycles=None, rs_cycles=256)
 
 
 @pytest.mark.unit

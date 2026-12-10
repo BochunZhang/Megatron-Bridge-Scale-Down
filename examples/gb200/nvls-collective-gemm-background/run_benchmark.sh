@@ -23,7 +23,9 @@ The launcher checks GPU availability on all hosts before resetting clocks or pro
   --green-ag-ctas N  Fix AllGather at N CTAs and reserve at least N SMs
   --green-rs-ctas N  Fix ReduceScatter at N CTAs and reserve at least N SMs
   --comm-ctas N     Fix each enabled collective at N CTAs without reserving SMs
-  --ag-pause-cycles N  AllGather multicast pause in cycles per 4 KiB tile (2.32.3-cta-pause)
+  --ag-pause-cycles N  AllGather multicast pause per 4 KiB warp tile
+  --rs-pause-cycles N  ReduceScatter multicast pause per 4 KiB warp tile (2.32.3-multimem-ag-rs)
+  --rs-dtype bf16|fp32  ReduceScatter SUM input and output dtype (default: bf16)
   --delay-ag US      Delay AllGather on the GPU after the round starts (default: 0)
   --delay-rs, --delay US
                      Delay ReduceScatter on the GPU after the round starts (default: 0)
@@ -61,7 +63,8 @@ repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 compute_name=gemm
 compute_label=GEMM
 benchmark_path="$script_dir/benchmark.py"
-shape_help="--gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)"
+shape_help="--gemm-shape M,N,K  BF16 GEMM shape (default: 4096,8192,7168)
+  --gemm-layout nn|nt  GEMM operand layout, with nt using a transposed weight (default: nn)"
 if [[ "${1:-}" == --rmsnorm-workload ]]; then
     shift
     compute_name=rmsnorm
@@ -79,6 +82,7 @@ nsys="${NSYS_BIN:-$repo_root/NsightSystems-2026.6.1/bin/nsys}"
 nccl_lib="${NCCL_LIB:-}"
 metrics_set="file:$script_dir/gb200-hbm-nvlink.config"
 shape=4096,8192,7168
+gemm_layout=nn
 compute_count=20
 rounds=10
 profile_ranks=all
@@ -92,6 +96,8 @@ green_ag=0
 green_rs=0
 comm_ctas=
 ag_pause_cycles=
+rs_pause_cycles=
+rs_dtype=bf16
 delay_ag=0
 delay_rs=0
 delay_compute=0
@@ -140,10 +146,21 @@ while (( $# )); do
             mode="${1#--}"
             shift
             ;;
-        --ag-pause-cycles)
+        --ag-pause-cycles|--rs-pause-cycles)
             [[ "${2:-}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( $2 <= 4294967295 )) \
-                || die "--ag-pause-cycles needs a nonnegative uint32 cycle count"
-            ag_pause_cycles="$2"
+                || die "$1 needs a nonnegative uint32 cycle count"
+            if [[ "$1" == --ag-pause-cycles ]]; then ag_pause_cycles="$2"; else rs_pause_cycles="$2"; fi
+            shift 2
+            ;;
+        --rs-dtype)
+            [[ "${2:-}" == bf16 || "${2:-}" == fp32 ]] || die "--rs-dtype must be bf16 or fp32"
+            rs_dtype="$2"
+            shift 2
+            ;;
+        --gemm-layout)
+            [[ "$compute_name" == gemm ]] || die "--gemm-layout requires the GEMM workload"
+            [[ "${2:-}" == nn || "${2:-}" == nt ]] || die "--gemm-layout must be nn or nt"
+            gemm_layout="$2"
             shift 2
             ;;
         --comm-ctas)
@@ -227,9 +244,19 @@ $run_rs || ! $tma_rs || die "--tma-rs requires ReduceScatter"
 ! $tma_ag || ! $copy_engine || die "--tma-ag and --copy-engine are mutually exclusive"
 if [[ -n "$ag_pause_cycles" ]]; then
     $run_ag && ! $copy_engine || die "--ag-pause-cycles requires the AllGather CUDA kernel path"
-    [[ -n "$nccl_lib" ]] || die "--ag-pause-cycles needs --nccl-lib with the NCCL 2.32.3-cta-pause build"
+    [[ -n "$nccl_lib" ]] || die "--ag-pause-cycles needs --nccl-lib with a pause-enabled NCCL build"
     collective_args+=(--ag-pause-cycles "$ag_pause_cycles")
     pause_tag="-ag-pause${ag_pause_cycles}cyc"
+fi
+if [[ -n "$rs_pause_cycles" ]]; then
+    $run_rs && ! $tma_rs || die "--rs-pause-cycles requires the ReduceScatter_LDMC path"
+    [[ -n "$nccl_lib" ]] || die "--rs-pause-cycles needs --nccl-lib with NCCL 2.32.3-multimem-ag-rs"
+    collective_args+=(--rs-pause-cycles "$rs_pause_cycles")
+    pause_tag+="-rs-pause${rs_pause_cycles}cyc"
+fi
+if [[ "$rs_dtype" == fp32 ]]; then
+    $run_rs || die "--rs-dtype fp32 requires ReduceScatter"
+    collective_args+=(--rs-dtype fp32)
 fi
 if $tma_rs; then
     nccl_lib="${nccl_lib:-$repo_root/nccl/nccl-2.32.3-rs-tma-store/build/lib/libnccl.so.2}"
@@ -265,6 +292,10 @@ if [[ "$compute_name" == gemm ]]; then
     [[ "$shape" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || die "--gemm-shape must be M,N,K"
     shape_args=(--gemm-shape "$shape")
     shape_tag="mnk${shape//,/x}"
+    if [[ "$gemm_layout" == nt ]]; then
+        shape_args+=(--gemm-layout nt)
+        shape_tag+="-nt"
+    fi
 fi
 [[ "$compute_count" =~ ^[1-9][0-9]*$ ]] || die "--$compute_name-count must be a positive integer"
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die "--rounds must be a positive integer"
@@ -396,6 +427,7 @@ case_name() {
     if $tma_rs; then
         transport_tag+=-tma-rs
     fi
+    [[ "$rs_dtype" == bf16 ]] || transport_tag+=-rsfp32
     [[ "$rounds" == 10 ]] || capture_tag="-rounds$rounds"
     [[ "$profile_ranks" == all ]] || capture_tag+="-rank-profile"
     printf '%s\n' "${case_id:+$case_id-}$workload-${compute_name}s${count}${graph_tag}${transport_tag}${operation_delay_tag}${pause_tag}${comm_ctas:+-comm${comm_ctas}cta}${green_tag}${capture_tag}-$shape_tag-${sample_khz}kHz-gpu${total_gpus}-${timestamp}"
@@ -458,6 +490,9 @@ for mode in "${modes[@]}"; do
             NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ENV,TUNING
             "NCCL_DEBUG_FILE=$case_dir/nccl-%h-%p.log"
         )
+        if [[ -n "$rs_pause_cycles" ]]; then
+            worker+=("NCCL_SYM_RS_LDMC_PAUSE_CYCLES=$rs_pause_cycles")
+        fi
         if [[ -n "$nccl_lib" ]]; then
             worker+=("LD_PRELOAD=$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}")
             nccl_args=(--nccl-lib "$nccl_lib")

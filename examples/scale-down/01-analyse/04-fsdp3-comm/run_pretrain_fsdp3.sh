@@ -19,6 +19,7 @@ SEQ_LENGTH=""
 DTYPE="${DTYPE:-bf16}"
 GRAD_COMM_DTYPE=""
 PROFILE="${PROFILE:-none}"
+NSYS_BIN="${NSYS_BIN:-nsys}"
 METRIC_FREQUENCY=""
 NSYS_REPORT_ONLY=false
 TENSOR_PARALLEL="1"
@@ -102,14 +103,12 @@ Options:
                                  "-overlap"
   --separate-rs                  FSDP3 only: route gradient reduce-scatter through
                                  a dedicated DP communicator. Names get "-separate-rs"
-  --symmetric                    Megatron-FSDP only: allocate the FSDP buffers (sharded
-                                 weights and gradients, max-pool double buffers holding
-                                 the all-gather output and reduce-scatter input) from an
-                                 ncclMemAlloc pool and register it once, after the first
-                                 step, as NCCL_WIN_COLL_SYMMETRIC windows on every FSDP
-                                 communicator (ddp.nccl_ub), so NCCL runs its symmetric
-                                 kernels. Exports NCCL_NVLS_ENABLE=1 and refuses
-                                 NCCL_ALGO. Names get "-symm"
+  --symmetric                    Allocate and register communication buffers as NCCL
+                                 symmetric windows (ddp.nccl_ub). FSDP registers its
+                                 pool after the first step. DDP registers its parameter
+                                 and gradient buffers on the distributed optimizer group
+                                 at setup. Exports NCCL_NVLS_ENABLE=1 and refuses NCCL_ALGO.
+                                 Names get "-symm"
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
@@ -179,6 +178,7 @@ Options:
                                  under each node's torch_profile directory.
   --nsys                         Alias for --profile nsys
   --nsys-report-only             Capture the native Nsight Systems report without SQLite export
+  NSYS_BIN                       Nsight Systems executable (default: nsys on PATH)
   --metric [HZ]                  Enable nsys GPU metrics on all GPUs on node 0
                                  (default frequency: 20000 Hz)
   --merge                        With nsys and --cuda-graph on, draw each graph launch
@@ -398,7 +398,6 @@ fi
 [[ "${OVERLAP}" == false || "${FSDP_LEVEL}" != ddp ]] || { echo "--overlap requires --fsdp 1, 2 or 3" >&2; exit 2; }
 [[ "${SEPARATE_RS}" == false || "${FSDP_LEVEL}" == 3 ]] || { echo "--separate-rs requires --fsdp 3" >&2; exit 2; }
 # The launcher sets its own Ring fallback when pinning symmetric kernels.
-[[ "${SYMMETRIC}" == false || "${FSDP_LEVEL}" != ddp ]] || { echo "--symmetric requires --fsdp 1, 2 or 3" >&2; exit 2; }
 [[ "${SYMMETRIC}" == false || -z "${NCCL_ALGO:-}" ]] || { echo "--symmetric requires NCCL_ALGO to be unset (got ${NCCL_ALGO})" >&2; exit 2; }
 if [[ -n "${SYMMETRIC_KERNEL_FLAG}" ]]; then
     [[ "${SYMMETRIC}" == true ]] || { echo "${SYMMETRIC_KERNEL_FLAG} requires --symmetric" >&2; exit 2; }
@@ -682,21 +681,15 @@ if [[ "${PARAM_OVERLAP}" == false ]]; then
         "comm_overlap.overlap_param_gather_with_optimizer_step=false")
 fi
 if [[ "${SYMMETRIC}" == true ]]; then
-    # nccl_ub allocates every Megatron-FSDP buffer created under its allocation context
-    # (sharded weights, gradients, the max-pool double buffers that hold the all-gather
-    # output and reduce-scatter input) from one ncclMemAlloc MemPool. Bridge turns on
-    # fsdp_manual_registration, so train.py registers the whole pool once after the
-    # first step on every FSDP communicator (including the --overlap all-gather ones)
-    # as NCCL_WIN_COLL_SYMMETRIC windows. The double-buffer settings are pinned here
-    # rather than inherited from the recipe: the max pool gives the full- and
-    # linear-attention layers one fixed set of slots, and units outside it (embedding,
-    # LM head) get persistent buffers inside the pool instead of dynamic, unregistered
-    # memory. The multicast symmetric kernels (AllGather_STMC, ReduceScatter_LDMC)
-    # need NVLS; run_recipe.py only defaults NCCL_NVLS_ENABLE, so force it.
-    OVERRIDES+=(
-        "ddp.disable_symmetric_registration=false" "ddp.fsdp_double_buffer=true"
-        "ddp.megatron_fsdp_max_pool_double_buffer=true" "ddp.fsdp_db_use_persist_buf_on_alloc_fail=true"
-    )
+    OVERRIDES+=("ddp.disable_symmetric_registration=false")
+    if [[ "${FSDP_LEVEL}" != ddp ]]; then
+        # FSDP registers its pool after the first step. Keep the sharded weights,
+        # gradients and temporary AG/RS buffers in that pool, including buffers
+        # for units outside the max pool (embeddings and LM head).
+        OVERRIDES+=("ddp.fsdp_double_buffer=true" "ddp.megatron_fsdp_max_pool_double_buffer=true"
+            "ddp.fsdp_db_use_persist_buf_on_alloc_fail=true")
+    fi
+    # STMC and LDMC need NVLS; run_recipe.py only sets a default.
     export NCCL_NVLS_ENABLE=1
 fi
 OVERRIDES+=("model.cuda_graph_impl=${GRAPH_IMPL}" "model.cuda_graph_scope=null" "model.cuda_graph_modules=${GRAPH_MODULES}")
@@ -821,7 +814,7 @@ if [[ "${PROFILE}" == nsys ]] && (( NODE_RANK == 0 )); then
     # nsys outside torchrun follows every worker process into one report, so all
     # ranks of the node share one timeline. Every rank of the node calls
     # cudaProfilerStart / Stop, bounding the capture to the profiled steps.
-    COMMAND=(nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true --output="${RESULT_DIR}/${NSYS_NAME}")
+    COMMAND=("${NSYS_BIN}" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true --output="${RESULT_DIR}/${NSYS_NAME}")
     if [[ -n "${METRIC_FREQUENCY}" ]]; then
         COMMAND+=(--gpu-metrics-devices=all --gpu-metrics-frequency="${METRIC_FREQUENCY}")
     fi
@@ -840,6 +833,15 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
     COMMAND+=("${NUMA_WRAPPER[@]}")
 fi
 WORKER_ENV=()
+for setting in NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN; do
+    [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
+done
+if [[ "${SYMMETRIC_KERNEL_FLAG}" == --multimem ]]; then
+    for setting in NCCL_SYM_CTAS NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS \
+        NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES; do
+        [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
+    done
+fi
 if [[ "${DTYPE}" == *-linear-fp8-dpa ]]; then
     dpa_recipe=Float8CurrentScaling
     if [[ "${DTYPE}" == fp8-linear-fp8-dpa ]]; then
@@ -882,7 +884,8 @@ INFO=(
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
 if [[ -n "${NCCL_ALGO:-}${NCCL_SYM_KERNEL:-}" ]]; then
-    INFO+=("nccl_algo=${NCCL_ALGO:-unset}" "nccl_sym_kernel=${NCCL_SYM_KERNEL:-unset}")
+    INFO+=("nccl_algo=${NCCL_ALGO:-unset}" "nccl_sym_kernel=${NCCL_SYM_KERNEL:-unset}"
+        "nccl_sym_ctas=${NCCL_SYM_CTAS:-unset}")
 fi
 if [[ "${DRY_RUN}" == true ]]; then
     printf '%s\n' "${INFO[*]}" >&2
