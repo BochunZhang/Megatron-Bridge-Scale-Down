@@ -10,6 +10,7 @@ study="$1"
 shift
 gpus=""
 profile=nsys
+grad_comm_dtype=bf16
 dry_run=false
 nccl_lib="${NCCL_LIB:-}"
 pause_pairs=()
@@ -24,6 +25,8 @@ usage() {
     cat <<'USAGE'
   --gpus 4|8            GPUs on one node (GB200: default 4; Hopper: default 8)
   --profile none|nsys   Nsight Systems trace by default; use none for timing
+  --grad-comm-dtype bf16|fp32
+                        Gradient reduce-scatter dtype for all cases (default: bf16)
   --nccl-lib PATH       Preload this NCCL library (or set NCCL_LIB)
   --dry-run             Print the resolved cases
 USAGE
@@ -40,6 +43,10 @@ while (( $# )); do
         --profile)
             [[ "${2:-}" == none || "${2:-}" == nsys ]] || die "--profile must be none or nsys"
             profile="$2"
+            shift 2;;
+        --grad-comm-dtype)
+            [[ "${2:-}" == bf16 || "${2:-}" == fp32 ]] || die "--grad-comm-dtype must be bf16 or fp32"
+            grad_comm_dtype="$2"
             shift 2;;
         --nccl-lib)
             [[ -n "${2:-}" && "$2" != -* ]] || die "--nccl-lib needs a path"
@@ -117,11 +124,18 @@ common=(
 [[ "${dry_run}" == false ]] || common+=(--dry-run)
 
 fsdp=(
-    --fsdp 3 --grad-comm-dtype fp32
+    --fsdp 3 --grad-comm-dtype "${grad_comm_dtype}"
     --override ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true
 )
+ddp_reduce_in_fp32=false
+if [[ "${grad_comm_dtype}" == fp32 ]]; then
+    ddp_reduce_in_fp32=true
+fi
 ddp=(
     --fsdp ddp --ddp-overlap
+    # Bridge applies mixed precision settings to the DDP config at setup.
+    --override "mixed_precision.grad_reduce_in_fp32=${ddp_reduce_in_fp32}"
+    --override "ddp.grad_reduce_in_fp32=${ddp_reduce_in_fp32}"
     --override optimizer.overlap_param_gather_with_optimizer_step=false
     --override comm_overlap.overlap_param_gather_with_optimizer_step=false
 )

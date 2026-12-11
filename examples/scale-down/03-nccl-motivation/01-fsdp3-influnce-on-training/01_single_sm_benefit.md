@@ -17,7 +17,7 @@
 
 ## 固定配置
 
-沿用 Qwen3.5-27B dense recipe，保留 8 层 full attention，attention head dim 128，序列长度 **4096**。各组都用 mock data、BF16 计算和参数 AG、FP32 SUM 梯度 RS。固定 `TP=PP=CP=EP=1`，关闭 CUDA Graph、重计算和 offload，使用相同的 DP stream 优先级、随机种子和 GPU 时钟策略。Transformer Engine RMSNorm 前向和反向均预留 SM，GB200 4 卡每卡留 8 个，Hopper 4 卡留 4 个，Hopper 8 卡留 2 个。同一硬件上的各组使用同一个 margin。
+沿用 Qwen3.5-27B dense recipe，保留 8 层 full attention，attention head dim 128，序列长度 **4096**。各组都用 mock data、BF16 计算和参数 AG，梯度 RS 默认用 BF16 SUM。`--grad-comm-dtype fp32` 可将全部 FSDP-3 组和 DDP 对照的梯度 RS 切换为 FP32 SUM。固定 `TP=PP=CP=EP=1`，关闭 CUDA Graph、重计算和 offload，使用相同的 DP stream 优先级、随机种子和 GPU 时钟策略。Transformer Engine RMSNorm 前向和反向均预留 SM，GB200 4 卡每卡留 8 个，Hopper 4 卡留 4 个，Hopper 8 卡留 2 个。同一硬件上的各组使用同一个 margin。
 
 | 单节点配置 | 默认 / 参数 | DP | MBS | GBS | 每 rank 每步 microbatch |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -37,6 +37,7 @@ study=examples/scale-down/03-nccl-motivation/01-fsdp3-influnce-on-training/01_si
 bash "$study" --dry-run
 bash "$study"
 bash "$study" --profile none
+bash "$study" --grad-comm-dtype fp32
 
 # Hopper 4 GPU
 bash "$study" --gpus 4

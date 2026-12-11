@@ -127,6 +127,52 @@ def test_multimem_baseline_uses_platform_matrix(
         assert ("NVTE_FP8_DPA_BWD=1" in args) == fp8
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("script_name", "fsdp_cases", "ddp_cases"),
+    [("01_single_sm_benefit.sh", 3, 1), ("02_single_sm_with_pause_benefit.sh", 5, 0)],
+)
+@pytest.mark.parametrize(("options", "rs_dtype"), [((), "bf16"), (("--grad-comm-dtype", "fp32"), "fp32")])
+def test_single_sm_training_uses_requested_reduce_scatter_dtype(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_name: str,
+    fsdp_cases: int,
+    ddp_cases: int,
+    options: tuple[str, ...],
+    rs_dtype: str,
+) -> None:
+    inventory = "\n".join(f"{index}, GPU-{index:08x}, NVIDIA GB200" for index in range(4))
+    nvidia_smi = tmp_path / "nvidia-smi"
+    nvidia_smi.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(inventory)}\n")
+    nvidia_smi.chmod(0o755)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    study = EXAMPLE.parents[1] / "03-nccl-motivation/01-fsdp3-influnce-on-training"
+    result = _run(study / script_name, "--dry-run", *options, RESULTS_ROOT=str(tmp_path), NCCL_LIB="")
+    assert result.returncode == 0, result.stderr
+    commands = _commands(result.stderr)
+    assert len(commands) == fsdp_cases + ddp_cases
+    assert sum(f"-grad_comm_{rs_dtype}" in _node_dir(command).parent.name for command in commands) == fsdp_cases
+
+    configurations = [
+        dict(arg.split("=", 1) for arg in shlex.split(command) if arg.startswith(("ddp.", "mixed_precision.")))
+        for command in commands
+    ]
+    fsdp = [
+        config for config in configurations if config["ddp.data_parallel_sharding_strategy"] == "optim_grads_params"
+    ]
+    ddp = [config for config in configurations if config["ddp.data_parallel_sharding_strategy"] == "no_shard"]
+    assert len(fsdp) == fsdp_cases
+    assert len(ddp) == ddp_cases
+    for config in fsdp:
+        assert config["ddp.megatron_fsdp_grad_comm_dtype"].endswith(f"name:{rs_dtype}}}")
+    for config in ddp:
+        reduce_in_fp32 = "true" if rs_dtype == "fp32" else "false"
+        assert config["ddp.grad_reduce_in_fp32"] == config["mixed_precision.grad_reduce_in_fp32"] == reduce_in_fp32
+
+
 def test_benchmark_requires_a_model():
     result = _run(BENCHMARK, "--dry-run")
     assert result.returncode == 2

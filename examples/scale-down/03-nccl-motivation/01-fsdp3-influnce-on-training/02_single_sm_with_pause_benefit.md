@@ -4,7 +4,7 @@
 
 ## 运行
 
-训练脚本与 01 共用模型、调度和 RMSNorm SM margin。两者都在前向与反向给通信留 SM，GB200 4 卡每卡留 8 个，Hopper 4 卡留 4 个，Hopper 8 卡留 2 个。FSDP-3 共用 DP communicator，反向保持 `RS → 梯度 shard add → 后续 AG`。训练每步 4 个 microbatch，30 步。默认依次扫 AG 和 RS 的相同 pause 值 `0,256,1024,2048,4096`。可重复传 `--pause AG,RS` 隔离其中一项，或验证微基准挑出的组合。
+训练脚本与 01 共用模型、调度和 RMSNorm SM margin。两者都在前向与反向给通信留 SM，GB200 4 卡每卡留 8 个，Hopper 4 卡留 4 个，Hopper 8 卡留 2 个。FSDP-3 共用 DP communicator，反向保持 `RS → 梯度 shard add → 后续 AG`。梯度 RS 默认用 BF16 SUM，传 `--grad-comm-dtype fp32` 可切换为 FP32 SUM。训练每步 4 个 microbatch，30 步。默认依次扫 AG 和 RS 的相同 pause 值 `0,256,1024,2048,4096`。可重复传 `--pause AG,RS` 隔离其中一项，或验证微基准挑出的组合。
 
 使用已经编译的 `libnccl.so.2`，版本后缀为 `2.32.3-multimem-ag-rs`。GB200 使用 `build`，Hopper 使用 `build-sm_90`。以 `--nccl-lib` 或 `NCCL_LIB` 指定现有安装。新版在 STMC 和 LDMC 分别读取 `NCCL_SYM_AG_STMC_PAUSE_CYCLES` 与 `NCCL_SYM_RS_LDMC_PAUSE_CYCLES`，01 和 02 可用同一个 `--nccl-lib` 参数固定运行库。训练以已安装的支持 symmetric MemPool 的 Bridge/PyTorch 环境启动，按 01 指定 `MEGATRON_LM_DIR`。[Pause 构建说明](../../../../install/install-nccl-2.32.3-multimem-ag-rs.sh)
 
@@ -16,6 +16,7 @@ export NCCL_LIB=/path/to/compiled/libnccl.so.2
 # 按可见型号默认 GB200 4 卡或 Hopper 8 卡。Hopper 4 卡加 --gpus 4。
 bash "$study/02_single_sm_with_pause_benefit.sh" --dry-run
 bash "$study/02_single_sm_with_pause_benefit.sh"
+bash "$study/02_single_sm_with_pause_benefit.sh" --grad-comm-dtype fp32
 bash "$study/02_single_sm_with_pause_benefit.sh" --pause 0,0 --pause 1024,0 --pause 0,1024
 bash "$study/02_single_sm_with_pause_benefit.sh" --profile none
 ```
