@@ -21,9 +21,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--op", choices=("ag", "rs"), required=True)
     parser.add_argument("--mib", type=int, default=1024)
-    parser.add_argument("--iters", type=int, default=30)
+    parser.add_argument("--iters", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--lib", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -72,7 +71,7 @@ def main() -> None:
             ]
             torch.cuda.synchronize()
             dist.barrier()
-            capture = epoch == 2 and args.profile and rank == 0
+            capture = epoch == 2 and rank == 0
             if capture:
                 torch.cuda.profiler.start()
                 time.sleep(0.02)
@@ -106,7 +105,8 @@ def main() -> None:
                 op=args.op,
                 mib=args.mib,
                 iters=args.iters,
-                profiled=args.profile,
+                warmup=args.warmup,
+                profiled=True,
                 rank_us=times,
                 median_us=us,
                 bus_GBs=args.mib * 2**20 * 0.75 / (us * 1000),

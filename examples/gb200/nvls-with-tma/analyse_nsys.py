@@ -119,7 +119,7 @@ def _write(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
-    """Compare clean event timings and kernel-window hardware rates."""
+    """Compare profiled event timings and kernel-window hardware rates."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--frequency", type=int, default=50000)
@@ -131,15 +131,9 @@ def main() -> None:
     reference = None
     for case in ("stock-ag", "stock-rs", "hybrid-ag", "hybrid-rs", "upstream-ag"):
         op = case.split("-")[1]
-        timing = json.loads((root / f"{case}.json").read_text())
-        profile = json.loads((root / f"{case}-profile.json").read_text())
-        if (
-            timing["profiled"]
-            or not profile["profiled"]
-            or timing["op"] != op
-            or any(timing[key] != profile[key] for key in ("op", "mib", "iters", "lib"))
-        ):
-            raise ValueError(f"Mismatched timing and capture for {case}")
+        timing = json.loads((root / f"{case}-profile.json").read_text())
+        if not timing["profiled"] or timing["op"] != op:
+            raise ValueError(f"Expected profiled {op} timings for {case}")
         path = root / f"{case}.sqlite"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
             rows = _samples(db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency)

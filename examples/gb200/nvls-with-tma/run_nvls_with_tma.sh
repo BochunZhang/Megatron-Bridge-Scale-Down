@@ -9,7 +9,7 @@ metrics="$here/../nvls-collective-gemm-background/gb200-hbm-nvlink.config"
 out="$root/results/gb200/nvls-with-tma/$(date +%Y%m%d-%H%M%S)"
 gpus=0,1,2,3
 mib=1024
-iters=30
+iters=5
 warmup=5
 freq=50000
 dry=false
@@ -17,7 +17,7 @@ while (( $# )); do
     case "$1" in
         --dry-run) dry=true; shift; continue ;;
         -h|--help)
-            echo "run_nvls_with_tma.sh [--gpus 0,1,2,3] [--mib 1024] [--iters 30] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
+            echo "run_nvls_with_tma.sh [--gpus 0,1,2,3] [--mib 1024] [--iters 5] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
             exit 0 ;;
         --gpus) gpus=$2 ;;
         --mib) mib=$2 ;;
@@ -42,6 +42,7 @@ if ! $dry; then
     [[ "$version" =~ (^|[^0-9.])2026\.6\.1([^0-9]|$) ]] || { echo "Expected nsys 2026.6.1, got $version"; exit 1; }
     mkdir -p "$(dirname "$out")"
     mkdir "$out"
+    echo "Results: $out"
     echo "$version" > "$out/version.txt"
 fi
 for mode in stock hybrid upstream; do
@@ -68,11 +69,10 @@ for mode in stock hybrid upstream; do
             "NCCL_SYM_KERNEL=allgather:$ag;reducescatter:ReduceScatter_LDMC"
             "${python[@]}" -m torch.distributed.run --standalone --nproc_per_node=4
             "$here/benchmark.py" --op "$op" --mib "$mib" --iters "$iters" --warmup "$warmup" --lib "$lib")
-        run "${worker[@]}" --output "$stem.json"
         run "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --stats=false \
             --gpu-metrics-devices="$gpus" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq" \
             --capture-range=cudaProfilerApi --capture-range-end=stop --output="$stem" \
-            "${worker[@]}" --profile --output "$stem-profile.json"
+            "${worker[@]}" --output "$stem-profile.json"
         run "$nsys" export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep"
     done
 done
