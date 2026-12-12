@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export per-GPU GB200 bandwidth samples intersecting verified single-CTA kernels."""
+"""Export per-GPU GB200 and H800 bandwidth samples intersecting verified single-CTA kernels."""
 
 import argparse
 import csv
@@ -42,24 +42,27 @@ FIELDS = [
 ]
 
 
-def _samples(db: sqlite3.Connection, kernel: str, iters: int, frequency: int) -> list[dict]:
+def _samples(db: sqlite3.Connection, kernel: str, iters: int, frequency: int, *, gpus: int, model: str) -> list[dict]:
     windows = defaultdict(list)
     for gpu, start, end, grid, name in db.execute(QUERY):
         if gpu is None or grid != 1 or name != kernel or start >= end:
             raise ValueError(f"Unexpected GPU {gpu} launch {name} grid={grid}, expected {kernel} grid=1")
         windows[gpu].append((start, end))
-    if len(windows) != 4 or any(len(spans) != iters for spans in windows.values()):
-        raise ValueError(f"Expected four GPUs with {iters} {kernel} kernels each")
+    if len(windows) != gpus or any(len(spans) != iters for spans in windows.values()):
+        raise ValueError(f"Expected {gpus} GPUs with {iters} {kernel} kernels each")
+    nvlink = {"GB200": 900, "H800": 200}[model]
     peaks = {
         gpu: bw / 1e9
         for gpu, name, bw in db.execute("SELECT id,name,memoryBandwidth FROM TARGET_INFO_GPU")
-        if bw and bw > 0 and "GB200" in name
+        if bw and bw > 0 and model in name
     }
     ids = {}
     for tid, mid, metric in db.execute("SELECT DISTINCT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS"):
         if tid & 255 in windows and metric in COUNTERS:
             ids[tid, mid] = COUNTERS.index(metric)
-    if len(ids) != 24 or any({v for (t, _), v in ids.items() if t & 255 == gpu} != set(range(6)) for gpu in windows):
+    if len(ids) != len(COUNTERS) * gpus or any(
+        {v for (t, _), v in ids.items() if t & 255 == gpu} != set(range(6)) for gpu in windows
+    ):
         raise ValueError("Need six raw HBM/NVLink counter series per GPU")
     readings = defaultdict(lambda: defaultdict(dict))
     for tid, mid, ts, value in db.execute("SELECT typeId,metricId,timestamp,value FROM GPU_METRICS"):
@@ -72,7 +75,7 @@ def _samples(db: sqlite3.Connection, kernel: str, iters: int, frequency: int) ->
     rows = []
     for gpu, spans in sorted(windows.items()):
         if gpu not in peaks:
-            raise ValueError(f"Missing GB200 HBM bandwidth metadata for GPU {gpu}")
+            raise ValueError(f"Missing {model} HBM bandwidth metadata for GPU {gpu}")
         data = readings[gpu]
         times = sorted(data)
         for step, (start, end) in enumerate(spans):
@@ -98,9 +101,9 @@ def _samples(db: sqlite3.Connection, kernel: str, iters: int, frequency: int) ->
                     ("hbm_read", read, peaks[gpu]),
                     ("hbm_write", write, peaks[gpu]),
                     ("hbm", read + write, peaks[gpu]),
-                    ("nvlink_rx", rx, 900),
-                    ("nvlink_tx", tx, 900),
-                    ("nvlink", rx + tx, 1800),
+                    ("nvlink_rx", rx, nvlink),
+                    ("nvlink_tx", tx, nvlink),
+                    ("nvlink", rx + tx, 2 * nvlink),
                 ):
                     row[name + "_GBs"] = rate
                     row[name + "_pct"] = 100 * rate / peak
@@ -129,20 +132,33 @@ def main() -> None:
     comparison = []
     stock = {}
     reference = None
-    for case in ("stock-ag", "stock-rs", "hybrid-ag", "hybrid-rs", "upstream-ag"):
+    baselines = list(root.glob("nvls-*-stock-ag/stock-ag-profile.json"))
+    if len(baselines) != 1:
+        raise ValueError("Expected one stock-ag result directory")
+    base = json.loads(baselines[0].read_text())
+    model = next(name for name in ("GB200", "H800") if name in base["model"])
+    cases = ["stock-ag", "stock-rs", "hybrid-ag", "hybrid-rs"]
+    if model == "GB200":
+        cases.append("upstream-ag")
+    for case in cases:
         op = case.split("-")[1]
-        timing = json.loads((root / f"{case}-profile.json").read_text())
+        directory = root / f"nvls-{base['gpus']}gpu-{base['mib']}MiB-bf16-{case}"
+        timing = json.loads((directory / f"{case}-profile.json").read_text())
+        if any(timing[key] != base[key] for key in ("gpus", "model", "mib", "iters", "warmup")):
+            raise ValueError(f"Mismatched configuration for {case}")
         if not timing["profiled"] or timing["op"] != op:
             raise ValueError(f"Expected profiled {op} timings for {case}")
-        path = root / f"{case}.sqlite"
+        path = directory / f"{case}.sqlite"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            rows = _samples(db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency)
+            rows = _samples(
+                db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency, gpus=timing["gpus"], model=model
+            )
         devices = sorted({row["gpu"] for row in rows})
         config = (devices, timing["mib"], timing["iters"])
         if reference is not None and reference != config:
             raise ValueError("GPU set, size or iteration count changed between cases")
         reference = config
-        _write(root / f"{case}-timeseries.csv", rows)
+        _write(directory / f"{case}-timeseries.csv", rows)
         per_gpu = []
         for gpu in devices:
             samples = [row for row in rows if row["gpu"] == gpu]
@@ -156,6 +172,8 @@ def main() -> None:
         comparison.append(
             dict(
                 case=case,
+                gpus=timing["gpus"],
+                model=model,
                 mib=timing["mib"],
                 median_us=timing["median_us"],
                 bus_GBs=rate,

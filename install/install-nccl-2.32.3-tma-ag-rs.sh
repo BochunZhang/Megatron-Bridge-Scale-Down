@@ -20,14 +20,14 @@ usage() {
 Build NCCL 2.32.3-tma-ag-rs from v2.32.3-1. Stage STMC reads and LDMC writes through shared memory.
 
 Usage: install-nccl-2.32.3-tma-ag-rs.sh [options]
-  --arch sm_100  GPU target (default: sm_100)
+  --arch sm_100|sm_90  GPU target (default: sm_100)
   --dest DIR           NCCL checkout (default: nccl/nccl-2.32.3-tma-ag-rs under the repo)
   --cuda-home DIR      CUDA toolkit with nvcc and cuobjdump (default: CUDA_HOME or /usr/local/cuda)
   --jobs N             Parallel make jobs (default: CPU affinity count)
   --check-only         Verify the patch and an existing build
   -h, --help           Show this help
 
-Select AllGather_STMC and ReduceScatter_LDMC with symmetric windows on GB200.
+Select AllGather_STMC and ReduceScatter_LDMC with symmetric windows on GB200 or H800.
 USAGE
 }
 
@@ -64,7 +64,8 @@ done
 
 case "$arch" in
     sm_100) build_name=build ;;
-    *) die "--arch must be sm_100" ;;
+    sm_90) build_name=build-sm_90 ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
 esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive integer"
 [[ -f "$patch" ]] || die "patch not found: ${patch}"

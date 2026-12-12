@@ -5,9 +5,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 nsys=${NSYS_BIN:-$root/NsightSystems-2026.6.1/bin/nsys}
-metrics="$here/../nvls-collective-gemm-background/gb200-hbm-nvlink.config"
+helpers="$here/../nvls-collective-gemm-background"
 out="$root/results/gb200/nvls-with-tma/$(date +%Y%m%d-%H%M%S)"
-gpus=0,1,2,3
+gpus=4
+per_node=
 mib=1024
 iters=5
 warmup=5
@@ -17,9 +18,10 @@ while (( $# )); do
     case "$1" in
         --dry-run) dry=true; shift; continue ;;
         -h|--help)
-            echo "run_nvls_with_tma.sh [--gpus 0,1,2,3] [--mib 1024] [--iters 5] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
+            echo "run_nvls_with_tma.sh [--gpus 4] [--gpus-per-node N] [--mib 1024] [--iters 5] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
             exit 0 ;;
         --gpus) gpus=$2 ;;
+        --gpus-per-node) per_node=$2 ;;
         --mib) mib=$2 ;;
         --iters) iters=$2 ;;
         --warmup) warmup=$2 ;;
@@ -30,14 +32,42 @@ while (( $# )); do
     esac
     shift 2
 done
-[[ "$gpus" =~ ^[0-9]+(,[0-9]+){3}$ ]] || exit 1
-for n in "$mib" "$iters" "$warmup" "$freq"; do [[ "$n" =~ ^[1-9][0-9]*$ ]] || exit 1; done
+die() { echo "$*" >&2; exit 1; }
+for n in "$gpus" "$mib" "$iters" "$warmup" "$freq"; do
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "Expected positive counts, got $n"
+done
+if $dry && ! command -v nvidia-smi >/dev/null; then
+    model=GB200
+    available=${per_node:-$gpus}
+else
+    inventory=$(bash "$root/scripts/scale-down/common/nvidia_gpu_info.sh")
+    IFS=$'\t' read -r model available <<< "$inventory"
+fi
+per_node=${per_node:-$available}
+[[ "$per_node" =~ ^[1-9][0-9]*$ ]] || die "Invalid --gpus-per-node"
+(( gpus >= 2 && gpus <= 8 && gpus <= per_node && per_node <= available )) ||
+    die "Single-node run needs 2 <= gpus ($gpus) <= gpus-per-node ($per_node) <= visible ($available), at most 8 GPUs"
+(( (mib * 256) % gpus == 0 )) || die "Each shard must contain whole 4 KiB tiles"
+modes=(stock hybrid)
+case "$model" in
+    *GB200*) build=build; metrics="$helpers/gb200-hbm-nvlink.config"; modes+=(upstream) ;;
+    *H800*) build=build-sm_90; metrics="$helpers/hopper-hbm-nvlink.config" ;;
+    *) die "Unsupported GPU: $model" ;;
+esac
 run() {
     printf '%q ' "$@"; echo
     if ! $dry; then "$@"; fi
 }
 python=(uv run --active --no-sync python)
-if ! $dry; then
+if $dry; then
+    indices=$(seq -s, 0 "$((gpus-1))")
+    visible=$indices
+else
+    selection=$("${python[@]}" "$helpers/check_devices.py" --gpus "$gpus" --nnodes 1 --node-rank 0)
+    read -r marker _ indices visible hopper <<< "$selection"
+    [[ "$marker" == GPU_PREFLIGHT && -n "$visible" ]] || die "GPU selection failed"
+    [[ "$hopper" == false && "$build" == build || "$hopper" == true && "$build" == build-sm_90 ]] ||
+        die "CUDA and nvidia-smi disagree on GPU architecture"
     version=$("$nsys" --version)
     [[ "$version" =~ (^|[^0-9.])2026\.6\.1([^0-9]|$) ]] || { echo "Expected nsys 2026.6.1, got $version"; exit 1; }
     mkdir -p "$(dirname "$out")"
@@ -45,12 +75,12 @@ if ! $dry; then
     echo "Results: $out"
     echo "$version" > "$out/version.txt"
 fi
-for mode in stock hybrid upstream; do
-    lib="$root/nccl/nccl-2.32.3/build/lib/libnccl.so"
+for mode in "${modes[@]}"; do
+    lib="${STOCK_NCCL:-$root/nccl/nccl-2.32.3/$build}/lib/libnccl.so"
     ag=AllGather_STMC
     banner='NCCL version 2.32.3+cuda'
     if [[ "$mode" == hybrid ]]; then
-        lib="$root/nccl/nccl-2.32.3-tma-ag-rs/build/lib/libnccl.so"
+        lib="${TMA_NCCL:-$root/nccl/nccl-2.32.3-tma-ag-rs/$build}/lib/libnccl.so"
         banner='NCCL version 2.32.3-tma-ag-rs+cuda'
     elif [[ "$mode" == upstream ]]; then
         ag=AllGather_TmaSTMC
@@ -61,16 +91,18 @@ for mode in stock hybrid upstream; do
     fi
     for op in ag rs; do
         if [[ "$mode-$op" == upstream-rs ]]; then continue; fi
-        stem="$out/$mode-$op"
+        case_dir="$out/nvls-${gpus}gpu-${mib}MiB-bf16-$mode-$op"
+        if ! $dry; then mkdir "$case_dir"; fi
+        stem="$case_dir/$mode-$op"
         worker=(env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_CTA_POLICY
-            CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$gpus" GLOO_SOCKET_IFNAME=lo
+            CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$visible" GLOO_SOCKET_IFNAME=lo
             LD_PRELOAD="$lib${LD_PRELOAD:+:$LD_PRELOAD}" NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1
             NCCL_SYM_CTAS=1 NCCL_SYM_TMA_ENABLE=1 NCCL_SYM_CE_THRESHOLD=9223372036854775807
             "NCCL_SYM_KERNEL=allgather:$ag;reducescatter:ReduceScatter_LDMC"
-            "${python[@]}" -m torch.distributed.run --standalone --nproc_per_node=4
+            "${python[@]}" -m torch.distributed.run --standalone --nproc_per_node="$gpus"
             "$here/benchmark.py" --op "$op" --mib "$mib" --iters "$iters" --warmup "$warmup" --lib "$lib")
         run "$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --stats=false \
-            --gpu-metrics-devices="$gpus" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq" \
+            --gpu-metrics-devices="$indices" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq" \
             --capture-range=cudaProfilerApi --capture-range-end=stop --output="$stem" \
             "${worker[@]}" --output "$stem-profile.json"
         run "$nsys" export --type=sqlite --output="$stem.sqlite" "$stem.nsys-rep"

@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-CTA symmetric collectives on four GB200 GPUs."""
+"""Single-CTA symmetric collectives on one GB200 or H800 node."""
 
 import argparse
 import json
@@ -42,8 +42,11 @@ def main() -> None:
         dist.init_process_group("gloo")
         cleanup.callback(dist.destroy_process_group)
         rank = dist.get_rank()
-        if dist.get_world_size() != 4 or torch.cuda.get_device_capability() != (10, 0):
-            raise RuntimeError("Expected four SM100 ranks")
+        world = dist.get_world_size()
+        if not 2 <= world <= 8 or torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+            raise RuntimeError("Expected 2–8 SM90 or SM100 ranks")
+        if (args.mib << 20) % (4096 * world):
+            raise ValueError("Each shard must contain whole 4 KiB tiles")
         group = dist.new_group(backend="nccl", device_id=device)
         cleanup.callback(dist.destroy_process_group, group)
         backend = group._get_backend(device)
@@ -51,21 +54,21 @@ def main() -> None:
         count = args.mib * 2**19
         with torch.cuda.use_mem_pool(pool):
             full = torch.empty(count, device=device, dtype=torch.bfloat16)
-            shard = torch.empty(count // 4, device=device, dtype=torch.bfloat16)
+            shard = torch.empty(count // world, device=device, dtype=torch.bfloat16)
         backend.register_mem_pool(pool, symm=True)
         cleanup.callback(backend.deregister_mem_pool, pool)
         cleanup.callback(torch.cuda.synchronize)
         ag = args.op == "ag"
         # Vary values across both positions and owners, keeping BF16 sums exact.
-        pattern = torch.arange(count // 4, device=device, dtype=torch.int32).remainder_(31).bfloat16()
+        pattern = torch.arange(count // world, device=device, dtype=torch.int32).remainder_(13).bfloat16()
         for epoch, steps in enumerate((args.warmup, args.iters), start=1):
             if ag:
                 full.fill_(float("nan"))
                 shard.copy_(pattern + rank + epoch)
             else:
                 shard.fill_(float("nan"))
-                for owner, chunk in enumerate(full.chunk(4)):
-                    chunk.copy_(pattern + rank + 4 * owner + epoch)
+                for owner, chunk in enumerate(full.chunk(world)):
+                    chunk.copy_(pattern + rank + owner + epoch)
             events = [
                 (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(steps)
             ]
@@ -91,25 +94,27 @@ def main() -> None:
                 torch.cuda.profiler.stop()
             dist.barrier()
             if ag:
-                valid = all(torch.equal(chunk, pattern + peer + epoch) for peer, chunk in enumerate(full.chunk(4)))
+                valid = all(torch.equal(chunk, pattern + peer + epoch) for peer, chunk in enumerate(full.chunk(world)))
             else:
-                valid = torch.equal(shard, 4 * pattern + (6 + 16 * rank + 4 * epoch))
+                valid = torch.equal(shard, world * pattern + (world * (rank + epoch) + world * (world - 1) // 2))
             if not valid:
                 raise RuntimeError(f"Incorrect {args.op} on rank {rank}, epoch {epoch}")
         samples = [start.elapsed_time(end) * 1000 for start, end in events]
-        times = [[] for _ in range(4)]
+        times = [[] for _ in range(world)]
         dist.all_gather_object(times, samples)
         if rank == 0:
             us = median(max(row) for row in zip(*times, strict=True))
             result = dict(
                 op=args.op,
+                gpus=world,
+                model=torch.cuda.get_device_name(),
                 mib=args.mib,
                 iters=args.iters,
                 warmup=args.warmup,
                 profiled=True,
                 rank_us=times,
                 median_us=us,
-                bus_GBs=args.mib * 2**20 * 0.75 / (us * 1000),
+                bus_GBs=args.mib * 2**20 * (world - 1) / world / (us * 1000),
                 lib=str(args.lib.resolve()),
             )
             args.output.write_text(json.dumps(result, indent=2) + "\n")
