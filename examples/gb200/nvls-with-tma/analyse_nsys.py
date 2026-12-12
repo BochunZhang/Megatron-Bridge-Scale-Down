@@ -1,0 +1,177 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Export per-GPU GB200 bandwidth samples intersecting verified single-CTA kernels."""
+
+import argparse
+import csv
+import json
+import math
+import sqlite3
+from bisect import bisect_right
+from collections import defaultdict
+from contextlib import closing
+from pathlib import Path
+from statistics import mean
+
+
+KERNELS = {
+    "ag": "ncclSymkDevKernel_AllGather_STMC",
+    "rs": "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16",
+    "upstream-ag": "ncclSymkDevKernel_AllGather_TmaSTMC",
+}
+# Resolve CUDA_VISIBLE_DEVICES separately for each torchrun process.
+QUERY = """
+SELECT CASE WHEN o.matches=1 THEN o.gpuId WHEN o.matches IS NULL THEN p.gpuId END,
+       k.start, k.end, k.gridX*k.gridY*k.gridZ, s.value
+FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.shortName
+LEFT JOIN (SELECT pid,cudaId,min(gpuId) gpuId,count(DISTINCT gpuId) matches
+           FROM TARGET_INFO_CUDA_DEVICE WHERE gpuId IS NOT NULL GROUP BY pid,cudaId) o
+  ON o.pid=((k.globalPid >> 24) & 16777215) AND o.cudaId=k.deviceId
+LEFT JOIN (SELECT DISTINCT pid,gpuId FROM TARGET_INFO_CUDA_DEVICE WHERE gpuId IS NOT NULL) p
+  ON p.pid=((k.globalPid >> 24) & 16777215) AND p.gpuId=k.deviceId
+WHERE s.value LIKE '%nccl%' ORDER BY k.start
+"""
+COUNTERS = ["DRAM Read [Sectors]", "DRAM Write [Sectors]"] + [
+    f"NVLink {direction} {kind} User Data [Bytes]" for direction in ("RX", "TX") for kind in ("Requests", "Responses")
+]
+FIELDS = [
+    f"{key}_{unit}"
+    for key in ("hbm_read", "hbm_write", "hbm", "nvlink_rx", "nvlink_tx", "nvlink")
+    for unit in ("GBs", "pct")
+]
+
+
+def _samples(db: sqlite3.Connection, kernel: str, iters: int, frequency: int) -> list[dict]:
+    windows = defaultdict(list)
+    for gpu, start, end, grid, name in db.execute(QUERY):
+        if gpu is None or grid != 1 or name != kernel or start >= end:
+            raise ValueError(f"Unexpected GPU {gpu} launch {name} grid={grid}, expected {kernel} grid=1")
+        windows[gpu].append((start, end))
+    if len(windows) != 4 or any(len(spans) != iters for spans in windows.values()):
+        raise ValueError(f"Expected four GPUs with {iters} {kernel} kernels each")
+    peaks = {
+        gpu: bw / 1e9
+        for gpu, name, bw in db.execute("SELECT id,name,memoryBandwidth FROM TARGET_INFO_GPU")
+        if bw and bw > 0 and "GB200" in name
+    }
+    ids = {}
+    for tid, mid, metric in db.execute("SELECT DISTINCT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS"):
+        if tid & 255 in windows and metric in COUNTERS:
+            ids[tid, mid] = COUNTERS.index(metric)
+    if len(ids) != 24 or any({v for (t, _), v in ids.items() if t & 255 == gpu} != set(range(6)) for gpu in windows):
+        raise ValueError("Need six raw HBM/NVLink counter series per GPU")
+    readings = defaultdict(lambda: defaultdict(dict))
+    for tid, mid, ts, value in db.execute("SELECT typeId,metricId,timestamp,value FROM GPU_METRICS"):
+        if (tid, mid) in ids:
+            series = readings[tid & 255][ts]
+            idx = ids[tid, mid]
+            if idx in series and series[idx] != value:
+                raise ValueError(f"Conflicting samples at {ts}")
+            series[idx] = value
+    rows = []
+    for gpu, spans in sorted(windows.items()):
+        if gpu not in peaks:
+            raise ValueError(f"Missing GB200 HBM bandwidth metadata for GPU {gpu}")
+        data = readings[gpu]
+        times = sorted(data)
+        for step, (start, end) in enumerate(spans):
+            covered = 0
+            for i in range(max(1, bisect_right(times, start)), min(len(times), bisect_right(times, end) + 1)):
+                left, right = times[i - 1], times[i]
+                dt = right - left
+                overlap = min(end, right) - max(start, left)
+                values = data[right]
+                if (
+                    overlap <= 0
+                    or dt > 1.5e9 / frequency
+                    or len(values) != 6
+                    or any(v is None or not math.isfinite(v) or v < 0 for v in values.values())
+                ):
+                    continue
+                read, write, rq, rp, tq, tp = [values[j] / dt for j in range(6)]
+                read *= 32
+                write *= 32
+                rx, tx = rq + rp, tq + tp
+                row = dict(gpu=gpu, step=step, start_ns=left, end_ns=right, overlap_ns=overlap)
+                for name, rate, peak in (
+                    ("hbm_read", read, peaks[gpu]),
+                    ("hbm_write", write, peaks[gpu]),
+                    ("hbm", read + write, peaks[gpu]),
+                    ("nvlink_rx", rx, 900),
+                    ("nvlink_tx", tx, 900),
+                    ("nvlink", rx + tx, 1800),
+                ):
+                    row[name + "_GBs"] = rate
+                    row[name + "_pct"] = 100 * rate / peak
+                rows.append(row)
+                covered += overlap
+            if covered < 0.95 * (end - start):
+                raise ValueError(f"GPU {gpu} step {step} metric coverage below 95%")
+    return rows
+
+
+def _write(path: Path, rows: list[dict]) -> None:
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main() -> None:
+    """Compare clean event timings and kernel-window hardware rates."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--frequency", type=int, default=50000)
+    args = parser.parse_args()
+    root = args.directory
+    summary = []
+    comparison = []
+    stock = {}
+    reference = None
+    for case in ("stock-ag", "stock-rs", "hybrid-ag", "hybrid-rs", "upstream-ag"):
+        op = case.split("-")[1]
+        timing = json.loads((root / f"{case}.json").read_text())
+        profile = json.loads((root / f"{case}-profile.json").read_text())
+        if (
+            timing["profiled"]
+            or not profile["profiled"]
+            or timing["op"] != op
+            or any(timing[key] != profile[key] for key in ("op", "mib", "iters", "lib"))
+        ):
+            raise ValueError(f"Mismatched timing and capture for {case}")
+        path = root / f"{case}.sqlite"
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            rows = _samples(db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency)
+        devices = sorted({row["gpu"] for row in rows})
+        config = (devices, timing["mib"], timing["iters"])
+        if reference is not None and reference != config:
+            raise ValueError("GPU set, size or iteration count changed between cases")
+        reference = config
+        _write(root / f"{case}-timeseries.csv", rows)
+        per_gpu = []
+        for gpu in devices:
+            samples = [row for row in rows if row["gpu"] == gpu]
+            duration = sum(row["overlap_ns"] for row in samples)
+            avg = {key: sum(row[key] * row["overlap_ns"] for row in samples) / duration for key in FIELDS}
+            summary.append(dict(case=case, gpu=gpu, covered_ns=duration, **avg))
+            per_gpu.append(avg)
+        rate = timing["bus_GBs"]
+        if case.startswith("stock"):
+            stock[op] = rate
+        comparison.append(
+            dict(
+                case=case,
+                mib=timing["mib"],
+                median_us=timing["median_us"],
+                bus_GBs=rate,
+                delta_pct=100 * (rate / stock[op] - 1),
+                **{k: mean(row[k] for row in per_gpu) for k in FIELDS},
+            )
+        )
+    _write(root / "gpu_metrics.csv", summary)
+    _write(root / "comparison.csv", comparison)
+
+
+if __name__ == "__main__":
+    main()

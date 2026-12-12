@@ -1,0 +1,147 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347..5d98d6f3 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -tma-ag-rs
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
+index a44f152b..531cd417 100644
+--- a/src/device/symmetric/all_gather.cuh
++++ b/src/device/symmetric/all_gather.cuh
+@@ -286,7 +286,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_TmaST(ncclSymkDevWorkArgs
+   ncclSymkRun_AllGather_ST_impl<EnableProfiler, /*EnableTma=*/true>(args);
+ }
+ 
+-template <bool EnableProfiler, bool EnableTma>
++template <bool EnableProfiler, bool EnableTma, bool Hybrid = false>
+ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkArgs const* args) {
+   ncclSymkArgsHandler handler{args};
+   ncclLsaBarrierSession<ncclCoopCta> bar(ncclCoopCta(), handler.comm, ncclTeamTagLsa(), blockIdx.x, /*multimem=*/true);
+@@ -301,7 +301,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
+     int t =
+       flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
+     int tn = nBlocks * blockDim.x;
+-    bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank);
++    bcastMultimem<char, EnableTma, Hybrid>(handler, tn, t, input, output + rank * nAllElts, nElts, rank);
+   });
+ 
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
+@@ -310,7 +310,7 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
+ 
+ template <bool EnableProfiler>
+ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC(ncclSymkDevWorkArgs const* args) {
+-  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/false>(args);
++  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/true, /*Hybrid=*/true>(args);
+ }
+ 
+ template <bool EnableProfiler>
+diff --git a/src/device/symmetric/primitives.cuh b/src/device/symmetric/primitives.cuh
+index 109979cf..075a3592 100644
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -336,7 +336,7 @@ static __device__ __forceinline__ void tmaLoadStoreMc(char* dest, char* smem, ch
+ #endif
+ 
+ // TODO: move this into data_ops.cuh
+-template <typename T, bool EnableTma = false>
++template <typename T, bool EnableTma = false, bool Hybrid = false>
+ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t, ncclSymPtr<T> input,
+                                      ncclSymPtr<T> output, size_t nElts, uint32_t rank = 0) {
+   size_t nBytes = nElts * sizeof(T);
+@@ -391,7 +391,23 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+ #if __CUDA_ARCH__ >= 1000
+-      if NCCL_IF_CONSTEXPR (EnableTma) {
++      if NCCL_IF_CONSTEXPR (Hybrid) {
++        // Lane zero waits for the local TMA load, then publishes to the warp.
++        auto tile = tmaSmem->buff[0];
++        if (lane == 0) {
++          auto& bar = tmaSmem->bar;
++          cuda::device::memcpy_async_tx((char*)tile, (const char*)(inputUptr + cursor),
++                                        cuda::aligned_size_t<16>(tileSize), bar);
++          auto token = cuda::device::barrier_arrive_tx(bar, 1, tileSize);
++          bar.wait(std::move(token));
++        }
++        __syncwarp();
++        NVCC_PRAGMA_UNROLL_AUTO
++        for (int u = 0; u < UnrollPacks; u++) {
++          multimem_st_global(outputUptr + cursor + u * WARP_SIZE * BytePerPack, tile[u * WARP_SIZE + lane]);
++        }
++        __syncwarp(); // All lanes consumed the tile before the next load.
++      } else if NCCL_IF_CONSTEXPR (EnableTma) {
+         if (lane == 0)
+           tmaLoadStoreMc((char*)(outputUptr + cursor), (char*)tmaSmem->buff[0], (char*)(inputUptr + cursor), tileSize,
+                          tmaSmem->bar);
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 091805e4..88543f4f 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -427,6 +427,13 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+     cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
++#if __CUDA_ARCH__ >= 1000
++    extern __shared__ char smemScratch[];
++    static_assert(2 * BytePerChunk <= ncclTmaShmemScratchWarpSize());
++    int lane = threadIdx.x % WARP_SIZE;
++    char* scratch = smemScratch + (threadIdx.x / WARP_SIZE) * ncclTmaShmemScratchWarpSize();
++    int stage = 0;
++#endif
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -436,13 +443,34 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+         tmp[u] =
+           applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
+       }
++#if __CUDA_ARCH__ >= 1000
++      // Keep one store in flight while filling the alternate 4 KiB tile.
++      auto tile = reinterpret_cast<BytePack<BytePerPack>*>(scratch + stage * BytePerChunk);
++      NVCC_PRAGMA_UNROLL_AUTO
++      for (int u = 0; u < UnrollPacks; u++) tile[u * WARP_SIZE + lane] = tmp[u];
++      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++      __syncwarp();
++      if (lane == 0) {
++        ptx::cp_async_bulk(ptx::space_global, ptx::space_shared, (char*)(outputUptr + cursor),
++                           (char*)tile, (unsigned)BytePerChunk);
++        ptx::cp_async_bulk_commit_group();
++        asm volatile("cp.async.bulk.wait_group 1;" ::: "memory");
++      }
++      __syncwarp();
++      stage ^= 1;
++#else
+       NVCC_PRAGMA_UNROLL_AUTO
+       for (int u = 0; u < UnrollPacks; u++) {
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+       }
++#endif
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+     }
++#if __CUDA_ARCH__ >= 1000
++    if (lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
++    __syncwarp();
++#endif
+   } else {
+     nPreBytes = 0;
+     nSufBytes = nBytes;
+diff --git a/src/sym_kernels.cc b/src/sym_kernels.cc
+index 454dfa9f..32ac7e49 100644
+--- a/src/sym_kernels.cc
++++ b/src/sym_kernels.cc
+@@ -60,7 +60,8 @@ constexpr uint32_t kernelMask_Tma = 1 << ncclSymkKernelId_AllGather_TmaST | 1 <<
+                                     1 << ncclSymkKernelId_AllReduce_RSxTmaLD_AGxTmaST |
+                                     1 << ncclSymkKernelId_ReduceScatter_TmaLD;
+ 
+-constexpr uint32_t kernelMask_DynamicSmem = kernelMask_Tma;
++constexpr uint32_t kernelMask_DynamicSmem = kernelMask_Tma |
++  (1u << ncclSymkKernelId_AllGather_STMC) | (1u << ncclSymkKernelId_ReduceScatter_LDMC);
+ 
+ int ncclSymkLLKernelMask() {
+   return kernelMask_LL;
