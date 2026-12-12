@@ -17,7 +17,7 @@ while (( $# )); do
     case "$1" in
         --dry-run) dry=true; shift; continue ;;
         -h|--help)
-            echo "run.sh [--gpus 0,1,2,3] [--mib 1024] [--iters 30] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
+            echo "run_nvls_with_tma.sh [--gpus 0,1,2,3] [--mib 1024] [--iters 30] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
             exit 0 ;;
         --gpus) gpus=$2 ;;
         --mib) mib=$2 ;;

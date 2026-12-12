@@ -22,8 +22,8 @@
 ```bash
 bash install/install-nccl-2.32.3.sh
 bash install/install-nccl-2.32.3-tma-ag-rs.sh
-bash examples/gb200/nvls-with-tma/run.sh --dry-run
-bash examples/gb200/nvls-with-tma/run.sh --gpus 0,1,2,3 --mib 1024
+bash examples/gb200/nvls-with-tma/run_nvls_with_tma.sh --dry-run
+bash examples/gb200/nvls-with-tma/run_nvls_with_tma.sh --gpus 0,1,2,3 --mib 1024
 ```
 
 新安装脚本检查版本后缀及两个目标内核的 bulk copy 指令，支持 `--check-only`。
