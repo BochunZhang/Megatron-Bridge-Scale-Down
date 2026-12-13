@@ -1,0 +1,224 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347..5d92a637 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -tma-ws
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
+index a44f152b..0b868358 100644
+--- a/src/device/symmetric/all_gather.cuh
++++ b/src/device/symmetric/all_gather.cuh
+@@ -8,6 +8,7 @@
+ #include "sym_kernels.h"
+ #include "kernel.cuh"
+ #include "primitives.cuh"
++#include "warp_specialized.cuh"
+
+ template <int BytePerPack, int UnrollPacks, int UnrollPeers, bool EnableTma>
+ static __device__ void bcastDeep(ncclSymkArgsHandler const& handler, int tn, int t, bool waitNeeded,
+@@ -301,6 +302,13 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
+     int t =
+       flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
+     int tn = nBlocks * blockDim.x;
++#if __CUDA_ARCH__ >= 900
++    if (args->wsTeams) {
++      auto dst = (output + rank * nAllElts).multimemPtr(handler.comm.lsaMultimem);
++      wsMultimem<true>(args, input.localPtr(), uintptr_t(dst), nElts, rank);
++      return;
++    }
++#endif
+     bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank);
+   });
+
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 091805e4..1d4bba8d 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -8,6 +8,7 @@
+ #include "sym_kernels.h"
+ #include "kernel.cuh"
+ #include "primitives.cuh"
++#include "warp_specialized.cuh"
+
+ template <int BytePerPack, int UnrollPacks, int UnrollPeers, typename T, bool EnableTma, typename Red>
+ static __device__ void reduceDeep(ncclSymkArgsHandler const& handler, int tn, int t, bool waitNeeded,
+@@ -476,6 +477,13 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
+       flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
+     int tn = nBlocks * blockDim.x;
+
++#if __CUDA_ARCH__ >= 900
++    if (args->wsTeams) {
++      auto src = input.multimemPtr(multimem) + rank * nAllElts;
++      wsMultimem<false>(args, reinterpret_cast<char*>(output.localPtr()), uintptr_t(src), nElts * sizeof(T), rank);
++      return;
++    }
++#endif
+     reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank);
+   });
+
+diff --git a/src/device/symmetric/warp_specialized.cuh b/src/device/symmetric/warp_specialized.cuh
+new file mode 100644
+index 00000000..a7f78832
+--- /dev/null
++++ b/src/device/symmetric/warp_specialized.cuh
+@@ -0,0 +1,91 @@
++// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#if __CUDA_ARCH__ >= 900
++#include <cuda/barrier>
++#include <cuda/ptx>
++
++// Each team has one dedicated TMA warp (lane zero issues) and 15, 7 or 3
++// multicast warps. All tiles, including a short final round, have one owner.
++template <bool Gather>
++static __device__ __forceinline__ void wsMultimem(const ncclSymkDevWorkArgs* args, char* local,
++                                                 uintptr_t mc, size_t bytes, int rank) {
++  using Barrier = cuda::barrier<cuda::thread_scope_block>;
++  using Pack = BytePack<16>;
++  extern __shared__ char smemScratch[];
++  const int teams = args->wsTeams, stages = args->wsStages, tileBytes = args->wsKiB * 1024;
++  if (blockDim.x != 512 || gridDim.x != 1 || bytes % tileBytes || (uintptr_t(local) | mc) % 16)
++    asm volatile("trap;");
++  const int teamWarps = 16 / teams;
++  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++  const int team = warp / teamWarps, role = warp % teamWarps;
++  const int slots = teams * stages;
++  auto full = reinterpret_cast<Barrier*>(smemScratch + slots * tileBytes);
++  auto empty = full + slots;
++  if (threadIdx.x < slots) {
++    init(full + threadIdx.x, Gather ? 1 : teamWarps - 1);
++    init(empty + threadIdx.x, Gather ? teamWarps - 1 : 1);
++    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++  }
++  __syncthreads();
++
++  const size_t tiles = bytes / tileBytes;
++  const size_t shift = size_t(rank ^ ((rank >> 1) & 1)) * (ncclSymkMcPerRankOffsetBytes / tileBytes);
++  int stage = 0;
++  bool phase = false;
++  if (role != 0 || lane == 0) {
++    for (size_t i = team, round = 0; i < tiles; i += teams, ++round) {
++      const size_t off = ((i + shift) % tiles) * tileBytes;
++      const int slot = team * stages + stage;
++      char* buf = smemScratch + slot * tileBytes;
++      // Skip empty on first use. Thereafter wait for the previous generation.
++      if ((role == 0) == Gather) {
++        if (round >= stages) empty[slot].wait_parity(!phase);
++      } else {
++        full[slot].wait_parity(phase);
++      }
++      if (role == 0) {
++        if constexpr (Gather) {
++          cuda::device::memcpy_async_tx(buf, (const char*)(local + off),
++                                         cuda::aligned_size_t<16>(tileBytes), full[slot]);
++          (void)cuda::device::barrier_arrive_tx(full[slot], 1, tileBytes);
++        } else {
++          cuda::ptx::cp_async_bulk(cuda::ptx::space_global, cuda::ptx::space_shared,
++                                   local + off, buf, (unsigned)tileBytes);
++          cuda::ptx::cp_async_bulk_commit_group();
++          cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>());
++          (void)empty[slot].arrive();
++        }
++      } else {
++        auto packs = reinterpret_cast<Pack*>(buf);
++        const int stride = (teamWarps - 1) * 32;
++        NVCC_PRAGMA_UNROLL(4)
++        for (int j = (role - 1) * 32 + lane; j < tileBytes / 16; j += stride) {
++          if constexpr (Gather) {
++            multimem_st_global(mc + off + 16 * j, packs[j]);
++          } else {
++            using Sum = FuncSum<__nv_bfloat16>;
++            packs[j] = applyLoadMultimem<Sum, 16>(Sum(), mc + off + 16 * j);
++          }
++        }
++        // Order all generic accesses before the next async access to this slot.
++        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
++        __syncwarp();
++        if (lane == 0) (void)(Gather ? empty[slot] : full[slot]).arrive();
++      }
++      if (++stage == stages) {
++        stage = 0;
++        phase = !phase;
++      }
++    }
++    if (!Gather && role == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
++  }
++  __syncthreads();
++  if (threadIdx.x < slots) {
++    full[threadIdx.x].~Barrier();
++    empty[threadIdx.x].~Barrier();
++  }
++  __syncthreads();
++}
++#endif
+diff --git a/src/include/sym_kernels.h b/src/include/sym_kernels.h
+index 7138fcde..5ad2003c 100644
+--- a/src/include/sym_kernels.h
++++ b/src/include/sym_kernels.h
+@@ -126,6 +126,7 @@ struct alignas(16) ncclSymkDevWorkArgs {
+   struct ncclSymkDevComm kcomm;
+   int nMaxChannels;
+   int maxDynamicSmem;
++  uint8_t wsTeams, wsStages, wsKiB;
+   uint8_t profilerMode; // ncclDevProfilerMode bits; nonzero means profilerWorkCounters[nMaxChannels] follows
+   // Variable-length trailing data layout:
+   //   if profilerMode: uint64_t profilerWorkCounters[nMaxChannels] (aligned to 16)
+diff --git a/src/scheduler/symmetric_sched.cc b/src/scheduler/symmetric_sched.cc
+index e453d66f..f1a64f79 100644
+--- a/src/scheduler/symmetric_sched.cc
++++ b/src/scheduler/symmetric_sched.cc
+@@ -21,6 +21,9 @@
+ #endif
+
+ extern int64_t ncclParamSingleProcMemRegEnable();
++extern int64_t ncclParamWsTeams();
++extern int64_t ncclParamWsStages();
++extern int64_t ncclParamWsKiB();
+
+ ncclDevRedOp_t symkRedOp(ncclRedOp_t redOp, ncclDevRedOp_t devRedOp) {
+   if (redOp == ncclAvg) {
+@@ -320,6 +323,23 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   plan->kernelArgsSize = ncclSymkDevWorkArgs::calcArgsSize(nMaxChannels, workCount, profilerEnabled);
+   argsBuf = (struct ncclSymkDevWorkArgs*)calloc(1, plan->kernelArgsSize);
+
++  if (ncclParamWsTeams()) {
++    const int64_t teams = ncclParamWsTeams(), stages = ncclParamWsStages(), kib = ncclParamWsKiB();
++    const bool ag = kernelId == ncclSymkKernelId_AllGather_STMC;
++    const bool rs = kernelId == ncclSymkKernelId_ReduceScatter_LDMC &&
++                    headTask->datatype == ncclBfloat16 && headTask->opDev.op == ncclDevSum;
++    if ((!ag && !rs) || nMaxChannels != 1 || workCount != 1 ||
++        (teams != 1 && teams != 2 && teams != 4) || (stages != 2 && stages != 4) ||
++        (kib != 4 && kib != 16 && kib != 32) || teams * stages * (kib * 1024 + 128) > maxDynamicSmem) {
++      free(argsBuf);
++      return ncclInvalidArgument;
++    }
++    plan->threadPerBlock = 512;
++    plan->kernelDynSmem = maxDynamicSmem;
++    argsBuf->wsTeams = teams;
++    argsBuf->wsStages = stages;
++    argsBuf->wsKiB = kib;
++  }
+   argsBuf->nMaxChannels = nMaxChannels;
+   argsBuf->maxDynamicSmem = maxDynamicSmem;
+   // KernelCh-only launches leave the phase bit clear, so the profile variant skips the
+diff --git a/src/sym_kernels.cc b/src/sym_kernels.cc
+index 454dfa9f..0990ed5a 100644
+--- a/src/sym_kernels.cc
++++ b/src/sym_kernels.cc
+@@ -130,6 +130,9 @@ static uint32_t kernelMask_coll(ncclFunc_t coll) {
+
+ NCCL_PARAM(SymGinKernelsEnable, "SYM_GIN_KERNELS_ENABLE", 1)
+ NCCL_PARAM(SymRsGinChunkSize, "SYM_RS_GIN_CHUNK_SIZE", -1)
++NCCL_PARAM(WsTeams, "WS_TEAMS", 0)
++NCCL_PARAM(WsStages, "WS_STAGES", 0)
++NCCL_PARAM(WsKiB, "WS_KIB", 0)
+ NCCL_PARAM(SymTmaEnable, "SYM_TMA_ENABLE", 1)
+
+ bool ncclSymkTmaAvailable(struct ncclComm* comm) {

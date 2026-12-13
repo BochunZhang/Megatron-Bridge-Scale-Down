@@ -20,6 +20,7 @@ usage() {
 Build NCCL 2.32.3-tma-ag-rs from v2.32.3-1. Stage STMC reads and LDMC writes through shared memory.
 
 Usage: install-nccl-2.32.3-tma-ag-rs.sh [options]
+  --ws                 Build the separate warp-specialized library (-tma-ws)
   --arch sm_100|sm_90  GPU target (default: sm_100)
   --dest DIR           NCCL checkout (default: nccl/nccl-2.32.3-tma-ag-rs under the repo)
   --cuda-home DIR      CUDA toolkit with nvcc and cuobjdump (default: CUDA_HOME or /usr/local/cuda)
@@ -38,8 +39,7 @@ commit=12df1a11afad322be5a204a2db890161cbf8131d
 suffix=-tma-ag-rs
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
-patch="${script_dir}/patches/nccl-2.32.3${suffix}.patch"
-dest="${repo_root}/nccl/nccl-2.32.3${suffix}"
+dest=
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
 arch=sm_100
@@ -48,6 +48,7 @@ check_only=false
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --ws) suffix=-tma-ws; shift ;;
         --check-only) check_only=true; shift ;;
         --arch|--dest|--cuda-home|--jobs)
             [[ -n "${2:-}" && "$2" != --* ]] || die "$1 needs a value"
@@ -62,6 +63,8 @@ while (( $# )); do
     esac
 done
 
+patch="${script_dir}/patches/nccl-2.32.3${suffix}.patch"
+dest=${dest:-"${repo_root}/nccl/nccl-2.32.3${suffix}"}
 case "$arch" in
     sm_100) build_name=build ;;
     sm_90) build_name=build-sm_90 ;;

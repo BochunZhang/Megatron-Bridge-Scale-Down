@@ -89,3 +89,35 @@ tma_store.cu 固定一个 CTA，扫描 1/2/4/8/12/16 warp、128 B–8 KiB 的 2 
 1/2/3/4/6/8 级和两种等待。跳过超出设备动态共享内存上限的配置。每次写 128 MiB，
 5 次预热和 5 次正式测量，校验最后一次的全部输出。store_GBs 包含生成数据、写共享内存、
 同步及提交开销，可用于判断饱和趋势，不能直接推出硬件队列深度。
+
+## 专用 TMA Warp 对照实验
+
+在同一节点用三个独立的 NCCL 2.32.3 构建运行。H800 示例使用以下命令，GB200 改为 sm_100。
+可用 STOCK_NCCL、TMA_NCCL、WS_NCCL 分别指定已安装的构建目录。
+
+```bash
+bash install/install-nccl-2.32.3.sh --arch sm_90
+bash install/install-nccl-2.32.3-tma-ag-rs.sh --arch sm_90
+bash install/install-nccl-2.32.3-tma-ag-rs.sh --ws --arch sm_90
+bash examples/gb200/nvls-with-tma/run_nvls_with_tma.sh --ws-sweep --gpus 4
+```
+
+固定 1 CTA、16 warp、每个分片按 32 KiB 对齐。每组含一个专用 TMA warp，由 lane 0 发起请求，
+其余 warp 共同处理当前 tile 的 16 B 数据包。每个组有独立的循环缓冲区，每个槽都有 full 和 empty 两个 barrier。
+
+- AG 的 TMA warp 将本地数据预取到共享内存。TMA 完成后，通信 warp 用 multimem.st 广播，全部读完才能复用槽。
+- RS 限定 BF16 SUM。通信 warp 用 multimem.ld_reduce 归约并写入共享内存，每个 warp 都完成后，
+  专用 warp 发起 TMA Store。每次确认源读取完成后释放槽，退出前等待全部写回。
+  多级缓冲允许归约与写回重叠，专用 warp 每次只等待一个请求的源读取。
+
+| 专用 warp | 通信 warp | 每组 tile (KiB) | 每组级数 |
+|---:|---:|---|---|
+| 1 | 15 | 4、16、32 | 2、4 |
+| 2 | 14 | 16 | 2、4 |
+| 4 | 12 | 16 | 2 |
+
+4 个组 × 4 级 × 16 KiB 超出单 CTA 共享内存容量，因此省略。4 KiB tile 只有 256 个 16 B 包，
+单组时只有 8 个通信 warp 有数据，其余仍参与同步。缩小 tile 时要考虑这一点。
+ws-modes.txt 列出两组基线和九组分工，各测 AG 和 RS。示例 ws-t2-k16-s4-ag 代表两个组、
+16 KiB tile、四级 AG。comparison.csv 的 delta_pct 和 vs_hybrid_pct 分别相对同操作的 stock、hybrid。
+该矩阵与 --rs-sweep 互斥。比较包含代码生成和资源预留差异，不单独归因于指令发射或某个 barrier。

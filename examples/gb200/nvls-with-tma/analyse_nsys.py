@@ -133,6 +133,7 @@ def main() -> None:
     stock = {}
     reference = None
     manifest = root / "rs-cases.txt"
+    ws = root / "ws-modes.txt"
     baseline = "stock-rs" if manifest.exists() else "stock-ag"
     baselines = list(root.glob(f"nvls-*-{baseline}/{baseline}-profile.json"))
     if len(baselines) != 1:
@@ -146,11 +147,21 @@ def main() -> None:
         cases = manifest.read_text().splitlines()
         if not cases or cases[0] != "stock-rs" or len(set(cases)) != len(cases):
             raise ValueError("Invalid sweep manifest")
+    if ws.exists():
+        modes = ws.read_text().splitlines()
+        if manifest.exists() or modes[:2] != ["stock", "hybrid"] or len(set(modes)) != len(modes):
+            raise ValueError("Invalid WS manifest")
+        cases = [f"{mode}-{op}" for mode in modes for op in ("ag", "rs")]
+    hybrid = {}
     direct = {}
     for case in cases:
         op = case.split("-")[-1]
         warps, stages, wait = 16, None, None
-        if case.startswith("w"):
+        teams = kib = None
+        if case.startswith("ws-"):
+            _, team, tile, depth, _ = case.split("-")
+            teams, kib, stages = int(team[1:]), int(tile[1:]), int(depth[1:])
+        elif case.startswith("w"):
             w, depth, wait, _ = case.split("-")
             warps, stages = int(w[1:]), int(depth[1:])
         directory = root / f"nvls-{base['gpus']}gpu-{base['mib']}MiB-bf16-{case}"
@@ -161,7 +172,7 @@ def main() -> None:
             raise ValueError(f"Expected profiled {op} timings for {case}")
         path = directory / f"{case}.sqlite"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            if manifest.exists():
+            if manifest.exists() or ws.exists():
                 blocks = set(
                     db.execute(
                         "SELECT DISTINCT blockX, dynamicSharedMemory FROM CUPTI_ACTIVITY_KIND_KERNEL "
@@ -170,7 +181,8 @@ def main() -> None:
                 )
                 if len(blocks) != 1 or next(iter(blocks))[0] != warps * 32:
                     raise ValueError(f"Unexpected block shape for {case}: {blocks}")
-                if stages is not None and next(iter(blocks))[1] < warps * stages * 4096:
+                required = teams * kib * stages * 1024 if teams else warps * (stages or 0) * 4096
+                if next(iter(blocks))[1] < required:
                     raise ValueError(f"Missing shared memory for {case}")
             rows = _samples(
                 db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency, gpus=timing["gpus"], model=model
@@ -191,15 +203,20 @@ def main() -> None:
         rate = timing["bus_GBs"]
         if case.startswith("stock"):
             stock[op] = rate
+        if case.startswith("hybrid"):
+            hybrid[op] = rate
         if stages == 0:
             direct[warps] = rate
         comparison.append(
             dict(
                 case=case,
-                warps=warps if manifest.exists() else None,
+                warps=warps if manifest.exists() or ws.exists() else None,
+                tma_warps=teams,
+                tile_KiB=kib,
+                vs_hybrid_pct=100 * (rate / hybrid[op] - 1) if teams else None,
                 stages=stages,
                 wait=wait,
-                vs_direct_pct=100 * (rate / direct[warps] - 1) if stages is not None else None,
+                vs_direct_pct=100 * (rate / direct[warps] - 1) if manifest.exists() else None,
                 gpus=timing["gpus"],
                 model=model,
                 mib=timing["mib"],

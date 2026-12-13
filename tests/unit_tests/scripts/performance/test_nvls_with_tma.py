@@ -83,3 +83,85 @@ def test_pipeline_matrix() -> None:
                 assert f"NCCL_TMA_RS_WARPS={warps} " in matching[0]
                 assert f"NCCL_TMA_RS_STAGES={stages} " in matching[0]
                 assert f"NCCL_TMA_RS_READ_WAIT={int(wait == 'read')} " in matching[0]
+
+
+def test_ws_matrix(tmp_path: Path) -> None:
+    """Check AG/RS pairs, mode-specific libraries, and memory bounds."""
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[4] / "examples/gb200/nvls-with-tma/run_nvls_with_tma.sh"
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text('#!/bin/bash\nfor i in {0..3}; do echo "$i, GPU-a$i, NVIDIA H800"; done\n')
+    smi.chmod(0o755)
+    cmd = ["bash", str(launcher), "--ws-sweep", "--dry-run", "--gpus", "4"]
+    env = {"PATH": f"{tmp_path}:/bin:/usr/bin"}
+    output = subprocess.check_output(cmd, text=True, env=env)
+    lines = [line for line in output.splitlines() if "nsys profile" in line]
+    assert len(lines) == 22
+    for op in ("ag", "rs"):
+        for mode, suffix in (("stock", ""), ("hybrid", "-tma-ag-rs")):
+            baseline = next(line for line in lines if f"{mode}-{op}-profile.json" in line)
+            assert f"nccl-2.32.3{suffix}/build-sm_90" in baseline
+            assert "NCCL_WS_TEAMS=" not in baseline
+        for teams, kib in [(1, 4), (1, 16), (1, 32), (2, 16), (4, 16)]:
+            for stages in (2, 4):
+                name = f"ws-t{teams}-k{kib}-s{stages}-{op}"
+                matches = [line for line in lines if f"{name}-profile.json" in line]
+                if teams * kib * stages > 227:
+                    assert not matches
+                    continue
+                assert len(matches) == 1
+                assert "nccl-2.32.3-tma-ws/build-sm_90" in matches[0]
+                assert f"NCCL_WS_TEAMS={teams} NCCL_WS_KIB={kib} NCCL_WS_STAGES={stages}" in matches[0]
+                assert "NCCL_SYM_CTAS=1" in matches[0]
+    assert subprocess.run([*cmd, "--rs-sweep"], env=env, check=False).returncode != 0
+
+
+def test_ws_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare against the matching op and reject a fallback without the WS reservation."""
+    import csv
+    import json
+    import sys
+
+    modes = ["stock", "hybrid", "ws-t2-k16-s4"]
+    (tmp_path / "ws-modes.txt").write_text("\n".join(modes))
+    for mode, speed in zip(modes, [100, 80, 120], strict=True):
+        for op in ("ag", "rs"):
+            case = f"{mode}-{op}"
+            folder = tmp_path / f"nvls-4gpu-1024MiB-bf16-{case}"
+            folder.mkdir()
+            timing = dict(
+                gpus=4,
+                mib=1024,
+                model="NVIDIA H800",
+                iters=5,
+                warmup=5,
+                profiled=True,
+                op=op,
+                bus_GBs=speed if op == "ag" else speed / 2,
+                median_us=1000,
+            )
+            (folder / f"{case}-profile.json").write_text(json.dumps(timing))
+            path = folder / f"{case}.sqlite"
+            with sqlite3.connect(path) as db:
+                db.executescript("""
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(blockX,dynamicSharedMemory,shortName);
+                    CREATE TABLE StringIds(id,value);
+                    INSERT INTO StringIds VALUES (1,'ncclSymkDevKernel');
+                    INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (512,232448,1);
+                """)
+    main = ANALYSIS["main"]
+    rows = [dict(gpu=gpu, overlap_ns=10, **dict.fromkeys(ANALYSIS["FIELDS"], 1)) for gpu in range(4)]
+    monkeypatch.setitem(main.__globals__, "_samples", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(sys, "argv", ["analyse_nsys.py", str(tmp_path)])
+    main()
+    with (tmp_path / "comparison.csv").open() as stream:
+        comparison = list(csv.DictReader(stream))
+    assert len(comparison) == 6
+    for row in comparison[-2:]:
+        assert float(row["delta_pct"]) == pytest.approx(20)
+        assert float(row["vs_hybrid_pct"]) == pytest.approx(50)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET dynamicSharedMemory=0")
+    with pytest.raises(ValueError, match="Missing shared memory"):
+        main()
