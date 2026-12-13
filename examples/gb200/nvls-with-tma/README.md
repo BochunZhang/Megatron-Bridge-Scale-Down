@@ -64,3 +64,28 @@ HBM 读、写分别按 DRAM sector × 32 字节换算，合计读写，分母取
 NVLink 每个方向合计 request 和 response 的用户字节，单向分母为 GB200 900 GB/s 或 H800 200 GB/s，
 双向分母为对应单向值的两倍。单向饱和时双向占比可能只有 50%，请同时查看方向列。
 这些是采样区间内整卡的硬件流量，包括并发负载，不等同于 collective 的逻辑 busbw。
+
+## 4 KiB RS 流水线实验
+
+从干净的 v2.32.3-1 checkout 重新构建实验库（旧补丁版本请使用新的 --dest 并设置 TMA_NCCL）。
+在四卡 H800 上运行以下命令。微基准单独使用当前可见的第一张卡。
+
+```bash
+cd examples/gb200/nvls-with-tma
+nvcc -O3 -std=c++17 -arch=sm_90 tma_store.cu -o /tmp/tma_store
+/tmp/tma_store > /tmp/tma-store.csv
+bash run_nvls_with_tma.sh --gpus 4 --rs-sweep
+```
+
+单 CTA、BF16 SUM、1024 MiB，预热 5 次，nsys 采集 5 次。rs-cases.txt 列出 26 项。
+stock-rs 是原版 16 warp。w12-s4-read-rs 表示 12 warp、每 warp 四级、仅等待源读取。
+8 和 12 warp 各测 1–4 级，16 warp 测 1–3 级。每个 warp 每级 4 KiB，
+16 warp 四级超出 H800 共享内存上限。full 等待完整写入，read 等待源读取，
+两者均在提交后等待最多剩余 S−1 组，退出前全部排空。s0-direct 在同一实验内核中直接写回，
+保持相同动态共享内存预留。comparison.csv 中 delta_pct 相对原版，vs_direct_pct 相对同 warp 直接写。
+分析同时核对实际线程数和动态共享内存。运行时参数为 NCCL_TMA_RS_WARPS、NCCL_TMA_RS_STAGES 和 NCCL_TMA_RS_READ_WAIT。
+
+tma_store.cu 固定一个 CTA，扫描 1/2/4/8/12/16 warp、128 B–8 KiB 的 2 次幂 tile、
+1/2/3/4/6/8 级和两种等待。跳过超出设备动态共享内存上限的配置。每次写 128 MiB，
+5 次预热和 5 次正式测量，校验最后一次的全部输出。store_GBs 包含生成数据、写共享内存、
+同步及提交开销，可用于判断饱和趋势，不能直接推出硬件队列深度。

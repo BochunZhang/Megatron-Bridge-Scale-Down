@@ -14,11 +14,13 @@ iters=5
 warmup=5
 freq=50000
 dry=false
+sweep=false
 while (( $# )); do
     case "$1" in
+        --rs-sweep) sweep=true; shift; continue ;;
         --dry-run) dry=true; shift; continue ;;
         -h|--help)
-            echo "run_nvls_with_tma.sh [--gpus 4] [--gpus-per-node N] [--mib 1024] [--iters 5] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--dry-run]"
+            echo "run_nvls_with_tma.sh [--gpus 4] [--gpus-per-node N] [--mib 1024] [--iters 5] [--warmup 5] [--nsys PATH] [--nsys-freq 50000] [--output-dir DIR] [--rs-sweep] [--dry-run]"
             exit 0 ;;
         --gpus) gpus=$2 ;;
         --gpus-per-node) per_node=$2 ;;
@@ -75,11 +77,30 @@ else
     echo "Results: $out"
     echo "$version" > "$out/version.txt"
 fi
+if $sweep; then
+    modes=(stock)
+    for w in 12 8 16; do
+        modes+=("w$w-s0-direct")
+        for depth in 2 4 1 3; do
+            (( w * depth <= 56 )) || continue
+            modes+=("w$w-s$depth-full" "w$w-s$depth-read")
+        done
+    done
+    if ! $dry; then printf '%s-rs\n' "${modes[@]}" > "$out/rs-cases.txt"; fi
+fi
 for mode in "${modes[@]}"; do
+    params=(-u NCCL_TMA_RS_WARPS -u NCCL_TMA_RS_STAGES -u NCCL_TMA_RS_READ_WAIT)
+    if [[ "$mode" =~ ^w([0-9]+)-s([0-9]+)-(direct|full|read)$ ]]; then
+        warps=${BASH_REMATCH[1]}
+        stages=${BASH_REMATCH[2]}
+        read_wait=0
+        if [[ "${BASH_REMATCH[3]}" == read ]]; then read_wait=1; fi
+        params=(NCCL_TMA_RS_WARPS="$warps" NCCL_TMA_RS_STAGES="$stages" NCCL_TMA_RS_READ_WAIT="$read_wait")
+    fi
     lib="${STOCK_NCCL:-$root/nccl/nccl-2.32.3/$build}/lib/libnccl.so"
     ag=AllGather_STMC
     banner='NCCL version 2.32.3+cuda'
-    if [[ "$mode" == hybrid ]]; then
+    if [[ "$mode" == hybrid || "$mode" == w* ]]; then
         lib="${TMA_NCCL:-$root/nccl/nccl-2.32.3-tma-ag-rs/$build}/lib/libnccl.so"
         banner='NCCL version 2.32.3-tma-ag-rs+cuda'
     elif [[ "$mode" == upstream ]]; then
@@ -87,15 +108,19 @@ for mode in "${modes[@]}"; do
     fi
     if ! $dry; then
         grep -aqF "$banner" "$lib" || { echo "Expected $banner in $lib"; exit 1; }
+        if $sweep && [[ "$mode" != stock ]]; then
+            grep -aqF NCCL_TMA_RS_STAGES "$lib" || die "Rebuild the pipeline-aware NCCL library"
+        fi
         sha256sum "$lib" >> "$out/version.txt"
     fi
     for op in ag rs; do
+        if $sweep && [[ "$op" != rs ]]; then continue; fi
         if [[ "$mode-$op" == upstream-rs ]]; then continue; fi
         case_dir="$out/nvls-${gpus}gpu-${mib}MiB-bf16-$mode-$op"
         if ! $dry; then mkdir "$case_dir"; fi
         stem="$case_dir/$mode-$op"
         worker=(env -u NCCL_ALGO -u NCCL_PROTO -u NCCL_MIN_CTAS -u NCCL_MAX_CTAS -u NCCL_CTA_POLICY
-            CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$visible" GLOO_SOCKET_IFNAME=lo
+            "${params[@]}" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$visible" GLOO_SOCKET_IFNAME=lo
             LD_PRELOAD="$lib${LD_PRELOAD:+:$LD_PRELOAD}" NCCL_NVLS_ENABLE=1 NCCL_WIN_ENABLE=1
             NCCL_SYM_CTAS=1 NCCL_SYM_TMA_ENABLE=1 NCCL_SYM_CE_THRESHOLD=9223372036854775807
             "NCCL_SYM_KERNEL=allgather:$ag;reducescatter:ReduceScatter_LDMC"

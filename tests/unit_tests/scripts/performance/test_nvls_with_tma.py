@@ -56,3 +56,30 @@ def test_single_cta_counters(model: str, gpus: int, peak: int) -> None:
     with pytest.raises(ValueError, match="six raw"):
         samples(db, kernel, 1, 50000, gpus=gpus, model=model)
     db.close()
+
+
+def test_pipeline_matrix() -> None:
+    """Keep each depth paired with its direct control and fit Hopper SMEM."""
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[4] / "examples/gb200/nvls-with-tma/run_nvls_with_tma.sh"
+    output = subprocess.check_output(
+        ["bash", str(launcher), "--rs-sweep", "--dry-run", "--gpus", "4"],
+        text=True,
+        env={"PATH": "/bin:/usr/bin"},
+    )
+    lines = [line for line in output.splitlines() if "nsys profile" in line]
+    assert len(lines) == 26
+    assert "stock-rs" in lines[0]
+    for warps in (8, 12, 16):
+        for stages in range(5):
+            for wait in ["direct"] if not stages else ["full", "read"]:
+                name = f"w{warps}-s{stages}-{wait}-rs"
+                matching = [line for line in lines if name in line]
+                if stages * warps * 4 > 227:
+                    assert not matching
+                    continue
+                assert len(matching) == 1
+                assert f"NCCL_TMA_RS_WARPS={warps} " in matching[0]
+                assert f"NCCL_TMA_RS_STAGES={stages} " in matching[0]
+                assert f"NCCL_TMA_RS_READ_WAIT={int(wait == 'read')} " in matching[0]

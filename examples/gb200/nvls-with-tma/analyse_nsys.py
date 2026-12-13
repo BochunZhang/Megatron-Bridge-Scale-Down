@@ -132,16 +132,27 @@ def main() -> None:
     comparison = []
     stock = {}
     reference = None
-    baselines = list(root.glob("nvls-*-stock-ag/stock-ag-profile.json"))
+    manifest = root / "rs-cases.txt"
+    baseline = "stock-rs" if manifest.exists() else "stock-ag"
+    baselines = list(root.glob(f"nvls-*-{baseline}/{baseline}-profile.json"))
     if len(baselines) != 1:
-        raise ValueError("Expected one stock-ag result directory")
+        raise ValueError("Expected one stock result directory")
     base = json.loads(baselines[0].read_text())
     model = next(name for name in ("GB200", "H800") if name in base["model"])
     cases = ["stock-ag", "stock-rs", "hybrid-ag", "hybrid-rs"]
     if model == "GB200":
         cases.append("upstream-ag")
+    if manifest.exists():
+        cases = manifest.read_text().splitlines()
+        if not cases or cases[0] != "stock-rs" or len(set(cases)) != len(cases):
+            raise ValueError("Invalid sweep manifest")
+    direct = {}
     for case in cases:
-        op = case.split("-")[1]
+        op = case.split("-")[-1]
+        warps, stages, wait = 16, None, None
+        if case.startswith("w"):
+            w, depth, wait, _ = case.split("-")
+            warps, stages = int(w[1:]), int(depth[1:])
         directory = root / f"nvls-{base['gpus']}gpu-{base['mib']}MiB-bf16-{case}"
         timing = json.loads((directory / f"{case}-profile.json").read_text())
         if any(timing[key] != base[key] for key in ("gpus", "model", "mib", "iters", "warmup")):
@@ -150,6 +161,17 @@ def main() -> None:
             raise ValueError(f"Expected profiled {op} timings for {case}")
         path = directory / f"{case}.sqlite"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            if manifest.exists():
+                blocks = set(
+                    db.execute(
+                        "SELECT DISTINCT blockX, dynamicSharedMemory FROM CUPTI_ACTIVITY_KIND_KERNEL "
+                        "JOIN StringIds ON shortName=StringIds.id WHERE value LIKE '%nccl%'"
+                    )
+                )
+                if len(blocks) != 1 or next(iter(blocks))[0] != warps * 32:
+                    raise ValueError(f"Unexpected block shape for {case}: {blocks}")
+                if stages is not None and next(iter(blocks))[1] < warps * stages * 4096:
+                    raise ValueError(f"Missing shared memory for {case}")
             rows = _samples(
                 db, KERNELS.get(case, KERNELS[op]), timing["iters"], args.frequency, gpus=timing["gpus"], model=model
             )
@@ -169,9 +191,15 @@ def main() -> None:
         rate = timing["bus_GBs"]
         if case.startswith("stock"):
             stock[op] = rate
+        if stages == 0:
+            direct[warps] = rate
         comparison.append(
             dict(
                 case=case,
+                warps=warps if manifest.exists() else None,
+                stages=stages,
+                wait=wait,
+                vs_direct_pct=100 * (rate / direct[warps] - 1) if stages is not None else None,
                 gpus=timing["gpus"],
                 model=model,
                 mib=timing["mib"],
