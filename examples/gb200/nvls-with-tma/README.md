@@ -121,3 +121,25 @@ bash examples/gb200/nvls-with-tma/run_nvls_with_tma.sh --ws-sweep --gpus 4
 ws-modes.txt 列出两组基线和九组分工，各测 AG 和 RS。示例 ws-t2-k16-s4-ag 代表两个组、
 16 KiB tile、四级 AG。comparison.csv 的 delta_pct 和 vs_hybrid_pct 分别相对同操作的 stock、hybrid。
 该矩阵与 --rs-sweep 互斥。比较包含代码生成和资源预留差异，不单独归因于指令发射或某个 barrier。
+
+## 原版 RS 预留 227 KiB 动态共享内存
+
+在四张 H800 上隔离动态共享内存预留量的影响。用干净的 NCCL v2.32.3-1 单独构建对照库，
+只修改 host 端 `plan->kernelDynSmem` 的赋值。设备代码仍然使用原版 LDMC 直接写回，
+不访问预留空间。构建脚本用 cuobjdump 比较对照库和原版 SM90 BF16 SUM LDMC 的全部机器字。
+两份库路径分别由 STOCK_NCCL、STOCK_SMEM_NCCL 指定，或使用仓库默认构建目录。
+
+```bash
+bash install/install-nccl-2.32.3.sh --arch sm_90
+bash install/install-nccl-2.32.3-stock-rs-smem.sh
+bash examples/gb200/nvls-with-tma/run_nvls_with_tma.sh --stock-rs-smem --gpus 4
+```
+
+先跑未修改的 `stock-rs` 作为参考，再用同一对照库依次跑 A1、B1、B2、A2，分别申请 0、227、
+227、0 KiB。每组均为 1 CTA、512 线程，默认 BF16 SUM、1024 MiB、5 次预热、5 次正式测量。
+记录机器字和库哈希，核对四张卡上所有 LDMC 的 grid、block、每线程 72 个寄存器、
+静态共享内存 0 和指定的动态共享内存。每项都有独立 nsys 报告和结果目录。
+
+`stock-smem-pairs.csv` 的 AB、BA 分别比较第一对和第二对 B 相对 A 的 BusBW 变化，
+pooled 合并两轮，按每次最慢 rank 的耗时取中位数后换算。原有 `comparison.csv`
+仍相对原版库。该测试仅衡量本配置下的资源预留效应，不能单独确定 L1 或其他硬件机制。

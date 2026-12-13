@@ -1,0 +1,29 @@
+diff --git a/src/scheduler/symmetric_sched.cc b/src/scheduler/symmetric_sched.cc
+index e453d66f..aca6dc43 100644
+--- a/src/scheduler/symmetric_sched.cc
++++ b/src/scheduler/symmetric_sched.cc
+@@ -15,6 +15,8 @@
+ #include "enqueue.h"
+ #include "config/algorithm_registry.h"
+ #include "profiler.h"
++#include <cstdlib>
++#include <cstring>
+ #include <cuda_fp16.h>
+ #if defined(__CUDA_FP8_TYPES_EXIST__)
+ #include <cuda_fp8.h>
+@@ -306,6 +308,15 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+                      ncclSymkKernelList[kernelIndex];
+   int maxDynamicSmem = ncclSymkKernelMaxDynamicSmem[kernelIndex];
+   plan->kernelDynSmem = (1 & ncclSymkDynamicSmemKernelMask() >> (int)kernelId) ? maxDynamicSmem : 0;
++  // H800 ABBA control: change only the launch reservation of the stock BF16 SUM LDMC kernel.
++  if (const char* kib = std::getenv("NCCL_STOCK_RS_SMEM_KIB")) {
++    if (kernelId != ncclSymkKernelId_ReduceScatter_LDMC || headTask->datatype != ncclBfloat16 ||
++        headTask->opDev.op != ncclDevSum || nMaxChannels != 1 || plan->threadPerBlock != 512 ||
++        (std::strcmp(kib, "0") != 0 && std::strcmp(kib, "227") != 0))
++      return ncclInvalidArgument;
++    plan->kernelDynSmem = kib[0] == '0' ? 0 : 227 * 1024;
++    if (plan->kernelDynSmem > maxDynamicSmem) return ncclInvalidArgument;
++  }
+   task = headTask;
+   while (task != nullptr && task->devFuncId == devFuncId) {
+     workCount++;

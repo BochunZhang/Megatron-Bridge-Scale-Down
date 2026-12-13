@@ -12,7 +12,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 
 KERNELS = {
@@ -121,6 +121,46 @@ def _write(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+SMEM_KIB = {"stock-rs": 0, "smem-a1-rs": 0, "smem-b1-rs": 227, "smem-b2-rs": 227, "smem-a2-rs": 0}
+
+
+def _check_smem_launch(db: sqlite3.Connection, case: str) -> None:
+    # The pinned SM90 stock LDMC kernel has 72 registers per thread and no static SMEM.
+    launches = set(
+        db.execute(
+            "SELECT DISTINCT gridX,gridY,gridZ,blockX,blockY,blockZ,registersPerThread,staticSharedMemory,dynamicSharedMemory "
+            "FROM CUPTI_ACTIVITY_KIND_KERNEL JOIN StringIds ON shortName=StringIds.id WHERE value LIKE '%nccl%'"
+        )
+    )
+    if launches != {(1, 1, 1, 512, 1, 1, 72, 0, SMEM_KIB[case] * 1024)}:
+        raise ValueError(f"Unexpected stock RS launch for {case}: {launches}")
+
+
+def _smem_pairs(timings: dict[str, dict]) -> list[dict]:
+    # A and B use the same library. The original stock reference is separate.
+    libraries = {timing["lib"] for case, timing in timings.items() if case != "stock-rs"}
+    if len(libraries) != 1 or timings["stock-rs"]["lib"] in libraries:
+        raise ValueError("Expected one control library and a distinct stock reference")
+    pairs = []
+    for label, indices in (("AB", (1,)), ("BA", (2,)), ("pooled", (1, 2))):
+        rates = {}
+        for arm in ("a", "b"):
+            durations = []
+            for i in indices:
+                timing = timings[f"smem-{arm}{i}-rs"]
+                ranks = timing["rank_us"]
+                if len(ranks) != 4 or any(len(samples) != timing["iters"] for samples in ranks):
+                    raise ValueError("Incomplete rank timings for stock RS")
+                durations.extend(max(row) for row in zip(*ranks, strict=True))
+            rates[arm] = timings["stock-rs"]["mib"] * 2**20 * 0.75 / (median(durations) * 1000)
+        pairs.append(
+            dict(
+                pair=label, zero_GBs=rates["a"], reserved_GBs=rates["b"], delta_pct=100 * (rates["b"] / rates["a"] - 1)
+            )
+        )
+    return pairs
+
+
 def main() -> None:
     """Compare profiled event timings and kernel-window hardware rates."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -134,7 +174,9 @@ def main() -> None:
     reference = None
     manifest = root / "rs-cases.txt"
     ws = root / "ws-modes.txt"
-    baseline = "stock-rs" if manifest.exists() else "stock-ag"
+    smem = root / "stock-smem-cases.txt"
+    smem_timings = {}
+    baseline = "stock-rs" if manifest.exists() or smem.exists() else "stock-ag"
     baselines = list(root.glob(f"nvls-*-{baseline}/{baseline}-profile.json"))
     if len(baselines) != 1:
         raise ValueError("Expected one stock result directory")
@@ -152,6 +194,10 @@ def main() -> None:
         if manifest.exists() or modes[:2] != ["stock", "hybrid"] or len(set(modes)) != len(modes):
             raise ValueError("Invalid WS manifest")
         cases = [f"{mode}-{op}" for mode in modes for op in ("ag", "rs")]
+    if smem.exists():
+        cases = smem.read_text().splitlines()
+        if manifest.exists() or ws.exists() or cases != list(SMEM_KIB) or model != "H800" or base["gpus"] != 4:
+            raise ValueError("Invalid four-H800 stock RS SMEM matrix")
     hybrid = {}
     direct = {}
     for case in cases:
@@ -172,6 +218,9 @@ def main() -> None:
             raise ValueError(f"Expected profiled {op} timings for {case}")
         path = directory / f"{case}.sqlite"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            if smem.exists():
+                _check_smem_launch(db, case)
+                smem_timings[case] = timing
             if manifest.exists() or ws.exists():
                 blocks = set(
                     db.execute(
@@ -210,7 +259,8 @@ def main() -> None:
         comparison.append(
             dict(
                 case=case,
-                warps=warps if manifest.exists() or ws.exists() else None,
+                warps=warps if manifest.exists() or ws.exists() or smem.exists() else None,
+                **({"dynamic_smem_KiB": SMEM_KIB[case], "registers_per_thread": 72} if smem.exists() else {}),
                 tma_warps=teams,
                 tile_KiB=kib,
                 vs_hybrid_pct=100 * (rate / hybrid[op] - 1) if teams else None,
@@ -226,6 +276,8 @@ def main() -> None:
                 **{k: mean(row[k] for row in per_gpu) for k in FIELDS},
             )
         )
+    if smem.exists():
+        _write(root / "stock-smem-pairs.csv", _smem_pairs(smem_timings))
     _write(root / "gpu_metrics.csv", summary)
     _write(root / "comparison.csv", comparison)
 

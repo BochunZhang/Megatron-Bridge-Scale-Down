@@ -165,3 +165,69 @@ def test_ws_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET dynamicSharedMemory=0")
     with pytest.raises(ValueError, match="Missing shared memory"):
         main()
+
+
+def test_stock_smem_abba(tmp_path: Path) -> None:
+    """Pin the BF16 RS launch and keep A/B on the same binary in both orders."""
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[4] / "examples/gb200/nvls-with-tma/run_nvls_with_tma.sh"
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text('#!/bin/bash\nfor i in {0..3}; do echo "$i, GPU-a$i, NVIDIA H800"; done\n')
+    smi.chmod(0o755)
+    cmd = ["bash", str(launcher), "--stock-rs-smem", "--dry-run"]
+    env = {"PATH": f"{tmp_path}:/bin:/usr/bin"}
+    output = subprocess.check_output(cmd, text=True, env=env)
+    lines = [line for line in output.splitlines() if "nsys profile" in line]
+    expected = [("stock-rs", 0), ("smem-a1-rs", 0), ("smem-b1-rs", 227), ("smem-b2-rs", 227), ("smem-a2-rs", 0)]
+    assert list(ANALYSIS["SMEM_KIB"].items()) == expected
+    assert len(lines) == 5
+    for line, (case, kib) in zip(lines, expected, strict=True):
+        assert f"/{case}-profile.json " in line
+        assert "--op rs --mib 1024 --iters 5 --warmup 5" in line
+        assert "NCCL_SYM_CTAS=1" in line
+        if case == "stock-rs":
+            assert "NCCL_STOCK_RS_SMEM_KIB=" not in line
+            assert "nccl-2.32.3/build-sm_90/lib" in line
+        else:
+            assert f"NCCL_STOCK_RS_SMEM_KIB={kib} " in line
+            assert "nccl-2.32.3-stock-rs-smem/build-sm_90/lib" in line
+    assert subprocess.run([*cmd, "--ws-sweep"], env=env, check=False).returncode != 0
+
+
+def test_stock_smem_validation() -> None:
+    """Fail on wrong launch, mismatched libraries or truncated measurement sets."""
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(gridX,gridY,gridZ,blockX,blockY,blockZ,registersPerThread,
+                                               staticSharedMemory,dynamicSharedMemory,shortName);
+        CREATE TABLE StringIds(id,value);
+        INSERT INTO StringIds VALUES (1,'ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16');
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (1,1,1,512,1,1,72,0,232448,1);
+    """)
+    check = ANALYSIS["_check_smem_launch"]
+    check(db, "smem-b1-rs")
+    with pytest.raises(ValueError, match="Unexpected stock RS"):
+        check(db, "smem-a1-rs")
+    db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET registersPerThread=68")
+    with pytest.raises(ValueError, match="Unexpected stock RS"):
+        check(db, "smem-b2-rs")
+    db.close()
+    timings = {
+        case: dict(
+            mib=1024,
+            iters=5,
+            lib="stock" if case == "stock-rs" else "control",
+            rank_us=[[1] * 5] * 3 + [[200 if kib else 100] * 5],
+        )
+        for case, kib in ANALYSIS["SMEM_KIB"].items()
+    }
+    pairs = ANALYSIS["_smem_pairs"]
+    assert [row["delta_pct"] for row in pairs(timings)] == [-50.0] * 3
+    timings["smem-b2-rs"]["lib"] = "other"
+    with pytest.raises(ValueError, match="control library"):
+        pairs(timings)
+    timings["smem-b2-rs"]["lib"] = "control"
+    timings["smem-a2-rs"]["rank_us"].pop()
+    with pytest.raises(ValueError, match="Incomplete"):
+        pairs(timings)
