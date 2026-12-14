@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Convert the per-rank device task CSV files to Nsight Systems 2026.6 NVTXT ranges."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import sqlite3
+from collections import defaultdict, deque
+from collections.abc import Iterable
+from fractions import Fraction
+from pathlib import Path
+
+
+KERNEL = "ncclSymkDevKernel_Persistent_Multimem_Kernel"
+COLORS = {"ncclSymkRun_ReduceScatter_LDMC": "0xFF187CB0", "ncclSymkRun_AllGather_STMC": "0xFF11805C"}
+
+
+ClockPoints = list[tuple[int, int, float | None]]
+
+
+def clock_paths(db: sqlite3.Connection) -> dict[str, list[ClockPoints]]:
+    """Find a measured conversion chain from each GPU clock to session nanoseconds."""
+    domains = dict(db.execute("SELECT lower(timeDomainUuid), clockName FROM TIME_DOMAIN"))
+    edges: dict[str, dict[str, ClockPoints]] = defaultdict(lambda: defaultdict(list))
+    for src, dst, x, y, rate in db.execute(
+        "SELECT lower(sourceTimeDomainUuid), lower(targetTimeDomainUuid), sourceTimestamp, "
+        "targetTimestamp, rateRatio FROM TIME_SYNCHRONIZATION ORDER BY sourceTimestamp"
+    ):
+        edges[src][dst].append((x, y, rate))
+
+    paths: dict[str, list[ClockPoints]] = {}
+    for gpu, name in domains.items():
+        if name != "HwPtimer":
+            continue
+        queue: deque[tuple[str, list[ClockPoints]]] = deque([(gpu, [])])
+        seen = {gpu}
+        while queue:
+            node, path = queue.popleft()
+            if domains[node] == "SessionNs":
+                paths[gpu] = path
+                break
+            for target, points in edges.get(node, {}).items():
+                if target not in seen:
+                    seen.add(target)
+                    queue.append((target, [*path, points]))
+    return paths
+
+
+def session_time(timestamp: int, path: list[ClockPoints]) -> int:
+    """Use exact integer anchors. Avoid rounding absolute GPU nanoseconds to doubles."""
+    value = Fraction(timestamp)
+    for points in path:
+        if len(points) == 1 and points[0][2] is not None:
+            x, y, rate = points[0]
+            value = y + (value - x) * Fraction(str(rate))
+            continue
+        for (x0, y0, _), (x1, y1, _) in zip(points, points[1:]):
+            if x0 <= value <= x1 and x1 > x0 and y1 > y0:
+                value = y0 + (value - x0) * Fraction(y1 - y0, x1 - x0)
+                break
+        else:
+            raise ValueError("Timestamp outside measured clock calibration interval")
+    return round(value)
+
+
+def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]]) -> str:
+    """Validate every task against its physical GPU and enclosing CUPTI kernel."""
+    paths = clock_paths(db)
+    kernels: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    for gpu, start, end, count in db.execute(
+        "SELECT lower(g.uuid), k.start, k.end, k.gridX FROM CUPTI_ACTIVITY_KIND_KERNEL k "
+        "JOIN TARGET_INFO_GPU g ON g.id=k.deviceId JOIN StringIds n ON n.id=k.demangledName "
+        "WHERE n.value=? ORDER BY k.start",
+        (KERNEL,),
+    ):
+        kernels[gpu].append((start, end, count))
+    if not kernels:
+        raise ValueError("No persistent multimem kernel in this report")
+    launches: dict[str, dict[int, list[dict[str, str]]]] = defaultdict(lambda: defaultdict(list))
+    ranks: dict[int, str] = {}
+    for row in rows:
+        gpu = row["gpu_uuid"].lower().removeprefix("gpu-")
+        rank = int(row["rank"])
+        if rank < 0 or ranks.setdefault(rank, gpu) != gpu:
+            raise ValueError("Inconsistent rank / GPU mapping")
+        launches[gpu][int(row["launch_id"])].append(row)
+    if set(launches) != set(kernels) or len(ranks) != len(kernels):
+        raise ValueError("Expected traces for exactly the GPUs in this capture")
+
+    events = [
+        "TimeBase = Relative",
+        "ProcessId = 100",
+        'SetFileDisplayName, "Persistent multimem tasks"',
+        "@RangeStartEnd, Start, End, ThreadId, Color, Message",
+    ]
+    named: set[int] = set()
+    for rank, gpu in sorted(ranks.items()):
+        if gpu not in paths or set(launches[gpu]) != set(range(len(kernels[gpu]))):
+            raise ValueError(f"Missing calibrated clock or launch on rank {rank}")
+        for launch, (begin, end, count) in enumerate(kernels[gpu]):
+            if count not in (1, 2, 4, 8):
+                raise ValueError(f"Unexpected grid size {count}")
+            tasks: dict[int, dict[int, dict[str, str]]] = defaultdict(dict)
+            for row in launches[gpu][launch]:
+                ticket, cta = int(row["ticket"]), int(row["cta"])
+                if cta in tasks[ticket]:
+                    raise ValueError("Duplicate task/CTA")
+                tasks[ticket][cta] = row
+            if set(tasks) != set(range(1, len(tasks) + 1)):
+                raise ValueError("Non-contiguous completion tickets")
+            previous = begin
+            sms: dict[int, int] = {}
+            for ticket, lanes in sorted(tasks.items()):
+                if set(lanes) != set(range(count)):
+                    raise ValueError("Missing CTA timestamps")
+                if len({(r["name"], r["dtype"], r["op"]) for r in lanes.values()}) != 1:
+                    raise ValueError("CTAs disagree on task")
+                latest = previous
+                for cta, row in sorted(lanes.items()):
+                    name, sm = row["name"], int(row["sm"])
+                    if name not in COLORS or sm < 0 or sms.setdefault(cta, sm) != sm:
+                        raise ValueError("Unknown task or CTA moved between SMs")
+                    left, right = (session_time(int(row[key]), paths[gpu]) for key in ("start", "end"))
+                    if not previous <= left < right <= end:
+                        raise ValueError(
+                            f"Invalid time bounds on rank {rank}, grid {launch}, task {ticket}, CTA {cta}"
+                        )
+                    latest = max(latest, right)
+                    tid = 1000 + rank * 8 + cta
+                    if tid not in named:
+                        events.append(f'NameOsThread, 100, {tid}, "rank {rank} / CTA {cta}"')
+                        named.add(tid)
+                    events.append(f'RangeStartEnd, {left}, {right}, {tid}, {COLORS[name]}, "{name}"')
+                previous = latest
+    return "\n".join(events) + "\n"
+
+
+def main() -> None:
+    """Write NVTXT for ImportNvtxt from a single Nsight Systems capture."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("traces", type=Path, nargs="+")
+    args = parser.parse_args()
+    rows = []
+    for path in args.traces:
+        with path.open(newline="") as trace:
+            rows.extend(csv.DictReader(trace))
+    with sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        contents = convert(db, rows)
+    with args.output.open("x") as output:
+        output.write(contents)
+    logging.info("Exported %d per-CTA task intervals", len(rows))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    main()

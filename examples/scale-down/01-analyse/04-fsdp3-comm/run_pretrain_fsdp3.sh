@@ -113,7 +113,7 @@ Options:
                                  Names get "-symm"
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
-  --persistent                   Use the NCCL persistent RS then AG kernel for FSDP3 backward prefetch
+  --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
   --launch-comm-first            Wait on FSDP3 NCCL grid launch before compute (NCCL 2.32+, CUDA 12.3+)
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
                                  AllGather and LDMC ReduceScatter, with Ring fallback
@@ -587,6 +587,9 @@ if [[ "${LABEL_DTYPE_AND_DP}" == true ]]; then
     NSYS_NAME+="-dp_${DATA_PARALLEL}"
 fi
 has_required_profile() {
+    if [[ "$PERSISTENT_RS_AG" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+        [[ -s "$RESULT_DIR/multimem/tasks.nvtxt" ]] || return 1
+    fi
     if [[ "${PROFILE}" == pytorch ]]; then
         local rank
         for (( rank = FIRST_PROFILE_RANK; rank < FIRST_PROFILE_RANK + GPUS_PER_NODE; rank++ )); do
@@ -859,6 +862,9 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
 fi
 WORKER_ENV=()
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    if [[ "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+        WORKER_ENV+=("FSDP3_MULTIMEM_TRACE_DIR=$RESULT_DIR/multimem")
+    fi
     persistent_lib="${FSDP3_PERSISTENT_NCCL_LIB:-}"
     if [[ -z "$persistent_lib" ]]; then
         inventory="$(bash "$REPO_ROOT/scripts/scale-down/common/nvidia_gpu_info.sh")"
@@ -977,6 +983,16 @@ PIPE_STATUSES=("${PIPESTATUS[@]}")
 set -e
 STATUS=${PIPE_STATUSES[0]}
 if (( STATUS == 0 )); then STATUS=${PIPE_STATUSES[1]}; fi
+# Keep the unmodified report as evidence. Only the CUDA profiler window writes
+# task CSVs. The merged copy uses device-clock bounds, never CPU submit time.
+if (( STATUS == 0 )) && [[ "$PERSISTENT_RS_AG" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+    report="${RESULT_DIR}/${NSYS_NAME}.nsys-rep"
+    trace_dir="$RESULT_DIR/multimem"
+    if ! bash "$REPO_ROOT/install/mark-multimem.sh" "$NSYS_BIN" "$report" "$trace_dir"; then
+        echo "Failed to annotate persistent multimem tasks. Preserved $report and $trace_dir." >&2
+        STATUS=1
+    fi
+fi
 if (( STATUS == 0 )) && ! has_required_profile; then
     if [[ "${PROFILE}" == pytorch ]]; then
         echo "missing or empty PyTorch rank trace in ${RESULT_DIR}/torch_profile" >&2

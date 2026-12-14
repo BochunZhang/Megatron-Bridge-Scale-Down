@@ -18,7 +18,7 @@ set -euo pipefail
 tag=v2.32.3-1
 pin=12df1a11afad322be5a204a2db890161cbf8131d
 name=nccl-2.32.3-persistent-multimem-ag-rs
-kernel=ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC
+kernel=ncclSymkDevKernel_Persistent_Multimem_Kernel
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 patch="$script_dir/patches/$name.patch"
 dest="$script_dir/../nccl/$name"
@@ -36,8 +36,8 @@ die() {
 
 usage() {
     cat <<'EOF'
-Build NCCL 2.32.3 with one persistent CTA cluster for both multimem operations.
-  --arch sm_100|sm_90     Default sm_100 (SM100a pair with FP8 support)
+Build NCCL 2.32.3 with one persistent CTA cluster for a dynamic FIFO of multimem tasks.
+  --arch sm_100|sm_90     Default sm_100 (SM100a queue with FP8 support)
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
@@ -51,7 +51,7 @@ Optional smoke test filters:
   --ctas 1|2|4|8          Default all, shared by RS and AG
   --ag-type TYPE          Default bf16
   --rs-type TYPE          Default all supported types
-  --op sum|avg            Default both
+  --op sum|avg|min|max    Default all, min/max require bf16 or f16
   --trace-csv FILE        Save per-CTA globaltimer intervals and SM IDs (new file)
 TYPE: bf16, f16, f32, f8e4m3, f8e5m2. FP8 reduction requires SM100a.
 EOF
@@ -81,7 +81,7 @@ while (( $# )); do
                     ;;
                 *)
                     case "$1:$2" in
-                        --ctas:1|--ctas:2|--ctas:4|--ctas:8|--order:rs-ag|--order:ag-rs|--order:both|--op:sum|--op:avg|--trace-csv:*) ;;
+                        --ctas:1|--ctas:2|--ctas:4|--ctas:8|--order:rs-ag|--order:ag-rs|--order:both|--op:sum|--op:avg|--op:min|--op:max|--trace-csv:*) ;;
                         --ag-type:*|--rs-type:*)
                             [[ "$2" =~ ^(bf16|f16|f32|f8e4m3|f8e5m2)$ ]] || die "unsupported type $2"
                             ;;
@@ -97,13 +97,11 @@ while (( $# )); do
     shift
 done
 
-types=(bf16 f16 f32)
 case "$arch" in
     sm_100)
         build=build
         pair_arch=sm_100a
         pair_flags="-gencode=arch=compute_100a,code=sm_100a -DNCCL_PERSISTENT_FP8"
-        types+=(f8e4m3 f8e5m2)
         ;;
     sm_90)
         build=build-sm_90
@@ -155,20 +153,13 @@ fi
 [[ -f "$lib" ]] || die "missing $lib"
 grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs+cuda' "$lib" || die "incorrect version in $lib"
 exports="$(nm -D --defined-only "$lib")"
-for symbol in ncclDevPersistentAllGatherReduceScatter ncclDevPersistentAllGatherReduceScatterCheck ncclPersistentReduceScatterAllGather; do
+for symbol in ncclMultimem{QueueSize,Check,Start,Submit,Wait,Query,Trace,Stop}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
-for op in sum avg; do
-    for type in "${types[@]}"; do
-        for suffix in '' _profile; do
-            fn="${kernel}_${op}_${type}$suffix"
-            info="$(awk -v fn="$fn" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
-            [[ -n "$info" ]] || die "missing $pair_arch kernel $fn"
-            echo "$fn $info"
-        done
-    done
-done
+info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
+[[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
+echo "$kernel $info"
 echo "Library: $lib"
 if [[ -n "$test_mode" ]]; then
     example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"

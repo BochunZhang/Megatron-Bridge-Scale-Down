@@ -1,76 +1,46 @@
-# NCCL 2.32.3 Persistent Multimem AG/RS
+# NCCL 2.32.3 Persistent Multimem
 
-基于 `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`）单独构建。通过新增的 NCCL Device API 提交一对独立的 AllGather 和 ReduceScatter。两者使用不同的数据缓冲区，消息大小和数据类型可以不同。普通 `ncclAllGather`、`ncclReduceScatter` 的选择和执行方式不变。
+补丁基于 NCCL `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`）。入口 `ncclSymkDevKernel_Persistent_Multimem_Kernel` 在一个 CTA cluster 上持续消费有序队列。队列为空时等待新任务，收到退出标志并处理完最后一个任务后退出。普通 NCCL 集合通信的调度保持原样。
 
 ## 构建与验证
 
-在 Bridge 根目录使用 Linux、CUDA 13 和带 Python 3 的 NCCL 构建环境。默认目录为 `nccl/nccl-2.32.3-persistent-multimem-ag-rs`，可用 `--dest` 指向单独的原版 checkout。请勿将其他实验补丁叠加到该 checkout。
+安装脚本和参数名沿用之前的版本。新 ABI 取代固定 RS/AG 接口。请给旧安装保留原目录，用 `--dest` 另建干净的 checkout，并让 Bridge 和 Megatron-LM 同步升级。CUDA 13、Python 3、Linux。
 
 ```bash
 installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
-bash "$installer" --arch sm_100 --jobs 8 --host-test
-bash "$installer" --arch sm_100 --check-only
-
-# 在同一 NVLink 域的两张 GPU 上，RS 在前
-bash "$installer" --check-only --smoke-test 2 --ctas 2 --order rs-ag \
-    --ag-type bf16 --rs-type f32 --op sum
-
-# 在两张 GPU 上，AG 在前
-bash "$installer" --check-only --smoke-test 2 --ctas 4 --order ag-rs \
-    --ag-type f16 --rs-type bf16 --op avg
-
-# Hopper 用单独的 build-sm_90 目录
-bash "$installer" --arch sm_90 --jobs 8 --host-test
+dest="$PWD/nccl/multimem-queue"
+bash "$installer" --dest "$dest" --arch sm_90 --jobs 8 --host-test
+bash "$installer" --dest "$dest" --arch sm_90 --check-only --smoke-test 2 \
+    --order both --ctas 2 --ag-type f8e4m3 --rs-type bf16 --trace-csv smoke.csv
+export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 ```
 
-- `--patch-only` 只核对源码并应用补丁，不需要 CUDA。`--check-only` 检查版本标识、导出 API 与整套 kernel 符号。追加测试选项会重新编译示例程序。
-- `--host-test` 验证运行库版本、链接与空参数拒绝，不需要 GPU。`--smoke-test 2` 或 `--smoke-test 4` 使用单进程多卡，检查完整输出、边界、两种记录模式、每个 CTA 的 SM 和阶段时间。每组都覆盖对齐与含尾部的长度。使用独立的 CPU 期望值，归约输入选择可精确表示的值。
-- 默认执行 RS → AG，测试 1/2/4/8 个 CTA、两种归约、所有受支持的 RS 精度和 BF16 AG。传 `--order both` 同时覆盖两种顺序。各 rank 需要在相同顺序调用，使用可并发提交的 stream，关闭 `CUDA_LAUNCH_BLOCKING`。
+- `--patch-only` 只检查源码并打补丁。`--host-test` 检查库符号、参数拒绝和示例程序。SM100 用 `--arch sm_100` 和 `build/lib`，补丁内核单独编译成 SM100a。
+- `--smoke-test 2|4` 在同一 NVLink 域运行。每次 launch 以容量 2 的队列执行 4 项工作。程序在未关闭队列时读取完成序号，再复用槽位。核对所有输出、尾部、原始计时、关闭后的拒绝行为。两卡示例显式创建带 multimem 资源的 device communicator，训练借用 NCCL 的 symmetric communicator，要求同组至少三卡。
+- `--order rs-ag|ag-rs|both` 选择测试顺序，`--ctas 1|2|4|8` 选择 cluster 大小。测试中的第一组类型由 `--ag-type`、`--rs-type` 和 `--op` 指定，第二组为 BF16 AG 和 BF16 MAX RS。支持 `bf16`、`f16`、`f32`、`f8e4m3`、`f8e5m2`。必须保证 cluster 能在设备上同时驻留。
 
-| 选项 | 可选值 |
+## 动态提交
+
+包含新库的 `nccl_device.h`。一次 launch 只有一个 host 生产者。每个任务保留自己的地址、元素数、类型和归约操作。不需要拼接不同精度的张量。
+
+| API | 生命周期 |
 |---|---|
-| `--order` | `rs-ag`（默认）、`ag-rs`、`both`（测试两组） |
-| `--ag-type` | `bf16`、`f16`、`f32`、`f8e4m3`、`f8e5m2`，按元素字节数搬运 |
-| `--rs-type` | `bf16`、`f16`、`f32`，SM100a 额外支持 `f8e4m3`、`f8e5m2` |
-| `--op` | `sum`、`avg`，仅用于 RS |
-| `--ctas` | `1`、`2`、`4`、`8`，受实际 cluster 容量约束 |
+| `ncclMultimemQueueSize(capacity)` | 返回所需字节数。用 `cudaHostAllocMapped` 或已映射、64 字节对齐的 pinned host 内存分配。 |
+| `ncclMultimemCheck(comm, &task)` | 提交前校验任务、对称窗口、范围和类型。所有 rank 必须一致通过，并以相同顺序提交。 |
+| `ncclMultimemStart(q, capacity, comm, dev, ctas, stream, started)` | `dev=nullptr` 借用已注册的对称资源。启动流需非默认，事件需 `cudaEventDisableTiming`。 |
+| `ncclMultimemSubmit(q, &task, &ticket)` | 在运行中追加任务，返回从 1 开始的序号。满时返回 `ncclInProgress`，任务尚未提交。 |
+| `ncclMultimemQuery(q, &completed)` | 读取设备已完成的最大连续序号。 |
+| `ncclMultimemWait(q, ticket, consumer)` | 在其他 CUDA 流上先等 grid launch，再用 `cuStreamWaitValue32` 等完成序号。host 不阻塞。 |
+| `ncclMultimemTrace(q, ticket, cta, &row)` | 从完成的槽位读取每个 CTA 的时间、SM 和序号。在槽位复用之前调用。 |
+| `ncclMultimemStop(q)` | 原子关闭提交端。已发布的任务仍会执行，关闭后禁止追加。等待 grid 和所有消费者结束后才能回收或重启队列。 |
 
-`sm_100` 的库在 `build/lib/`。安装脚本为新增的编译单元单独指定 `sm_100a`，以启用 FP8 LDMC。Hopper 使用 `build-sm_90/lib/`。两种构建均检查 `ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC_<op>_<rs_type>` 及其 `_profile` 变体。`STMA` 为指定的符号拼写，实际执行原生 `AllGather_STMC`。名称中的 AG/RS 排列固定，顺序由每次调用决定。
+每次启动最多提交 2³¹−1 个任务。退出位与最后发布的序号共用一个字，避免读到过期的空队列状态。设备在所有 CTA 的数据与计时写入可见、阶段间跨 rank 同步完成后发布序号。各 rank 必须保持任务类型、顺序、元素数、对称偏移和运算一致。队列只保证同一 launcher 内的顺序，调用者负责在启动前排好数据依赖，动态追加时也必须保证相应输入已就绪。等待的 ticket 不能依赖同一等待流上尚未完成的工作。
 
-## 接入
+- AG 使用 `ncclSymkRun_AllGather_STMC`，按字节复制。count 是每卡输入元素数。RS 使用 `ncclSymkRun_ReduceScatter_LDMC`，count 是每卡输出元素数。FP16、BF16 支持 SUM/AVG/MIN/MAX，FP32 支持 SUM/AVG。FP8 RS 的 SUM/AVG 需要 SM100a 构建和支持的 GPU。其他组合在提交前拒绝。AG 输出和 RS 输入要求注册对称窗口，分片字节数与地址至少 4 字节对齐，每个任务输入输出互不重叠。
+- 使用非阻塞流。关闭 CUDA Graph 和 `CUDA_LAUNCH_BLOCKING`，不要设置 `CUDA_DEVICE_MAX_CONNECTIONS=1`。每个 grid 独占同一 LSA team 的前 `ctas+1` 个 barrier 槽位。在所有 rank 关闭前不得执行设备同步、同步分配或等待 grid 结束。避免与其他使用相同 barrier 的操作并发。保留窗口、输入、输出、启动事件和队列直到相应访问全部结束。
+- `started` 是启动事件，首次提交消费者等待之前不要用另一 grid 重录它。任务完成通过独立序号通知。原生 CTA 内部阶段之间有 cluster 和跨 rank 同步。实际并发度仍由 GPU 调度决定。
 
-包含补丁版本的 `nccl_device.h`。在同一个支持 LSA multimem 的 communicator 上，用 `NCCL_WIN_COLL_SYMMETRIC` 注册 AG 输出和 RS 输入。设备通信器需设置 `lsaMultimem = true`、`lsaBarrierCount >= ctas + 1`。下列示例省略窗口注册和错误处理。
-
-```cpp
-ncclDevPersistentAgRsConfig_t cfg{};
-cfg.agSend = agLocalInput;
-cfg.agRecv = agOutputWindow;
-cfg.agCount = agElementsPerRank;
-cfg.agType = ncclBfloat16;
-cfg.rsSend = rsInputWindow;
-cfg.rsRecv = rsLocalOutput;
-cfg.rsCount = rsElementsPerRank;
-cfg.rsType = ncclFloat32;
-cfg.op = ncclSum;
-cfg.order = ncclDevPersistentRsThenAg;  // 或 ncclDevPersistentAgThenRs
-cfg.ctas = 2;
-cfg.launchId = iteration;
-cfg.trace = traceOnDevice;             // 不记录时设为 nullptr
-cfg.traceCount = cfg.trace ? cfg.ctas : 0;
-
-auto status = ncclDevPersistentAllGatherReduceScatterCheck(&deviceComm, &cfg, stream);
-// 由调用方在所有 rank 上核对 status 和配置。全部成功后再提交。
-status = ncclDevPersistentAllGatherReduceScatter(&deviceComm, &cfg, stream);
-```
-
-- `agCount` 和 `rsCount` 都按每个 rank 的元素数计。`agOffset`、`rsOffset` 按窗口起点的字节数计。每个窗口需容纳所有 rank 的分片，分片字节数、偏移和指针至少 4 字节对齐，建议 16 字节对齐。所有缓冲区互不重叠。
-- Check 是本地预检。多进程调用方在启动前通过 CPU 控制通道交换预检结果和顺序、CTA 数、类型、归约、长度及偏移。任何 rank 失败时整组跳过，避免其他 rank 等待缺席者。示例在单进程内对每张 GPU 先完成预检。运行中某个 rank 故障仍需上层中止整个作业。
-- 同一次 launch 使用一组 CTA，每 CTA 256 个线程。按设备 opt-in 上限减去静态共享内存预留动态共享内存，核对 CUDA 保留量后占满一个 SM 的共享内存配额。所有 CTA 组成一个 cluster。第一阶段原生结束 barrier 返回后，所有 CTA 做一次 `cluster.sync()`。每个 rank 的 CTA 0 全体线程使用独立槽位执行跨 rank 的 acquire/release barrier。第二次 `cluster.sync()` 放行第二阶段。资源不匹配时拒绝启动，运行期间需给整个 cluster 留出调度机会。
-- 不要把直接 launch 放进 NCCL group，不要让多个在途 launch 并发复用同一组 barrier。注册窗口、设备通信器和缓冲区都需保留至 stream 完成。AG/RS 全部完成后 CTA 退出，GEMM 是否接手空闲资源还取决于未调度任务。
-
-## FSDP3 逐层通信
-
-用包含 `fsdp3_persistent_kernel_rs_ag` 和 `fsdp3_launch_comm_first` 的 Megatron-LM，将 `MEGATRON_LM_DIR` 指向该 checkout。未设置时启动脚本优先使用 Bridge 同级的 `megatron-lm`。升级旧实验版时请指定新的 `--dest`，再把 `FSDP3_PERSISTENT_NCCL_LIB` 指向其 `libnccl.so.2`。训练入口会检查实际加载的动态库和新增符号，不能使用旧版库。
+## FSDP3
 
 ```bash
 cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
@@ -78,28 +48,18 @@ bash "$cases/01_baseline.sh" --persistent --launch-comm-first
 bash "$cases/02_tp_with_fsdp3.sh" --persistent --launch-comm-first --bf16
 ```
 
-- 两个选项独立，默认都关闭。02 的 DDP 对照始终不打开它们。可以用 `--dry-run` 预览命令。
-- `--persistent` 对应 Megatron-LM 的 `--fsdp3-persistent-kernel-rs-ag`。FSDP3 用注册池中的实际地址和子区间偏移调用 `ncclPersistentReduceScatterAllGather`，RS 先执行，AG 随后执行。按相同通信组逐桶配对，使用 `NCCL_SYM_CTAS`（缺省 2）。在这一批通信完成后，通信流才对梯度分片做累加。手动注册完成前、首尾没有可配对操作或没有反向预取时，独立提交对应通信。要求同一个支持 LSA multimem 的 DP 组，至少三张卡，GPU 常驻且关闭 CUDA Graph。
-- `--launch-comm-first` 对应 `--fsdp3-launch-comm-first`。计算流等 NCCL 2.32 的 launch completion event。单独的 AG 和 RS 分别发出事件，融合时只有一次 kernel launch，因此只发一个事件。CUDA 的调度是尽力而为，检查实际重叠需看时间线。消费参数与回收梯度缓冲仍等待各自的完成事件。
-- 新路径直接借用 PyTorch NCCL communicator，要求 PyTorch 后端提供 `_comm_ptr()`。保持每个 rank 的通信顺序一致，不在同一 communicator 上并发发起其他未排序的操作。直接调用不经过 PyTorch Work watchdog。
+`--persistent` 仍对应 `ddp.fsdp3_persistent_kernel_rs_ag`。手动注册之前走预热路径。注册后，每次 gather 或 flush 在同一通信流上按顺序提交所有精度的 RS，再提交所有 AG。同一 communicator 的连续任务共用一个 grid，允许单独一类操作。每次调度关闭队列，避免常驻空转跨越训练步、同步点和 profiler 边界。梯度累加流在第 i 个 RS 完成后就能执行对应的 add，并记录该桶的回收事件。参数使用等待通信流的 grid 完成事件。可选 `--launch-comm-first` 让计算流只等本次调度的第一次启动。
 
-## Nsight Systems 时间线
+## Nsight Systems
 
-每个 CTA 由 warp 0 的 lane 0 在原生函数开始前和结束同步返回后读取 `%globaltimer`，将两段之间的时间单独列为 `PHASE_SYNC`。每个在途 launch 需要单独分配 `ctas` 行设备端 `ncclDevPersistentAgRsTrace_t`，也可传空指针走无打点版本。
+每个 CTA 的线程 0 在执行 device 函数前后读取 `%globaltimer`。时间覆盖该函数内部同步，额外的跨任务同步不算入任务。Bridge 的 nsys 入口自动为采集区间写 `multimem/rank-*.csv`，按 GPU UUID 通过 `TIME_DOMAIN` 和 `TIME_SYNCHRONIZATION` 校准到报告时钟。每个 grid 匹配同一 GPU 上的启动次序，严格核对 CTA、序号、先后关系和 kernel 边界。保留原始报告，生成 `multimem/tasks.nvtxt`。装有 ImportNvtxt 时自动生成 `multimem/tasks.nsys-rep`，在 Persistent multimem tasks 下按 rank/CTA 查看。NVTXT 标签使用原生 device 函数名，精度、操作、层号等见 CSV。
 
-以下示例使用已通过 `--host-test` 或 `--smoke-test` 编译的程序，需使用新的输出文件名。
+也可从**同一次**采集手动重建。使用新文件名，不能跨 GPU 直接比较原始计数值。
 
 ```bash
-repo=nccl/nccl-2.32.3-persistent-multimem-ag-rs
-export LD_LIBRARY_PATH="$PWD/$repo/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-nsys profile --trace=cuda,nvtx -o pair "$repo/build/persistent-ag-rs-smoke" 2 \
-    --ctas 2 --order rs-ag --ag-type bf16 --rs-type bf16 --op sum --trace-csv pair.csv
-nsys export --type sqlite -o pair.sqlite pair.nsys-rep
-python3 "$repo/docs/examples/06_device_api/07_persistent_multimem_ag_rs/phases_to_nvtxt.py" \
-    pair.sqlite pair.csv pair.nvtxt
-ImportNvtxt --cmd merge -i pair.nsys-rep -n pair.nvtxt -o pair-marked.nsys-rep
+nsys export --type sqlite --output run.sqlite run.nsys-rep
+uv run --no-sync python install/multimem_to_nvtxt.py run.sqlite run.nvtxt multimem/rank-*.csv
+ImportNvtxt --cmd merge -i run.nsys-rep -n run.nvtxt -o marked.nsys-rep
 ```
 
-转换器使用 Python 3.10+ 标准库和 Nsight Systems 2026.6 的实验性 `TIME_DOMAIN`、`TIME_SYNCHRONIZATION` 表，将每张卡的 HwPtimer 转换为 SessionNs。只用于同一节点、同一次完整采集的示例输出。工具会核对 GPU UUID、kernel 数量、CTA 集合、SM ID、阶段顺序和跨度。默认时钟容差为 0 ns，只有在量化了校准误差后才建议显式指定 `--tolerance-ns`。缺少校准数据或对应 kernel 时中止，不直接比较不同 GPU 的原始读数。
-
-合并报告里的行是各 CTA 的软件标记，覆盖原生入口与结束同步。它们不代表每条 warp 指令的执行时间。测试程序的初始化、数据准备与校验也会出现在时间线上，不能用整个程序耗时评价重叠性能。
+测试程序使用相同字段，最后一个参数可换成同次采集的 `smoke.csv`。工具依据 Nsight Systems 2026.6.1 的实验性校准表，缺失或异常时直接报错。

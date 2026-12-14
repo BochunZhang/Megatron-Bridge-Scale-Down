@@ -59,5 +59,9 @@ def test_persistent_flags(tmp_path, monkeypatch, script, gpu, build, n_fsdp, fla
         assert ("ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true" in command) != fused
         libraries = [a for a in command if a.startswith("LD_PRELOAD=")]
         assert len(libraries) == int(fused)
+        trace_paths = [arg for arg in command if arg.startswith("FSDP3_MULTIMEM_TRACE_DIR=")]
+        assert len(trace_paths) == int(fused)
+        if fused:
+            assert trace_paths[0].endswith("/node0/multimem")
         if fused:
             assert f"/nccl-2.32.3-persistent-multimem-ag-rs/{build}/lib/libnccl.so.2" in libraries[0]

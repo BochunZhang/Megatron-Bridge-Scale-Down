@@ -14,6 +14,7 @@
 
 """Profiling utilities for training loop."""
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -161,6 +162,11 @@ def start_nsys_profiler(config: ProfilingConfig) -> TNvtxContext:
     Returns:
         NVTX context manager that must be passed to stop_nsys_profiler
     """
+    if os.getenv("FSDP3_MULTIMEM_TRACE_DIR"):
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.multimem import start_multimem_trace
+
+        torch.cuda.synchronize()
+        start_multimem_trace()
     torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStart())
     if config.record_shapes:
         nvtx_context = torch.autograd.profiler.emit_nvtx(record_shapes=True)
@@ -176,6 +182,12 @@ def stop_nsys_profiler(nvtx_context: Optional[TNvtxContext]) -> None:
     Args:
         nvtx_context: NVTX context manager returned from start_nsys_profiler
     """
+    if os.getenv("FSDP3_MULTIMEM_TRACE_DIR"):
+        torch.cuda.synchronize()
     torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStop())
     if nvtx_context is not None:
         nvtx_context.__exit__(None, None, None)
+    if directory := os.getenv("FSDP3_MULTIMEM_TRACE_DIR"):
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.multimem import stop_multimem_trace
+
+        stop_multimem_trace(directory)
