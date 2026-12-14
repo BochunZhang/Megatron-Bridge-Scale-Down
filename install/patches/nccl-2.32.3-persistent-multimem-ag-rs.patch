@@ -1,0 +1,952 @@
+diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bb11b07e03febf07f42d978976764052c1e4cf8
+--- /dev/null
++++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
+@@ -0,0 +1,293 @@
++/*************************************************************************
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
++ * SPDX-License-Identifier: Apache-2.0
++ *************************************************************************/
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++#include <nccl.h>
++#include <nccl_device.h>
++#include <algorithm>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++static void fail(const char* msg, int line) {
++  std::fprintf(stderr, "persistent smoke line %d: %s\n", line, msg);
++  std::exit(EXIT_FAILURE);
++}
++#define REQUIRE(expr) do { if (!(expr)) fail(#expr, __LINE__); } while (0)
++#define CUDA_OK(expr) do { cudaError_t err_ = (expr); if (err_) fail(cudaGetErrorString(err_), __LINE__); } while (0)
++#define NCCL_OK(expr) do { ncclResult_t err_ = (expr); if (err_) fail(ncclGetErrorString(err_), __LINE__); } while (0)
++
++using Config = ncclDevPersistentAgRsConfig_t;
++using Trace = ncclDevPersistentAgRsTrace_t;
++struct Type { const char* name; ncclDataType_t id; size_t bytes; };
++const Type types[] = {{"bf16", ncclBfloat16, 2}, {"f16", ncclFloat16, 2}, {"f32", ncclFloat32, 4},
++                      {"f8e4m3", ncclFloat8e4m3, 1}, {"f8e5m2", ncclFloat8e5m2, 1}};
++constexpr size_t Capacity = 384 * 1024;
++constexpr int MaxCtas = 8;
++
++struct Rank {
++  ncclDevComm_t dev{};
++  ncclWindow_t agWindow{}, rsWindow{};
++  cudaStream_t stream{}, compute{};
++  cudaEvent_t launched{};
++  ncclComm_t comm{};
++  unsigned char *agSend{}, *agRecv{}, *rsSend{}, *rsRecv{};
++  Trace* rows{};
++  Config cfg{};
++  cudaUUID_t uuid{};
++};
++
++static void pack(unsigned char* dst, ncclDataType_t type, float x) {
++  switch (type) {
++  case ncclFloat32: std::memcpy(dst, &x, 4); break;
++  case ncclFloat16: { auto v = __float2half(x); std::memcpy(dst, &v, 2); break; }
++  case ncclBfloat16: { auto v = __float2bfloat16(x); std::memcpy(dst, &v, 2); break; }
++  case ncclFloat8e4m3: *dst = __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3); break;
++  case ncclFloat8e5m2: *dst = __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E5M2); break;
++  default: fail("unsupported type", __LINE__);
++  }
++}
++
++static void writeRow(FILE* out, const Rank& r, const Trace& row) {
++  for (int i = 0; i < 16; ++i) {
++    if (i == 4 || i == 6 || i == 8 || i == 10) std::fputc('-', out);
++    std::fprintf(out, "%02x", (unsigned char)r.uuid.bytes[i]);
++  }
++  std::fprintf(out, ",%" PRIu64 ",%d,%d,%d,%d,%d,%d,%s,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
++               row.launchId, row.rank, r.dev.nRanks, row.cta, r.cfg.ctas, row.rsSm, row.agSm,
++               r.cfg.order == ncclDevPersistentRsThenAg ? "rs-ag" : "ag-rs",
++               row.rsStart, row.rsEnd, row.agStart, row.agEnd);
++}
++
++static void checkTrace(const Rank& r, FILE* out) {
++  Trace rows[MaxCtas];
++  CUDA_OK(cudaMemcpy(rows, r.rows, r.cfg.ctas * sizeof(Trace), cudaMemcpyDeviceToHost));
++  uint64_t latestEnd = 0, earliestStart = UINT64_MAX;
++  for (int i = 0; i < r.cfg.ctas; ++i) {
++    const auto& t = rows[i];
++    REQUIRE(t.rank == r.dev.rank && t.cta == i && t.launchId == r.cfg.launchId);
++    REQUIRE(t.rsSm == t.agSm && t.rsSm >= 0);
++    for (int j = 0; j < i; ++j) REQUIRE(t.rsSm != rows[j].rsSm);
++    REQUIRE(t.rsStart <= t.rsEnd && t.agStart <= t.agEnd);
++    bool rsFirst = r.cfg.order == ncclDevPersistentRsThenAg;
++    latestEnd = std::max(latestEnd, rsFirst ? t.rsEnd : t.agEnd);
++    earliestStart = std::min(earliestStart, rsFirst ? t.agStart : t.rsStart);
++    if (out) writeRow(out, r, t);
++  }
++  // Raw GPU clocks may only be compared on this rank.
++  REQUIRE(latestEnd <= earliestStart);
++}
++
++static unsigned char agValue(int rank, size_t byte, uint64_t id) {
++  return (unsigned char)(rank * 37 + byte * 17 + byte / 257 + id);
++}
++static float rsValue(int rank, size_t index, uint64_t id) {
++  return 1 + ((index + index / 17 + rank * 3 + id) % 7 < 3);
++}
++
++static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRedOp_t op,
++                ncclDevPersistentAgRsOrder_t order, int ctas, uint64_t id, bool profile, FILE* out) {
++  const int n = ranks.size();
++  const size_t offset = id % 2 ? 4 : 0;
++  const size_t a = 256 * 1024 + (offset ? 12 : 0), b = 320 * 1024 + (offset ? 4 : 0);
++  std::vector<unsigned char> input(n * Capacity), actual(n * Capacity), expected(n * Capacity);
++  // Prepare and preflight every rank before the first rank can wait on another.
++  for (int rank = 0; rank < n; ++rank) {
++    auto& r = ranks[rank];
++    CUDA_OK(cudaSetDevice(rank));
++    for (size_t i = 0; i < a; ++i) input[i] = agValue(rank, i, id);
++    CUDA_OK(cudaMemcpyAsync(r.agSend + offset, input.data(), a, cudaMemcpyHostToDevice, r.stream));
++    CUDA_OK(cudaStreamSynchronize(r.stream)); // Reuse the same host staging buffer for RS.
++    for (size_t i = 0; i < n * b / rs.bytes; ++i) pack(&input[i * rs.bytes], rs.id, rsValue(rank, i, id));
++    CUDA_OK(cudaMemcpyAsync(r.rsSend + offset, input.data(), n * b, cudaMemcpyHostToDevice, r.stream));
++    CUDA_OK(cudaMemsetAsync(r.rsRecv, 0, Capacity, r.stream));
++    CUDA_OK(cudaMemsetAsync(r.agRecv, 0, n * Capacity, r.stream));
++    CUDA_OK(cudaStreamSynchronize(r.stream));
++    r.cfg = {r.agSend + offset, r.agWindow, offset, a / ag.bytes, ag.id,
++             r.rsWindow, offset, r.rsRecv + offset, b / rs.bytes, rs.id, op, order, ctas, id,
++             profile ? r.rows : nullptr, profile ? (size_t)ctas : 0, offset ? r.launched : nullptr};
++    NCCL_OK(ncclDevPersistentAllGatherReduceScatterCheck(&r.dev, &r.cfg, r.stream));
++    if (rank == 0 && id == 0) {
++      auto bad = r.cfg;
++      bad.op = ncclProd;
++      REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(&r.dev, &bad, r.stream) == ncclInvalidArgument);
++      bad = r.cfg;
++      bad.ctas = 3;
++      REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(&r.dev, &bad, r.stream) == ncclInvalidArgument);
++      bad = r.cfg;
++      bad.agOffset = n * Capacity;
++      REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(&r.dev, &bad, r.stream) == ncclInvalidArgument);
++      bad = r.cfg;
++      bad.rsRecv = r.agSend;
++      REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(&r.dev, &bad, r.stream) == ncclInvalidArgument);
++      auto tooFew = r.dev;
++      tooFew.lsaBarrier.nBarriers = ctas;
++      REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(&tooFew, &r.cfg, r.stream) == ncclInvalidArgument);
++    }
++  }
++
++  for (int rank = 0; rank < n; ++rank) {
++    auto& r = ranks[rank];
++    CUDA_OK(cudaSetDevice(rank));
++    if (n > 2 && !profile && offset && order == ncclDevPersistentRsThenAg) {
++      NCCL_OK(ncclPersistentReduceScatterAllGather(
++        r.rsSend + offset, r.cfg.rsRecv, r.cfg.rsCount, rs.id, op, r.cfg.agSend, r.agRecv + offset,
++        r.cfg.agCount, ag.id, ctas, r.comm, r.stream, r.launched));
++    } else {
++      NCCL_OK(ncclDevPersistentAllGatherReduceScatter(&r.dev, &r.cfg, r.stream));
++    }
++    if (offset) CUDA_OK(cudaStreamWaitEvent(r.compute, r.launched));
++  }
++  for (int rank = 0; rank < n; ++rank) {
++    auto& r = ranks[rank];
++    CUDA_OK(cudaSetDevice(rank));
++    CUDA_OK(cudaStreamSynchronize(r.stream));
++    if (profile) checkTrace(r, out);
++    CUDA_OK(cudaMemcpy(actual.data(), r.agRecv, n * Capacity, cudaMemcpyDeviceToHost));
++    std::fill(expected.begin(), expected.end(), 0);
++    for (size_t i = 0; i < n * a; ++i) expected[offset + i] = agValue(i / a, i % a, id);
++    REQUIRE(actual == expected);
++    CUDA_OK(cudaMemcpy(actual.data(), r.rsRecv, Capacity, cudaMemcpyDeviceToHost));
++    std::fill(expected.begin(), expected.end(), 0);
++    for (size_t i = 0; i < b / rs.bytes; ++i) {
++      float sum = 0;
++      for (int peer = 0; peer < n; ++peer) sum += rsValue(peer, rank * (b / rs.bytes) + i, id);
++      pack(&expected[offset + i * rs.bytes], rs.id, op == ncclAvg ? sum / n : sum);
++    }
++    REQUIRE(std::memcmp(actual.data(), expected.data(), Capacity) == 0);
++  }
++}
++
++int main(int argc, char** argv) {
++  if (argc == 2 && !std::strcmp(argv[1], "--host-only")) {
++    int version = 0;
++    NCCL_OK(ncclGetVersion(&version));
++    REQUIRE(version == 23203);
++    REQUIRE(ncclDevPersistentAllGatherReduceScatterCheck(nullptr, nullptr, nullptr) == ncclInvalidArgument);
++    REQUIRE(ncclDevPersistentAllGatherReduceScatter(nullptr, nullptr, nullptr) == ncclInvalidArgument);
++    REQUIRE(Config{}.order == ncclDevPersistentRsThenAg);
++    REQUIRE(ncclPersistentReduceScatterAllGather(nullptr, nullptr, 0, ncclBfloat16, ncclSum, nullptr, nullptr,
++                                                0, ncclBfloat16, 2, nullptr, nullptr, nullptr) == ncclInvalidArgument);
++    std::puts("Persistent NCCL ABI and null-argument guards passed (host only)");
++    return 0;
++  }
++  REQUIRE(argc >= 2 && argc % 2 == 0);
++  const int n = std::atoi(argv[1]);
++  REQUIRE(n == 2 || n == 4);
++  const char *agArg = nullptr, *rsArg = nullptr, *opArg = nullptr, *orderArg = "rs-ag", *csv = nullptr;
++  int ctasArg = 0;
++  for (int i = 2; i < argc; i += 2) {
++    const char* key = argv[i];
++    const char* value = argv[i + 1];
++    if (!std::strcmp(key, "--ag-type")) agArg = value;
++    else if (!std::strcmp(key, "--rs-type")) rsArg = value;
++    else if (!std::strcmp(key, "--order")) orderArg = value;
++    else if (!std::strcmp(key, "--op")) opArg = value;
++    else if (!std::strcmp(key, "--ctas")) {
++      ctasArg = std::atoi(value);
++      REQUIRE(ctasArg == 1 || ctasArg == 2 || ctasArg == 4 || ctasArg == 8);
++    } else if (!std::strcmp(key, "--trace-csv")) csv = value;
++    else fail("unknown argument", __LINE__);
++  }
++  int available;
++  CUDA_OK(cudaGetDeviceCount(&available));
++  REQUIRE(n <= available);
++  std::vector<ncclComm_t> comms(n);
++  std::vector<Rank> ranks(n);
++  NCCL_OK(ncclCommInitAll(comms.data(), n, nullptr));
++  for (int i = 0; i < n; ++i) {
++    auto& r = ranks[i];
++    CUDA_OK(cudaSetDevice(i));
++    cudaDeviceProp prop{};
++    CUDA_OK(cudaGetDeviceProperties(&prop, i));
++    r.uuid = prop.uuid;
++    r.comm = comms[i];
++    CUDA_OK(cudaStreamCreateWithFlags(&r.compute, cudaStreamNonBlocking));
++    CUDA_OK(cudaEventCreateWithFlags(&r.launched, cudaEventDisableTiming));
++    CUDA_OK(cudaStreamCreateWithFlags(&r.stream, cudaStreamNonBlocking));
++    CUDA_OK(cudaMalloc(&r.agSend, Capacity));
++    CUDA_OK(cudaMalloc(&r.rsRecv, Capacity));
++    CUDA_OK(cudaMalloc(&r.rows, MaxCtas * sizeof(Trace)));
++    NCCL_OK(ncclMemAlloc((void**)&r.agRecv, n * Capacity));
++    NCCL_OK(ncclMemAlloc((void**)&r.rsSend, n * Capacity));
++  }
++  NCCL_OK(ncclGroupStart());
++  for (int i = 0; i < n; ++i) {
++    auto& r = ranks[i];
++    CUDA_OK(cudaSetDevice(i));
++    NCCL_OK(ncclCommWindowRegister(comms[i], r.agRecv, n * Capacity, &r.agWindow, NCCL_WIN_COLL_SYMMETRIC));
++    NCCL_OK(ncclCommWindowRegister(comms[i], r.rsSend, n * Capacity, &r.rsWindow, NCCL_WIN_COLL_SYMMETRIC));
++  }
++  NCCL_OK(ncclGroupEnd());
++  ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
++  reqs.lsaMultimem = true;
++  reqs.lsaBarrierCount = MaxCtas + 1;
++  NCCL_OK(ncclGroupStart());
++  for (int i = 0; i < n; ++i) {
++    CUDA_OK(cudaSetDevice(i));
++    NCCL_OK(ncclDevCommCreate(comms[i], &reqs, &ranks[i].dev));
++  }
++  NCCL_OK(ncclGroupEnd());
++  FILE* out = nullptr;
++  if (csv) {
++    out = std::fopen(csv, "wx");
++    REQUIRE(out);
++    std::fputs("gpu_uuid,launch_id,rank,nranks,cta,ctas,rs_sm,ag_sm,order,rs_start,rs_end,ag_start,ag_end\n", out);
++  }
++  uint64_t id = 0;
++  for (auto order : {ncclDevPersistentRsThenAg, ncclDevPersistentAgThenRs}) {
++    if (std::strcmp(orderArg, "both") && std::strcmp(orderArg, order == ncclDevPersistentRsThenAg ? "rs-ag" : "ag-rs"))
++      continue;
++    for (int ctas : {1, 2, 4, 8}) {
++      if (ctasArg && ctas != ctasArg) continue;
++      for (auto op : {ncclSum, ncclAvg}) {
++        if (opArg && std::strcmp(opArg, op == ncclSum ? "sum" : "avg")) continue;
++        for (const auto& rs : types) {
++#ifndef NCCL_PERSISTENT_FP8
++          if (rs.bytes == 1) continue;
++#endif
++          if (rsArg && std::strcmp(rsArg, rs.name)) continue;
++          for (const auto& ag : types) {
++            if (agArg ? std::strcmp(agArg, ag.name) != 0 : ag.id != ncclBfloat16) continue;
++            for (bool trace : {false, true}) {
++              for (int shape = 0; shape < 2; ++shape) run(ranks, ag, rs, op, order, ctas, id++, trace, out);
++            }
++            std::printf("PASS %s, %d CTAs, AG=%s RS=%s %s, plain + profile, aligned + tail\n",
++                        order == ncclDevPersistentRsThenAg ? "rs-ag" : "ag-rs", ctas,
++                        ag.name, rs.name, op == ncclSum ? "sum" : "avg");
++          }
++        }
++      }
++    }
++  }
++  REQUIRE(id != 0);
++  if (out) REQUIRE(std::fclose(out) == 0);
++  NCCL_OK(ncclGroupStart());
++  for (int i = 0; i < n; ++i) {
++    CUDA_OK(cudaSetDevice(i));
++    NCCL_OK(ncclDevCommDestroy(comms[i], &ranks[i].dev));
++  }
++  NCCL_OK(ncclGroupEnd());
++  for (int i = 0; i < n; ++i) {
++    CUDA_OK(cudaSetDevice(i));
++    auto& r = ranks[i];
++    NCCL_OK(ncclCommWindowDeregister(comms[i], r.agWindow));
++    NCCL_OK(ncclCommWindowDeregister(comms[i], r.rsWindow));
++    NCCL_OK(ncclMemFree(r.agRecv));
++    NCCL_OK(ncclMemFree(r.rsSend));
++    CUDA_OK(cudaFree(r.agSend));
++    CUDA_OK(cudaFree(r.rsRecv));
++    CUDA_OK(cudaFree(r.rows));
++    CUDA_OK(cudaStreamDestroy(r.stream));
++    CUDA_OK(cudaStreamSynchronize(r.compute));
++    CUDA_OK(cudaStreamDestroy(r.compute));
++    CUDA_OK(cudaEventDestroy(r.launched));
++    NCCL_OK(ncclCommDestroy(comms[i]));
++  }
++}
+diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/phases_to_nvtxt.py b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/phases_to_nvtxt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4832e32282440ff9d8b1b253788f2d6652013128
+--- /dev/null
++++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/phases_to_nvtxt.py
+@@ -0,0 +1,160 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
++# SPDX-License-Identifier: Apache-2.0
++
++"""Convert the single-node smoke test CSV to Nsight Systems 2026.6 NVTXT ranges."""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import logging
++import sqlite3
++from collections import defaultdict, deque
++from collections.abc import Iterable
++from fractions import Fraction
++from pathlib import Path
++
++
++KERNEL = "ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC_"
++COLORS = {"rs": "0xFF187CB0", "ag": "0xFF11805C", "phase_sync": "0xFFB36B1D"}
++
++
++ClockPoints = list[tuple[int, int, float | None]]
++
++
++def clock_paths(db: sqlite3.Connection) -> dict[str, list[ClockPoints]]:
++    """Find a measured conversion chain from each GPU clock to session nanoseconds."""
++    domains = dict(db.execute("SELECT lower(timeDomainUuid), clockName FROM TIME_DOMAIN"))
++    edges: dict[str, dict[str, ClockPoints]] = defaultdict(lambda: defaultdict(list))
++    for src, dst, x, y, rate in db.execute(
++        "SELECT lower(sourceTimeDomainUuid), lower(targetTimeDomainUuid), sourceTimestamp, "
++        "targetTimestamp, rateRatio FROM TIME_SYNCHRONIZATION ORDER BY sourceTimestamp"
++    ):
++        edges[src][dst].append((x, y, rate))
++
++    paths: dict[str, list[ClockPoints]] = {}
++    for gpu, name in domains.items():
++        if name != "HwPtimer":
++            continue
++        queue: deque[tuple[str, list[ClockPoints]]] = deque([(gpu, [])])
++        seen = {gpu}
++        while queue:
++            node, path = queue.popleft()
++            if domains[node] == "SessionNs":
++                paths[gpu] = path
++                break
++            for target, points in edges.get(node, {}).items():
++                if target not in seen:
++                    seen.add(target)
++                    queue.append((target, [*path, points]))
++    return paths
++
++
++def session_time(timestamp: int, path: list[ClockPoints]) -> int:
++    """Use exact integer anchors. Avoid rounding absolute GPU nanoseconds to doubles."""
++    value = Fraction(timestamp)
++    for points in path:
++        if len(points) == 1 and points[0][2] is not None:
++            x, y, rate = points[0]
++            value = y + (value - x) * Fraction(str(rate))
++            continue
++        for (x0, y0, _), (x1, y1, _) in zip(points, points[1:]):
++            if x0 <= value <= x1 and x1 > x0 and y1 > y0:
++                value = y0 + (value - x0) * Fraction(y1 - y0, x1 - x0)
++                break
++        else:
++            raise ValueError("Timestamp outside measured clock calibration interval")
++    return round(value)
++
++
++def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], tolerance: int) -> str:
++    """Require matching launches, complete grids and locally ordered phases."""
++    paths = clock_paths(db)
++    kernels: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
++    for gpu, start, end, count in db.execute(
++        "SELECT lower(g.uuid), k.start, k.end, k.gridX FROM CUPTI_ACTIVITY_KIND_KERNEL k "
++        "JOIN TARGET_INFO_GPU g ON g.id=k.deviceId JOIN StringIds n ON n.id=k.demangledName "
++        "WHERE n.value GLOB ? ORDER BY k.start",
++        (KERNEL + "*_profile",),
++    ):
++        kernels[gpu].append((start, end, count))
++
++    events = [
++        "TimeBase = Relative",
++        "ProcessId = 100",
++        'SetFileDisplayName, "Persistent multimem"',
++        "@RangeStartEnd, Start, End, ThreadId, Color, Message",
++    ]
++    groups: dict[int, list[dict[str, str]]] = defaultdict(list)
++    for row in rows:
++        groups[int(row["launch_id"])].append(row)
++    if not groups:
++        raise ValueError("No trace rows")
++    if not kernels or set(kernels) != {row["gpu_uuid"].lower() for batch in groups.values() for row in batch}:
++        raise ValueError("Profile kernel GPUs do not match CSV")
++    named = set()
++    for index, (launch, batch) in enumerate(sorted(groups.items())):
++        first = batch[0]
++        ranks, ctas = int(first["nranks"]), int(first["ctas"])
++        order = first["order"].split("-")
++        if sorted(order) != ["ag", "rs"] or ctas not in (1, 2, 4, 8) or ranks < 1:
++            raise ValueError(f"Invalid configuration for launch {launch}")
++        ends, starts = [], []
++        seen = set()
++        rank_gpus: dict[int, str] = {}
++        busy = set()
++        for row in batch:
++            rank, cta = int(row["rank"]), int(row["cta"])
++            gpu = row["gpu_uuid"].lower()
++            if any(row[k] != first[k] for k in ("nranks", "ctas", "order")) or (rank, cta) in seen:
++                raise ValueError(f"Duplicate or inconsistent CTA data for launch {launch}")
++            if gpu not in paths or len(kernels[gpu]) != len(groups) or rank_gpus.setdefault(rank, gpu) != gpu:
++                raise ValueError(f"Unmatched calibrated GPU or profile kernel count for {gpu}")
++            sm = int(row["rs_sm"])
++            if sm < 0 or sm != int(row["ag_sm"]) or (gpu, sm) in busy:
++                raise ValueError(f"CTA moved or shared an SM in launch {launch}")
++            busy.add((gpu, sm))
++            seen.add((rank, cta))
++            times = [session_time(int(row[f"{op}_{bound}"]), paths[gpu]) for op in order for bound in ("start", "end")]
++            begin, end, count = kernels[gpu][index]
++            if times != sorted(times) or count != ctas or times[0] < begin - tolerance or times[-1] > end + tolerance:
++                raise ValueError(f"Invalid phase order or kernel bounds for launch {launch}, rank {rank}, CTA {cta}")
++            ends.append(times[1])
++            starts.append(times[2])
++            tid = 1000 + rank * 8 + cta
++            if tid not in named:
++                events.append(f'NameOsThread, 100, {tid}, "rank {rank} / CTA {cta}"')
++                named.add(tid)
++            for op, left, right in zip((order[0], "phase_sync", order[1]), times, times[1:]):
++                if right > left:
++                    events.append(
++                        f'RangeStartEnd, {left}, {right}, {tid}, {COLORS[op]}, "{op.upper()} / SM {sm} / launch {launch}"'
++                    )
++        if seen != {(r, c) for r in range(ranks) for c in range(ctas)} or len(set(rank_gpus.values())) != ranks:
++            raise ValueError(f"Incomplete rank/CTA set for launch {launch}")
++        gap = min(starts) - max(ends)
++        logging.info("Launch %d, calibrated phase gap %d ns", launch, gap)
++        if gap < -tolerance:
++            raise ValueError(f"Cross-rank phase order violation or clock error in launch {launch}")
++    return "\n".join(events) + "\n"
++
++
++def main() -> None:
++    """Write a new NVTXT file for ImportNvtxt --cmd merge."""
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("sqlite", type=Path)
++    parser.add_argument("csv", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--tolerance-ns", type=int, default=0, help="Allowed clock uncertainty, default 0 ns")
++    args = parser.parse_args()
++    if args.tolerance_ns < 0:
++        parser.error("tolerance must be non-negative")
++    logging.basicConfig(level=logging.INFO)
++    with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db, args.csv.open() as data:
++        nvtxt = convert(db, csv.DictReader(data), args.tolerance_ns)
++    with args.output.open("x") as output:
++        output.write(nvtxt)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347f06261d672fff1c912e79a216a275980..a62ed05c5b2186559cbadec1bdfe619879a5c605 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -persistent-multimem-ag-rs
+ PKG_REVISION := 1
+diff --git a/src/device/CMakeLists.txt b/src/device/CMakeLists.txt
+index a5824586a7c0f0589cc7007bdecb1ecb6a31366c..5780265a4e7ca1a84490375a521a580311c720f0 100644
+--- a/src/device/CMakeLists.txt
++++ b/src/device/CMakeLists.txt
+@@ -63,6 +63,7 @@ else()
+                 ${symmetric_files}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/common.cu
+                 ${CMAKE_CURRENT_SOURCE_DIR}/onerank.cu
++                ${CMAKE_CURRENT_SOURCE_DIR}/persistent_multimem_ag_rs.cu
+     )
+     set_target_properties(nccl_device PROPERTIES
+         CUDA_SEPARABLE_COMPILATION ON
+diff --git a/src/device/Makefile b/src/device/Makefile
+index ba07bd9176504cdfed2ce0a1eec2391bdd95bb97..fc085b6a1691fecaf0d139288968134234d4c3a1 100644
+--- a/src/device/Makefile
++++ b/src/device/Makefile
+@@ -101,7 +101,13 @@ $(OBJDIR)/gensrc/symmetric/rules.mk: $(OBJDIR)/gensrc/symmetric ;
+ -include $(OBJDIR)/gensrc/symmetric/rules.mk
+ # "gensrc/symmetric/rules.mk" populates $(LIB_OBJS_SYM_GEN)
+ 
+-SRCS = common.cu onerank.cu
++SRCS = common.cu onerank.cu persistent_multimem_ag_rs.cu
++
++# Match the stock symmetric translation units (-dw, extended lambdas).
++# SM100 builds opt in to the architecture-specific FP8 LDMC instructions here.
++PERSISTENT_GENCODE ?= $(NVCC_GENCODE)
++$(OBJDIR)/persistent_multimem_ag_rs.cu.o: persistent_multimem_ag_rs.cu $(OBJDIR)/persistent_multimem_ag_rs.cu.d
++	$(call COMPILE_SYM,$@,$<,$(PERSISTENT_GENCODE) -Xptxas -v)
+ 
+ # GIN symbol flow (how ncclGin_BackendMask<...> reaches the test):
+ #   - common.cu uses ncclGin and is built with the default rule below (no -G).
+diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..7084b7b21a7b7bee0e7b606e495650c21a619ef5
+--- /dev/null
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -0,0 +1,226 @@
++/*************************************************************************
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ *************************************************************************/
++
++#include "sym_kernels.h"
++#include "checks.h"
++#include "symmetric/all_gather.cuh"
++#include "symmetric/reduce_scatter.cuh"
++#include <cooperative_groups.h>
++#include <cstddef>
++
++namespace {
++constexpr int Threads = 256;
++constexpr int MaxCtas = 8;
++
++// Fixed storage for one full-width work item. nMaxChannels is the capacity,
++// not the number of participating CTAs. There are no stock plugin counters.
++struct Phase {
++  ncclSymkDevWorkArgs args;
++  alignas(16) ncclSymkChannelWorkRange ranges[MaxCtas];
++  ncclSymkDevWork work;
++};
++static_assert(offsetof(Phase, ranges) == sizeof(ncclSymkDevWorkArgs), "unexpected range layout");
++static_assert(sizeof(Phase) == ncclSymkDevWorkArgs::calcArgsSize(MaxCtas, 1), "unexpected work layout");
++
++struct Pair {
++  Phase rs, ag;
++  ncclDevPersistentAgRsOrder_t order;
++  uint64_t id;
++  ncclDevPersistentAgRsTrace_t* trace;
++};
++static_assert(sizeof(Pair) <= 4096, "keep both descriptions in one kernel argument packet");
++
++void initPhase(Phase& phase, const ncclDevComm_t& dev, int ctas) {
++  phase.args.kcomm.devComm = dev;
++  phase.args.nMaxChannels = MaxCtas;
++  phase.work.nChannels = ctas;
++  // Inclusive end fractions, as expected by getWorkRangeFused. All channels
++  // own a share of work 0, and the last channel ends at fraction 0xffff.
++  for (int i = 0; i < ctas; ++i) phase.ranges[i].fracHi = ((i + 1) * 65536 / ctas) - 1;
++}
++
++#if __CUDA_ARCH__ >= 900
++__device__ __forceinline__ unsigned int smId() {
++  unsigned int sm;
++  asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
++  return sm;
++}
++
++__device__ __forceinline__ uint64_t stamp() {
++  uint64_t timestamp;
++  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(timestamp) :: "memory");
++  return timestamp;
++}
++
++// The grid is exactly one hardware cluster. Before any CTA enters the next
++// native function, every CTA on every LSA rank must have left the first one.
++// Use a separate barrier slot: the native functions own [0, gridDim.x).
++__device__ __forceinline__ void phaseBoundary(const ncclDevComm_t& dev) {
++  auto cluster = cooperative_groups::this_cluster();
++  cluster.sync();
++  if (blockIdx.x == 0) {
++    ncclLsaBarrierSession<ncclCoopCta> allRanks(ncclCoopCta(), dev, ncclTeamTagLsa(), gridDim.x, true);
++    allRanks.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
++  }
++  cluster.sync();
++}
++
++template <bool Trace, template <typename> typename Red, typename T>
++__device__ __forceinline__ void runPair(const Pair& pair) {
++  const bool rsFirst = pair.order == ncclDevPersistentRsThenAg;
++  // A uniform decision. Both iterations use every thread in the very same CTAs.
++  ncclDevPersistentAgRsTrace_t row;
++  NVCC_PRAGMA_UNROLL_AUTO
++  for (int phase = 0; phase < 2; ++phase) {
++    const bool rs = (phase == 0) == rsFirst;
++    if (Trace && threadIdx.x == 0) {
++      if (rs) {
++        row.rsSm = smId();
++        row.rsStart = stamp();
++      } else {
++        row.agSm = smId();
++        row.agStart = stamp();
++      }
++    }
++    if (rs) {
++      ncclSymkRun_ReduceScatter_LDMC<false, Red, T>(&pair.rs.args);
++    } else {
++      // STMA is the public pair name. The actual AG uses stock non-TMA STMC.
++      ncclSymkRun_AllGather_STMC<false>(&pair.ag.args);
++    }
++    if (Trace && threadIdx.x == 0) {
++      if (rs) row.rsEnd = stamp();
++      else row.agEnd = stamp();
++    }
++    if (phase == 0) phaseBoundary(pair.rs.args.kcomm.devComm);
++  }
++  if (Trace && threadIdx.x == 0) {
++    row.launchId = pair.id;
++    row.rank = pair.rs.args.kcomm.devComm.rank;
++    row.cta = blockIdx.x;
++    pair.trace[blockIdx.x] = row;
++  }
++}
++#endif
++} // namespace
++
++#define PAIR_NAME(op, ty) ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC_##op##_##ty
++#define PROFILE_NAME(op, ty) ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC_##op##_##ty##_profile
++#if __CUDA_ARCH__ >= 900
++#define RUN_PAIR(trace, red, type) runPair<trace, red, type>(pair)
++#else
++#define RUN_PAIR(trace, red, type) ((void)0)
++#endif
++#define DEFINE_PAIR(op, ty, red, type)                                                                      \
++  extern "C" __global__ __launch_bounds__(Threads, 1) void PAIR_NAME(op, ty)(NCCL_GRID_CONSTANT const Pair pair) { \
++    RUN_PAIR(false, red, type);                                                                             \
++  }                                                                                                        \
++  extern "C" __global__ __launch_bounds__(Threads, 1) void PROFILE_NAME(op, ty)(NCCL_GRID_CONSTANT const Pair pair) { \
++    RUN_PAIR(true, red, type);                                                                              \
++  }
++#define DEFINE_TYPE(ty, type) DEFINE_PAIR(sum, ty, FuncSum, type) DEFINE_PAIR(avg, ty, FuncSumPostDiv, type)
++DEFINE_TYPE(bf16, __nv_bfloat16)
++DEFINE_TYPE(f16, half)
++DEFINE_TYPE(f32, float)
++#ifdef NCCL_PERSISTENT_FP8
++DEFINE_TYPE(f8e4m3, __nv_fp8_e4m3)
++DEFINE_TYPE(f8e5m2, __nv_fp8_e5m2)
++#endif
++#undef DEFINE_TYPE
++#undef DEFINE_PAIR
++#undef RUN_PAIR
++
++namespace {
++const void* selectKernel(const ncclDevPersistentAgRsConfig_t& cfg) {
++#define PICK(op, ty) (cfg.trace ? (const void*)PROFILE_NAME(op, ty) : (const void*)PAIR_NAME(op, ty))
++#define SELECT(ty) (cfg.op == ncclSum ? PICK(sum, ty) : PICK(avg, ty))
++  switch (cfg.rsType) {
++  case ncclBfloat16: return SELECT(bf16);
++  case ncclFloat16: return SELECT(f16);
++  case ncclFloat32: return SELECT(f32);
++#ifdef NCCL_PERSISTENT_FP8
++  case ncclFloat8e4m3: return SELECT(f8e4m3);
++  case ncclFloat8e5m2: return SELECT(f8e5m2);
++#endif
++  default: return nullptr;
++  }
++#undef SELECT
++#undef PICK
++}
++} // namespace
++#undef PROFILE_NAME
++#undef PAIR_NAME
++
++ncclResult_t ncclLaunchPersistentAgRs(const ncclDevComm_t* dev, const ncclDevPersistentAgRsConfig_t* cfg,
++                                      size_t agBytes, uint64_t scalar, cudaStream_t stream, bool checkOnly) {
++  const void* kernel = selectKernel(*cfg);
++  if (!kernel || cfg->ctas > MaxCtas) return ncclInvalidUsage;
++
++  int device, supportsCluster, smBytes, blockBytes, reserved;
++  CUDACHECK(cudaGetDevice(&device));
++  CUDACHECK(cudaDeviceGetAttribute(&supportsCluster, cudaDevAttrClusterLaunch, device));
++  if (!supportsCluster) return ncclInvalidUsage;
++  CUDACHECK(cudaDeviceGetAttribute(&smBytes, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
++  CUDACHECK(cudaDeviceGetAttribute(&blockBytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
++  CUDACHECK(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
++  cudaFuncAttributes attr{};
++  CUDACHECK(cudaFuncGetAttributes(&attr, kernel));
++  if (attr.binaryVersion < 90 || reserved <= 0 || blockBytes + reserved != smBytes ||
++      attr.sharedSizeBytes > (size_t)blockBytes)
++    return ncclInvalidUsage;
++
++  // Leave no room for a second CTA, including a GEMM CTA with zero user smem.
++  const int dynamicBytes = blockBytes - (int)attr.sharedSizeBytes;
++  if (attr.maxDynamicSharedSizeBytes < dynamicBytes) {
++    CUDACHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamicBytes));
++  }
++  cudaLaunchAttribute attributes[2]{};
++  auto& cluster = attributes[0];
++  cluster.id = cudaLaunchAttributeClusterDimension;
++  cluster.val.clusterDim.x = cfg->ctas;
++  cluster.val.clusterDim.y = cluster.val.clusterDim.z = 1;
++  cudaLaunchConfig_t launch{};
++  launch.gridDim = dim3(cfg->ctas);
++  launch.blockDim = dim3(Threads);
++  launch.dynamicSmemBytes = dynamicBytes;
++  launch.stream = stream;
++  launch.attrs = attributes;
++  launch.numAttrs = 1;
++
++  int maxSize, active;
++  CUDACHECK(cudaOccupancyMaxPotentialClusterSize(&maxSize, kernel, &launch));
++  if (cfg->ctas > maxSize) return ncclInvalidUsage;
++  CUDACHECK(cudaOccupancyMaxActiveClusters(&active, kernel, &launch));
++  if (active < 1) return ncclInvalidUsage;
++  if (cfg->launchCompletionEvent) {
++    // This records grid launch, not completion of either communication phase.
++    int driver;
++    CUDACHECK(cudaDriverGetVersion(&driver));
++    if (driver < 12030) return ncclInvalidUsage;
++    attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
++    attributes[1].val.launchCompletionEvent.event = cfg->launchCompletionEvent;
++    launch.numAttrs = 2;
++  }
++  if (checkOnly) return ncclSuccess;
++
++  Pair pair{};
++  initPhase(pair.rs, *dev, cfg->ctas);
++  initPhase(pair.ag, *dev, cfg->ctas);
++  pair.rs.work.nElts = cfg->rsCount;
++  pair.rs.work.redOpArg = scalar;
++  pair.rs.work.inputWin = cfg->rsSend;
++  pair.rs.work.inputOff = cfg->rsOffset;
++  pair.rs.work.outputOff = (size_t)cfg->rsRecv;
++  pair.ag.work.nElts = agBytes; // STMC's unit is one byte
++  pair.ag.work.inputOff = (size_t)cfg->agSend;
++  pair.ag.work.outputWin = cfg->agRecv;
++  pair.ag.work.outputOff = cfg->agOffset;
++  pair.order = cfg->order;
++  pair.id = cfg->launchId;
++  pair.trace = cfg->trace;
++  void* args[] = {&pair};
++  CUDACHECK(cudaLaunchKernelExC(&launch, kernel, args));
++  return ncclSuccess;
++}
+diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
+index 1392971b077802b50133d6df7d87cd0a01064889..4711118d65f8d13d60f3da829bde97d1d3d9ffe8 100644
+--- a/src/enqueue/enqueue.cc
++++ b/src/enqueue/enqueue.cc
+@@ -6,6 +6,7 @@
+  *************************************************************************/
+ 
+ #include "enqueue.h"
++#include "../dev_runtime_internal.h"
+ #include "argcheck.h"
+ #include "coll_net.h"
+ #include "gdrwrap.h"
+@@ -2635,6 +2636,136 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+   return ncclSuccess;
+ }
+ 
++// Standalone experimental entry. Keep the normal collective planner and symbol table untouched.
++ncclResult_t ncclLaunchPersistentAgRs(const ncclDevComm_t* dev, const ncclDevPersistentAgRsConfig_t* config,
++                                      size_t agBytes, uint64_t scalar, cudaStream_t stream, bool checkOnly);
++
++static bool persistentWindowFits(ncclDevrWindow* win, size_t offset, size_t bytes) {
++  if (!(win->winFlags & NCCL_WIN_COLL_SYMMETRIC) || !ncclDevrWinRegEnabled(win->winFlags, ncclDevrRegisterLsa) ||
++      ncclDevrWindowHasSysmemSegment(win) || offset > win->size || bytes > win->size - offset)
++    return false;
++  size_t start = ncclDevrGetWinOffset(win);
++  size_t limit = win->memory->lsaMinSize;
++  return start <= limit && offset <= limit - start && bytes <= limit - start - offset;
++}
++
++static ncclResult_t persistentAgRs(const ncclDevComm_t* dev, const ncclDevPersistentAgRsConfig_t* cfg,
++                                   cudaStream_t stream, bool checkOnly) {
++  if (!cfg || !dev || dev->magic != NCCL_API_MAGIC || dev->version != NCCL_VERSION_CODE ||
++      !cfg->rsSend || !cfg->rsRecv || !cfg->agSend || !cfg->agRecv || !cfg->agCount || !cfg->rsCount ||
++      (cfg->ctas != 1 && cfg->ctas != 2 && cfg->ctas != 4 && cfg->ctas != 8) ||
++      (cfg->order != ncclDevPersistentRsThenAg && cfg->order != ncclDevPersistentAgThenRs) ||
++      (cfg->op != ncclSum && cfg->op != ncclAvg) || dev->lsaBarrier.nBarriers < cfg->ctas + 1 ||
++      (cfg->trace ? cfg->traceCount < (size_t)cfg->ctas : cfg->traceCount != 0))
++    return ncclInvalidArgument;
++
++  ncclComm_t comm, other;
++  ncclDevrWindow *rs, *ag;
++  NCCLCHECK(findCommAndHostWindowFromDeviceWindow(cfg->rsSend, &comm, &rs));
++  NCCLCHECK(findCommAndHostWindowFromDeviceWindow(cfg->agRecv, &other, &ag));
++  int ordinal;
++  CUDACHECK(cudaGetDevice(&ordinal));
++  if (comm != other || comm->cudaDev != ordinal || comm->rank != dev->rank || comm->nRanks != dev->nRanks)
++    return ncclInvalidArgument;
++  if (!comm->nvlsSupport || comm->minCompCap < 90 || !dev->lsaMultimem.mcBasePtr || dev->lsaSize != dev->nRanks)
++    return ncclInvalidUsage;
++  const ncclTeam_t lsa = ncclTeamLsa(comm);
++  const ncclDevrTeam* team = comm->devrState.teamHead;
++  while (team && (team->team.rank != lsa.rank || team->team.nRanks != lsa.nRanks || team->team.stride != lsa.stride))
++    team = team->next;
++  if (!team || team->mcBasePtr != dev->lsaMultimem.mcBasePtr) return ncclInvalidArgument;
++
++  const int a = ncclTypeSize(cfg->agType), r = ncclTypeSize(cfg->rsType);
++  const size_t ranks = dev->nRanks;
++  if (a <= 0 || r <= 0 || cfg->agCount > SIZE_MAX / a / ranks || cfg->rsCount > SIZE_MAX / r / ranks)
++    return ncclInvalidArgument;
++  switch (cfg->rsType) {
++  case ncclFloat16: case ncclBfloat16: case ncclFloat32: break;
++  case ncclFloat8e4m3: case ncclFloat8e5m2:
++    if (comm->minCompCap < 100) return ncclInvalidUsage;
++    break;
++  default: return ncclInvalidArgument;
++  }
++  const size_t agBytes = cfg->agCount * a, rsBytes = cfg->rsCount * r;
++  // Match the symmetric scheduler's addressing limit and use complete
++  // aligned 32-bit words even for packed low-precision tails.
++  if (agBytes * ranks >= (1ull << 36) || rsBytes * ranks >= (1ull << 36) ||
++      (agBytes | rsBytes | cfg->agOffset | cfg->rsOffset) % 4 ||
++      !persistentWindowFits(ag, cfg->agOffset, ranks * agBytes) ||
++      !persistentWindowFits(rs, cfg->rsOffset, ranks * rsBytes)) return ncclInvalidArgument;
++
++  struct Region { uintptr_t addr; size_t bytes; };
++  const Region regions[] = {
++    {(uintptr_t)cfg->agSend, agBytes}, {(uintptr_t)ag->userPtr + cfg->agOffset, ranks * agBytes},
++    {(uintptr_t)rs->userPtr + cfg->rsOffset, ranks * rsBytes}, {(uintptr_t)cfg->rsRecv, rsBytes},
++    {(uintptr_t)cfg->trace, cfg->trace ? cfg->ctas * sizeof(*cfg->trace) : 0}
++  };
++  if ((uintptr_t)cfg->trace % alignof(ncclDevPersistentAgRsTrace_t)) return ncclInvalidArgument;
++  for (int i = 0; i < (cfg->trace ? 5 : 4); ++i) {
++    const Region x = regions[i];
++    if (x.addr % 4 || x.bytes > UINTPTR_MAX - x.addr) return ncclInvalidArgument;
++    for (int j = 0; j < i; ++j) {
++      const Region y = regions[j];
++      if (x.addr < y.addr + y.bytes && y.addr < x.addr + x.bytes) return ncclInvalidArgument;
++    }
++  }
++  // LDMC uses the original scalar packed at the input precision even for Avg.
++  ncclDevRedOpFull red = {};
++  NCCLCHECK(hostToDevRedOp(&red, cfg->op, cfg->rsType, comm));
++  return ncclLaunchPersistentAgRs(dev, cfg, agBytes, red.scalarArg, stream, checkOnly);
++}
++
++NCCL_API(ncclResult_t, ncclDevPersistentAllGatherReduceScatterCheck, const ncclDevComm_t* dev,
++         const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream);
++ncclResult_t ncclDevPersistentAllGatherReduceScatterCheck(const ncclDevComm_t* dev,
++    const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream) {
++  return persistentAgRs(dev, config, stream, true);
++}
++
++NCCL_API(ncclResult_t, ncclDevPersistentAllGatherReduceScatter, const ncclDevComm_t* dev,
++         const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream);
++ncclResult_t ncclDevPersistentAllGatherReduceScatter(const ncclDevComm_t* dev,
++    const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream) {
++  return persistentAgRs(dev, config, stream, false);
++}
++
++NCCL_API(ncclResult_t, ncclPersistentReduceScatterAllGather,
++         const void* rsSend, void* rsRecv, size_t rsCount, ncclDataType_t rsType, ncclRedOp_t op,
++         const void* agSend, void* agRecv, size_t agCount, ncclDataType_t agType, int ctas,
++         ncclComm_t comm, cudaStream_t stream, cudaEvent_t launchCompletionEvent);
++ncclResult_t ncclPersistentReduceScatterAllGather(
++    const void* rsSend, void* rsRecv, size_t rsCount, ncclDataType_t rsType, ncclRedOp_t op,
++    const void* agSend, void* agRecv, size_t agCount, ncclDataType_t agType, int ctas,
++    ncclComm_t comm, cudaStream_t stream, cudaEvent_t launchCompletionEvent) {
++  if (!comm || !rsSend || !agRecv) return ncclInvalidArgument;
++  // ncclCommWindowRegister initializes the symmetric state. Do not register
++  // suballocations or create/destroy device communicators in a training hook.
++  if (!comm->symkState.initialized || !comm->symkState.hasLsaMultimem) return ncclInvalidUsage;
++  ncclDevrWindow *rs, *ag;
++  NCCLCHECK(ncclDevrFindWindow(comm, rsSend, &rs));
++  NCCLCHECK(ncclDevrFindWindow(comm, agRecv, &ag));
++  if (!rs || !ag) {
++    WARN("Persistent RS/AG needs registered symmetric RS input and AG output on the same communicator");
++    return ncclInvalidUsage;
++  }
++  ncclDevPersistentAgRsConfig_t cfg{};
++  cfg.order = ncclDevPersistentRsThenAg;
++  cfg.rsSend = rs->vidmem;
++  cfg.rsOffset = (uintptr_t)rsSend - (uintptr_t)rs->userPtr;
++  cfg.rsRecv = rsRecv;
++  cfg.rsCount = rsCount;
++  cfg.rsType = rsType;
++  cfg.op = op;
++  cfg.agSend = agSend;
++  cfg.agRecv = ag->vidmem;
++  cfg.agOffset = (uintptr_t)agRecv - (uintptr_t)ag->userPtr;
++  cfg.agCount = agCount;
++  cfg.agType = agType;
++  cfg.ctas = ctas;
++  cfg.launchCompletionEvent = launchCompletionEvent;
++  return persistentAgRs(&comm->symkState.kcomm.devComm, &cfg, stream, false);
++}
++
+ ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
+   struct ncclKernelPlanner* planner = &comm->planner;
+   if (info->stream != planner->streamRecent || planner->streams == nullptr) {
+diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
+index 12cb0491ca873503b5aed78c193fecafd53f2127..e2ba8f4bf2340f3a1307b85e0b9183c8dd03978b 100644
+--- a/src/include/nccl_device/host.h
++++ b/src/include/nccl_device/host.h
+@@ -152,6 +152,59 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
+                                              ncclDevComm_t* outDevComm);
+ NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
+ 
++// Experimental, single-LSA-team persistent multimem pair. One launch owns the
++// first ctas+1 LSA barrier slots until it completes. Do not overlap uses of them.
++typedef enum {
++  ncclDevPersistentRsThenAg = 0,
++  ncclDevPersistentAgThenRs = 1
++} ncclDevPersistentAgRsOrder_t;
++
++// One row per CTA, timestamped by warp 0 lane 0 using the GPU global timer.
++// Start precedes the native opening barrier. End follows the closing barrier.
++typedef struct {
++  uint64_t launchId, rsStart, rsEnd, agStart, agEnd;
++  int rank, cta, rsSm, agSm;
++} ncclDevPersistentAgRsTrace_t;
++
++typedef struct {
++  const void* agSend;
++  ncclWindow_t agRecv; // symmetric output window, nRanks * agCount elements
++  size_t agOffset;     // bytes
++  size_t agCount;      // elements contributed by this rank
++  ncclDataType_t agType;
++  ncclWindow_t rsSend; // symmetric input window, nRanks * rsCount elements
++  size_t rsOffset;     // bytes
++  void* rsRecv;
++  size_t rsCount;      // elements received by this rank
++  ncclDataType_t rsType;
++  ncclRedOp_t op;      // ncclSum or ncclAvg
++  ncclDevPersistentAgRsOrder_t order; // zero-initialized configs run RS then AG
++  int ctas;            // one cluster, same number for both phases
++  uint64_t launchId;
++  ncclDevPersistentAgRsTrace_t* trace; // optional device buffer, distinct per in-flight launch
++  size_t traceCount;                  // capacity in rows, 0 when tracing is off
++  cudaEvent_t launchCompletionEvent;  // optional, create with cudaEventDisableTiming
++} ncclDevPersistentAgRsConfig_t;
++
++// Register symmetric windows and create a device communicator on the same
++// communicator with lsaMultimem and at least ctas+1 LSA barriers. Buffers must
++// be disjoint. Check locally, then agree across ranks on success, configuration
++// (order, types, op, counts, offsets, CTAs) and launch order before submitting.
++// The launch is stream-ordered, outside ncclGroupStart/End. Retain resources
++// through completion. This is a pair of independent operations, not AllReduce.
++NCCL_EXTERN_C ncclResult_t ncclDevPersistentAllGatherReduceScatterCheck(
++  const ncclDevComm_t* devComm, const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream);
++NCCL_EXTERN_C ncclResult_t ncclDevPersistentAllGatherReduceScatter(
++  const ncclDevComm_t* devComm, const ncclDevPersistentAgRsConfig_t* config, cudaStream_t stream);
++
++// FSDP variant for already registered NCCL user buffers. Borrow this communicator's
++// symmetric resources. Serialize all uses of them and retain the windows through
++// completion. RS and AG are independent and always issued in that order.
++NCCL_EXTERN_C ncclResult_t ncclPersistentReduceScatterAllGather(
++  const void* rsSend, void* rsRecv, size_t rsCount, ncclDataType_t rsType, ncclRedOp_t op,
++  const void* agSend, void* agRecv, size_t agCount, ncclDataType_t agType, int ctas,
++  ncclComm_t comm, cudaStream_t stream, cudaEvent_t launchCompletionEvent);
++
+ ////////////////////////////////////////////////////////////////////////////////
+ // Window API:
+ 

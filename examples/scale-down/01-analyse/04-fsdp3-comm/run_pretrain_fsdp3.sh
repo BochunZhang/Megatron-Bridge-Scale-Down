@@ -48,6 +48,8 @@ SEPARATE_RS=false
 TP_COMM_OVERLAP=false
 SYMMETRIC=false
 SYMMETRIC_KERNEL_FLAG=""
+PERSISTENT_RS_AG=false
+LAUNCH_COMM_FIRST=false
 OFFLOAD=""
 CPU_GRAD_ACCUMULATION=false
 CPU_OPTIMIZER=false
@@ -111,6 +113,8 @@ Options:
                                  Names get "-symm"
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
+  --persistent                   Use the NCCL persistent RS then AG kernel for FSDP3 backward prefetch
+  --launch-comm-first            Wait on FSDP3 NCCL grid launch before compute (NCCL 2.32+, CUDA 12.3+)
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
                                  AllGather and LDMC ReduceScatter, with Ring fallback
   --tp N                         Tensor parallel size; N > 1 turns on sequence
@@ -240,6 +244,8 @@ while [[ $# -gt 0 ]]; do
         --overlap) OVERLAP=true; shift;;
         --separate-rs) SEPARATE_RS=true; shift;;
         --symmetric) SYMMETRIC=true; shift;;
+        --persistent) PERSISTENT_RS_AG=true; shift;;
+        --launch-comm-first|--fsdp3-launch-comm-first) LAUNCH_COMM_FIRST=true; shift;;
         --symmetric-ldst|--multimem) SYMMETRIC_KERNEL_FLAG="$1"; shift;;
         --cpu-grad-accumulation) CPU_GRAD_ACCUMULATION=true; shift;;
         --cpu-optimizer) CPU_OPTIMIZER=true; shift;;
@@ -771,6 +777,25 @@ fi
 # MCore draws N(0,1) router logits per rank and keeps the router GEMM, top-k, dispatch
 # and expert compute; only the expert choice of each token becomes uniform random.
 [[ "${FORCE_BALANCE}" == true ]] && OVERRIDES+=("model.moe_router_force_load_balancing=true")
+if [[ "$PERSISTENT_RS_AG" == true || "$LAUNCH_COMM_FIRST" == true ]]; then
+    if [[ "$FSDP_LEVEL" != 3 || "$CUDA_GRAPH" != off || -n "$OFFLOAD" ]]; then
+        echo "Native FSDP3 communication requires --fsdp 3 --cuda-graph off and GPU-resident buffers" >&2
+        exit 2
+    fi
+    if [[ -z "${MEGATRON_LM_DIR:-}" && -d "$REPO_ROOT/../megatron-lm/megatron/core" ]]; then
+        MEGATRON_LM_DIR="$REPO_ROOT/../megatron-lm"
+    fi
+fi
+if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    if [[ "$SYMMETRIC_KERNEL_FLAG" != --multimem || "$OVERLAP" == true || "$SEPARATE_RS" == true ]]; then
+        echo "--persistent requires --symmetric --multimem with a shared AG/RS group" >&2
+        exit 2
+    fi
+    OVERRIDES+=("ddp.fsdp3_persistent_kernel_rs_ag=true")
+fi
+if [[ "$LAUNCH_COMM_FIRST" == true ]]; then
+    OVERRIDES+=("ddp.fsdp3_launch_comm_first=true")
+fi
 if (( ${#EXTRA_OVERRIDES[@]} > 0 )); then
     OVERRIDES+=("${EXTRA_OVERRIDES[@]}")
 fi
@@ -833,6 +858,23 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
     COMMAND+=("${NUMA_WRAPPER[@]}")
 fi
 WORKER_ENV=()
+if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    persistent_lib="${FSDP3_PERSISTENT_NCCL_LIB:-}"
+    if [[ -z "$persistent_lib" ]]; then
+        inventory="$(bash "$REPO_ROOT/scripts/scale-down/common/nvidia_gpu_info.sh")"
+        case "$inventory" in
+            *GB200*|*B200*) build=build ;;
+            *H800*|*H100*|*H20*) build=build-sm_90 ;;
+            *) echo "Set FSDP3_PERSISTENT_NCCL_LIB for this GPU" >&2; exit 2 ;;
+        esac
+        persistent_lib="$REPO_ROOT/nccl/nccl-2.32.3-persistent-multimem-ag-rs/$build/lib/libnccl.so.2"
+    fi
+    if [[ "$DRY_RUN" != true && ! -f "$persistent_lib" ]]; then
+        echo "Missing $persistent_lib. Run install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh first." >&2
+        exit 2
+    fi
+    WORKER_ENV+=("LD_PRELOAD=$persistent_lib${LD_PRELOAD:+:$LD_PRELOAD}")
+fi
 for setting in NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN; do
     [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
 done

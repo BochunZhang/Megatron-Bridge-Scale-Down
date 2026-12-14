@@ -7,12 +7,16 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../../../.." && pwd)"
 precision=fp8-linear-fp8-dpa
 dry_run=false
+persistent=false
+launch_first=false
 while (( $# )); do
     case "$1" in
         --bf16) precision=bf16;;
+        --persistent) persistent=true;;
+        --launch-comm-first|--fsdp3-launch-comm-first) launch_first=true;;
         --dry-run) dry_run=true;;
-        -h|--help) printf 'Usage: %s [--bf16] [--dry-run]\n' "${0##*/}"; exit 0;;
-        *) printf 'Usage: %s [--bf16] [--dry-run]\n' "${0##*/}" >&2; exit 2;;
+        -h|--help) printf 'Usage: %s [--bf16] [--persistent] [--launch-comm-first] [--dry-run]\n' "${0##*/}"; exit 0;;
+        *) printf 'Usage: %s [--bf16] [--persistent] [--launch-comm-first] [--dry-run]\n' "${0##*/}" >&2; exit 2;;
     esac
     shift
 done
@@ -45,8 +49,18 @@ fi
 fsdp=(
     --fsdp 3 --symmetric --multimem --grad-comm-dtype bf16
     --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'
-    --override ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true
 )
+comm_tag=""
+if [[ "$persistent" == true ]]; then
+    fsdp+=(--persistent)
+    comm_tag="-persistent"
+else
+    fsdp+=(--override ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true)
+fi
+if [[ "$launch_first" == true ]]; then
+    fsdp+=(--launch-comm-first)
+    comm_tag+="-comm-first"
+fi
 
 failed=0
 run_case() {
@@ -62,6 +76,6 @@ run_case() {
 # The distributed optimizer gathers updated DDP parameters synchronously in step().
 run_case 01-ddp-tp-overlap-optimizer-ag --fsdp ddp --tp-comm-overlap \
     --override mixed_precision.grad_reduce_in_fp32=false --override ddp.grad_reduce_in_fp32=false
-run_case 02-fsdp3-tp "${fsdp[@]}" --override comm_overlap.tp_comm_overlap=false
-run_case 03-fsdp3-tp-overlap "${fsdp[@]}" --tp-comm-overlap
+run_case "02-fsdp3-tp${comm_tag}" "${fsdp[@]}" --override comm_overlap.tp_comm_overlap=false
+run_case "03-fsdp3-tp-overlap${comm_tag}" "${fsdp[@]}" --tp-comm-overlap
 exit "${failed}"

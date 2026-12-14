@@ -23,9 +23,13 @@ bash examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/02_tp_with_f
 
 可设置 `RESULTS_ROOT` 指定产物根目录，也可传 `--dry-run` 展开命令。三组顺序运行，分别保存 `command.txt`、`config.yaml`、`train.log` 和原始 `.nsys-rep`。任一组失败时，作业仍尝试其余组，并在结束时返回失败。
 
+## 持久通信对照
+
+`--persistent` 只切换后两组 FSDP-3 case，默认 RS → AG。首轮完成对称注册后，上一层 RS 与下一层预取 AG 共享一次 launch，再执行梯度累加。`--launch-comm-first` 单独控制计算流等待启动事件。两个参数可以组合。需要更新 Megatron-LM 和 NCCL 补丁，见[安装与运行说明](../../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md)。
+
 ## 验收
 
 - 三组均完成 10 步、loss 有限，并且各自生成非空 `.nsys-rep`。检查配置中的 TP/DP/SP 和 TP overlap 开关。
-- Case 1 核对 DP 参数 AG 位于 `optimizer_step` 的 NVTX 范围内。Case 2 和 3 按 rank 查证 `AllGather_STMC` 和 `ReduceScatter_LDMC`，并区分 DP collectives 与 TP 通信。
+- Case 1 核对 DP 参数 AG 位于 `optimizer_step` 的 NVTX 范围内。Case 2 和 3 默认按 rank 查证 `AllGather_STMC` 和 `ReduceScatter_LDMC`。使用 `--persistent` 时还应在稳定反向阶段看到 `ncclSymkDevKernel_Persistent_AllGather_STMA_ReduceScatter_LDMC_sum_bf16`，并区分未配对的 DP collectives 与 TP 通信。
 - BF16 对照核对 Linear 和 DPA 的计算精度、参数 AG 的 BF16 dtype，以及 RS 的 BF16 SUM kernel。
 - 比较 case 2 和 3 的 TP 通信与 GEMM 重叠、DP AG/RS 与 TP 通信重叠，以及迭代时间。
