@@ -16,7 +16,12 @@ nsys_dir=$(cd "$(dirname "$nsys")" && pwd)
 db=$(mktemp -d "${TMPDIR:-/tmp}/multimem-export.XXXXXXXX")
 trap 'rm -f "$db/tasks.sqlite"; rmdir "$db" || true' EXIT
 "$nsys" export --type sqlite --output "$db/tasks.sqlite" "$report"
-uv run --no-sync python "$script_dir/multimem_to_nvtxt.py" "$db/tasks.sqlite" "$directory/tasks.nvtxt" "${traces[@]}"
+launch_json="$(dirname "$report")/launch.json"
+args=("$db/tasks.sqlite" "$directory/tasks.nvtxt" "${traces[@]}")
+if [[ -f "$launch_json" ]]; then
+    args+=(--launch-json "$launch_json")
+fi
+uv run --no-sync python "$script_dir/multimem_to_nvtxt.py" "${args[@]}"
 for tool in "${IMPORT_NVTXT:-}" "$nsys_dir/ImportNvtxt" "$nsys_dir"/../host-*/ImportNvtxt "$(command -v ImportNvtxt || true)"; do
     if [[ -x "$tool" && -f "$tool" ]]; then
         "$tool" --cmd merge -i "$report" -n "$directory/tasks.nvtxt" -o "$directory/tasks.nsys-rep"

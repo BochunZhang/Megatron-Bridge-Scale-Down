@@ -54,12 +54,14 @@ bash "$cases/02_tp_with_fsdp3.sh" --persistent --launch-comm-first --bf16
 
 每个 CTA 的线程 0 在执行 device 函数前后读取 `%globaltimer`。时间覆盖该函数内部同步，额外的跨任务同步不算入任务。Bridge 的 nsys 入口自动为采集区间写 `multimem/rank-*.csv`，按 GPU UUID 通过 `TIME_DOMAIN` 和 `TIME_SYNCHRONIZATION` 校准到报告时钟。每个 grid 匹配同一 GPU 上的启动次序，严格核对 CTA、序号、先后关系和 kernel 边界。保留原始报告，生成 `multimem/tasks.nvtxt`。装有 ImportNvtxt 时自动生成 `multimem/tasks.nsys-rep`，在 Persistent multimem tasks 下按 rank/CTA 查看。NVTXT 标签使用原生 device 函数名，精度、操作、层号等见 CSV。
 
-也可从**同一次**采集手动重建。使用新文件名，不能跨 GPU 直接比较原始计数值。
+训练报告旁有 `launch.json` 时，标注脚本会按每个 AG 任务的精度着色。搜索绿色的 `FP8 AllGather` 或橙色的 `BF16 AllGather` 即可定位，标签保留原生函数名。蓝色 RS 保持原标记。对 `fp8-linear-fp8-dpa` 配方的 FSDP 参数 AG，`dtype=1` 是 FP8 权重的字节存储，`dtype=9` 是 BF16。其他配方的字节存储不会自动标为 FP8。各任务的 CTA 和时间区间保持不变。
+
+也可从**同一次**采集手动重建。使用新文件名，不能跨 GPU 直接比较原始计数值。省略 `--launch-json` 可保留原来的纯函数名标注。
 
 ```bash
 nsys export --type sqlite --output run.sqlite run.nsys-rep
-uv run --no-sync python install/multimem_to_nvtxt.py run.sqlite run.nvtxt multimem/rank-*.csv
+uv run --no-sync python install/multimem_to_nvtxt.py run.sqlite run.nvtxt multimem/rank-*.csv --launch-json launch.json
 ImportNvtxt --cmd merge -i run.nsys-rep -n run.nvtxt -o marked.nsys-rep
 ```
 
-测试程序使用相同字段，最后一个参数可换成同次采集的 `smoke.csv`。工具依据 Nsight Systems 2026.6.1 的实验性校准表，缺失或异常时直接报错。
+冒烟测试使用同次采集的 `smoke.csv` 代替 `multimem/rank-*.csv`，并省略 `--launch-json`。工具依据 Nsight Systems 2026.6.1 的实验性校准表，缺失或异常时直接报错。

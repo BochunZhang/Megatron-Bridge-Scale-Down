@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import sqlite3
 from collections import defaultdict, deque
@@ -16,7 +17,13 @@ from pathlib import Path
 
 
 KERNEL = "ncclSymkDevKernel_Persistent_Multimem_Kernel"
-COLORS = {"ncclSymkRun_ReduceScatter_LDMC": "0xFF187CB0", "ncclSymkRun_AllGather_STMC": "0xFF11805C"}
+AG = "ncclSymkRun_AllGather_STMC"
+COLORS = {"ncclSymkRun_ReduceScatter_LDMC": "0xFF187CB0", AG: "0xFF11805C"}
+AG_STYLES = {
+    "9": ("BF16", "0xFFE58C16"),
+    "10": ("FP8 E4M3", COLORS[AG]),
+    "11": ("FP8 E5M2", COLORS[AG]),
+}
 
 
 ClockPoints = list[tuple[int, int, float | None]]
@@ -67,7 +74,24 @@ def session_time(timestamp: int, path: list[ClockPoints]) -> int:
     return round(value)
 
 
-def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]]) -> str:
+def _task_style(row: dict[str, str], training_dtype: str | None) -> tuple[str, str]:
+    """Distinguish parameter precision from the NCCL byte transport type."""
+    name = row["name"]
+    if name != AG or not training_dtype:
+        return name, COLORS[name]
+    dtype = row["dtype"]
+    # FSDP stores float8 weights in uint8 buckets. Other recipes can use
+    # byte storage for different formats, so never infer FP8 from width alone.
+    if dtype == "1" and training_dtype == "fp8-linear-fp8-dpa" and row.get("label", "").startswith("FSDP AG "):
+        precision, color = "FP8", COLORS[AG]
+    elif dtype in AG_STYLES:
+        precision, color = AG_STYLES[dtype]
+    else:
+        return name, COLORS[name]
+    return f"{precision} AllGather / {name}", color
+
+
+def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_dtype: str | None = None) -> str:
     """Validate every task against its physical GPU and enclosing CUPTI kernel."""
     paths = clock_paths(db)
     kernels: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
@@ -117,7 +141,7 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]]) -> str:
             for ticket, lanes in sorted(tasks.items()):
                 if set(lanes) != set(range(count)):
                     raise ValueError("Missing CTA timestamps")
-                if len({(r["name"], r["dtype"], r["op"]) for r in lanes.values()}) != 1:
+                if len({(r["name"], r["dtype"], r["op"], r.get("label")) for r in lanes.values()}) != 1:
                     raise ValueError("CTAs disagree on task")
                 latest = previous
                 for cta, row in sorted(lanes.items()):
@@ -134,7 +158,8 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]]) -> str:
                     if tid not in named:
                         events.append(f'NameOsThread, 100, {tid}, "rank {rank} / CTA {cta}"')
                         named.add(tid)
-                    events.append(f'RangeStartEnd, {left}, {right}, {tid}, {COLORS[name]}, "{name}"')
+                    message, color = _task_style(row, training_dtype)
+                    events.append(f'RangeStartEnd, {left}, {right}, {tid}, {color}, "{message}"')
                 previous = latest
     return "\n".join(events) + "\n"
 
@@ -145,13 +170,15 @@ def main() -> None:
     parser.add_argument("database", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("traces", type=Path, nargs="+")
+    parser.add_argument("--launch-json", type=Path, help="Matching FSDP launch.json for precision-specific AG labels")
     args = parser.parse_args()
     rows = []
     for path in args.traces:
         with path.open(newline="") as trace:
             rows.extend(csv.DictReader(trace))
+    training_dtype = json.loads(args.launch_json.read_text())["dtype"] if args.launch_json else None
     with sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        contents = convert(db, rows)
+        contents = convert(db, rows, training_dtype=training_dtype)
     with args.output.open("x") as output:
         output.write(contents)
     logging.info("Exported %d per-CTA task intervals", len(rows))

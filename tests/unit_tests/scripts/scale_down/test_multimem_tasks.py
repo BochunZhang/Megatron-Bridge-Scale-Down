@@ -60,6 +60,38 @@ def test_labels_are_gpu_task_intervals(trace):
     assert 'RangeStartEnd, 65, 74, 1001, 0xFF11805C, "ncclSymkRun_AllGather_STMC"' in text
 
 
+def test_fp8_and_bf16_ag_keep_their_own_intervals(trace):
+    db, rows = trace
+    for row in rows:
+        if row["name"] == AG:
+            row["label"] = "FSDP AG bwd prefetch L5"
+            row["dtype"] = "1" if row["ticket"] == "3" else "9"
+    text = convert(db, reversed(rows), training_dtype="fp8-linear-fp8-dpa")
+    assert f'RangeStartEnd, 48, 57, 1000, 0xFF11805C, "FP8 AllGather / {AG}"' in text
+    assert f'RangeStartEnd, 65, 74, 1001, 0xFFE58C16, "BF16 AllGather / {AG}"' in text
+    assert text.count("FP8 AllGather") == text.count("BF16 AllGather") == 2
+    assert text.count(f'"{RS}"') == 4
+    assert "FP8 AllGather" not in convert(db, rows, training_dtype="nvfp4")
+    assert "FP8 AllGather" not in convert(db, rows)
+
+
+@pytest.mark.parametrize("dtype,precision", [("9", "BF16"), ("10", "FP8 E4M3"), ("11", "FP8 E5M2")])
+def test_ag_uses_task_dtype(trace, dtype, precision):
+    db, rows = trace
+    for row in rows:
+        if row["name"] == AG:
+            row["dtype"] = dtype
+    text = convert(db, rows, training_dtype="bf16")
+    assert text.count(f'"{precision} AllGather / {AG}"') == 4
+
+
+def test_disagreeing_ag_metadata_is_rejected(trace):
+    db, rows = trace
+    rows[-1]["label"] = "FSDP AG fwd L0"
+    with pytest.raises(ValueError, match="CTAs disagree"):
+        convert(db, rows, training_dtype="fp8-linear-fp8-dpa")
+
+
 @pytest.mark.parametrize(
     "problem", ["overlap", "missing", "duplicate", "wrong_gpu", "clock", "bounds", "name", "ticket"]
 )
