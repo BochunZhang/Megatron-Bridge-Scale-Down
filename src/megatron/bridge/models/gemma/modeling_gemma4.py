@@ -585,6 +585,11 @@ class Gemma4DenseTransformerLayer(TransformerLayer):
 
     def forward(self, *args, **kwargs):
         per_layer_input = kwargs.pop("per_layer_input", None)
+        if hasattr(self, "per_layer_embedding"):
+            # Lookup must happen inside the layer's FSDP pre/post-forward hooks.
+            projection, ids = per_layer_input
+            token = self.per_layer_embedding(ids).transpose(0, 1) * (self.config.per_layer_embed_dim**0.5)
+            per_layer_input = (projection + token) * (2.0**-0.5)
 
         hidden_states, context = self._forward_attention(*args, **kwargs)
         hidden_states = self._forward_mlp(
@@ -773,6 +778,14 @@ def get_gemma4_layer_spec(config: Optional[TransformerConfig] = None) -> ModuleS
         post_per_layer_input_norm=RMSNorm,
     )
 
+    if getattr(config, "use_te_dense_linears", False):
+        from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
+
+        submodules.self_attention.submodules.linear_qkv = TEColumnParallelLinear
+        submodules.self_attention.submodules.linear_proj = TERowParallelLinear
+        submodules.mlp.submodules.linear_fc1 = TEColumnParallelLinear
+        submodules.mlp.submodules.linear_fc2 = TERowParallelLinear
+
     return ModuleSpec(module=Gemma4DenseTransformerLayer, submodules=submodules)
 
 
@@ -896,13 +909,22 @@ def _attach_ple_modules(
         return
     tp_group = model.pg_collection.tp
 
-    model.per_layer_embedding = tp.VocabParallelEmbedding(
-        ple_vocab,
-        n_layers * ple_dim,
-        config=config,
-        init_method=config.init_method,
-        tp_group=tp_group,
-    )
+    if getattr(config, "layer_local_ple", False):
+        if config.tensor_model_parallel_size != 1 or config.sequence_parallel or config.recompute_granularity:
+            raise ValueError("Layer-local PLE requires TP1 without sequence parallelism or recompute")
+        # Register each weight under the owning TransformerLayer before FSDP builds its units.
+        for layer in model.decoder.layers:
+            layer.per_layer_embedding = tp.VocabParallelEmbedding(
+                ple_vocab, ple_dim, config=config, init_method=config.init_method, tp_group=tp_group
+            )
+    else:
+        model.per_layer_embedding = tp.VocabParallelEmbedding(
+            ple_vocab,
+            n_layers * ple_dim,
+            config=config,
+            init_method=config.init_method,
+            tp_group=tp_group,
+        )
     model.per_layer_model_proj = tp.ColumnParallelLinear(
         provider.hidden_size,
         n_layers * ple_dim,
@@ -919,9 +941,10 @@ def _compute_per_layer_inputs(
     model: "torch.nn.Module",
     input_ids: "torch.Tensor",
     decoder_input: "torch.Tensor",
-) -> "Optional[torch.Tensor]":
-    """Compute per_layer_inputs of shape [b, s_local, num_layers, ple_dim], or None."""
-    if not hasattr(model, "per_layer_embedding") or model.per_layer_embedding is None:
+) -> "torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None":
+    """Return combined PLE inputs, or shared projections and IDs for layer-local lookup."""
+    local_tables = getattr(getattr(model, "config", None), "layer_local_ple", False)
+    if not local_tables and getattr(model, "per_layer_embedding", None) is None:
         return None
     if input_ids is None or decoder_input is None:
         return None
@@ -930,16 +953,13 @@ def _compute_per_layer_inputs(
     n_layers: int = model.config.num_layers
     b: int = input_ids.shape[0]
 
-    tok_emb = model.per_layer_embedding(input_ids) * (ple_dim**0.5)
-
     sequence_parallel = getattr(model.config, "sequence_parallel", False)
+    if not local_tables:
+        tok_emb = model.per_layer_embedding(input_ids) * (ple_dim**0.5)
     if sequence_parallel:
         tok_emb = tensor_parallel.scatter_to_sequence_parallel_region(
             tok_emb.transpose(0, 1), group=model.pg_collection.tp
         ).transpose(0, 1)
-
-    s_local: int = tok_emb.shape[1]
-    tok_emb = tok_emb.view(b, s_local, n_layers, ple_dim)
 
     if sequence_parallel:
         # ColumnParallelLinear's sequence-parallel contract gathers and reduce-scatters
@@ -950,19 +970,25 @@ def _compute_per_layer_inputs(
     else:
         mdl_proj, _ = model.per_layer_model_proj(decoder_input.transpose(0, 1))
     mdl_proj = mdl_proj * (model.config.hidden_size**-0.5)
-    mdl_proj = mdl_proj.view(b, s_local, n_layers, ple_dim)
+    mdl_proj = mdl_proj.view(b, -1, n_layers, ple_dim)
     mdl_proj = model.per_layer_proj_norm(mdl_proj)
 
+    if local_tables:
+        return mdl_proj, input_ids
+    tok_emb = tok_emb.view(b, -1, n_layers, ple_dim)
     return (mdl_proj + tok_emb) * (2.0**-0.5)
 
 
 def _gemma4_layer_input(
-    per_layer_inputs: "Optional[torch.Tensor]",
+    per_layer_inputs: "torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None",
     layer: "torch.nn.Module",
-) -> "Optional[torch.Tensor]":
+) -> "torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None":
     if per_layer_inputs is None:
         return None
     global_layer_idx = layer.layer_number - 1
+    if isinstance(per_layer_inputs, tuple):
+        projection, ids = per_layer_inputs
+        return projection[:, :, global_layer_idx, :].transpose(0, 1), ids
     return per_layer_inputs[:, :, global_layer_idx, :].transpose(0, 1)
 
 

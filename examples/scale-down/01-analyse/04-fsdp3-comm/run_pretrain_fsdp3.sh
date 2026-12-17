@@ -81,7 +81,7 @@ EXTRA_OVERRIDES=()
 
 usage() {
     cat <<'USAGE'
-Usage: run_pretrain_fsdp3.sh --model 27b|qwen38-27b|397b|2.4t|122b|qwen-image-2.1 --seq-length N [options]
+Usage: run_pretrain_fsdp3.sh --model 27b|qwen38-27b|397b|2.4t|122b|qwen-image-2.1|gemma3-27b|gemma4-e4b|gemma4-31b --seq-length N [options]
 
 Models: 27b / 397b / 122b are Qwen3.5-27B / 397B-A17B / 122B-A10B; 2.4t (alias 2p4t)
 is Qwen3.8-2.4T-A95B. qwen38-27b is Qwen3.8-27B.
@@ -165,7 +165,7 @@ Options:
                                  (moe_router_force_load_balancing), so tokens spread
                                  uniformly over experts; benchmark only, the loss is
                                  not meaningful. Names get "-fb"
-  --dtype|--precision bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa
+  --dtype|--precision bf16|fp8-linear|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa
                                  Compute mode (default: bf16)
                                  fp8-linear-fp8-dpa uses tensorwise FP8 with FP8 parameter gather
                                  and delayed-scaling FP8 attention for Hopper.
@@ -344,6 +344,16 @@ fi
 [[ -n "${MODEL}" && -n "${SEQ_LENGTH}" ]] || { echo "--model and --seq-length are required" >&2; exit 2; }
 [[ "${DTYPE}" == fp8mx ]] && DTYPE=mxfp8
 case "${MODEL}" in
+    gemma3-27b|gemma4-e4b|gemma4-31b)
+        case "$MODEL" in
+            gemma3-27b) MODEL_ID=google/gemma-3-27b-pt;;
+            gemma4-e4b) MODEL_ID=google/gemma-4-E4B-it;;
+            gemma4-31b) MODEL_ID=google/gemma-4-31B-it;;
+        esac
+        MODEL_TAG=$MODEL
+        DEFAULT_RECIPE=gemma_dense_mock
+        NSYS_POSTPROCESS="${NSYS_POSTPROCESS:-false}"
+        ;;
     qwen-image-2.1) MODEL_ID=Qwen/Qwen-Image-2.1; MODEL_TAG=qwen_image_21; DEFAULT_RECIPE=qwen_image_21_mock;;
     397b) MODEL_ID=Qwen/Qwen3.5-397B-A17B; MODEL_TAG=qwen35_397b; DEFAULT_RECIPE=qwen35_text_397b_a17b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
     122b) MODEL_ID=Qwen/Qwen3.5-122B-A10B; MODEL_TAG=qwen35_122b; DEFAULT_RECIPE=qwen35_text_122b_a10b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
@@ -353,9 +363,10 @@ case "${MODEL}" in
     *) echo "Unsupported model: ${MODEL} (use 27b, qwen38-27b, 397b, 2.4t, 122b or qwen-image-2.1)" >&2; exit 2;;
 esac
 DENSE=false
-[[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b || "$MODEL" == qwen-image-2.1 ]] && DENSE=true
+[[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b || "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]] && DENSE=true
 RECIPE="${RECIPE:-${DEFAULT_RECIPE}}"
 case "${DTYPE}" in
+    fp8-linear) [[ "$MODEL" == gemma* ]] || { echo "fp8-linear is for Gemma" >&2; exit 2; };;
     bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa) ;;
     *) echo "Unsupported --precision ${DTYPE}. See --help for supported modes." >&2; exit 2;;
 esac
@@ -855,6 +866,10 @@ case "${DISPATCHER}" in
         ;;
 esac
 case "${DTYPE}" in
+    fp8-linear)
+        OVERRIDES+=("mixed_precision.fp8=hybrid" "mixed_precision.fp8_recipe=tensorwise"
+            "mixed_precision.fp8_param_gather=false" "mixed_precision.fp8_dot_product_attention=false")
+        ;;
     fp8-linear-fp8-dpa)
         OVERRIDES+=("mixed_precision.fp8=hybrid" "mixed_precision.fp8_recipe=tensorwise"
             "mixed_precision.fp8_param_gather=true" "mixed_precision.reuse_grad_buf_for_mxfp8_param_ag=false")
@@ -936,7 +951,15 @@ if [[ -n "${NVME_PATH}" ]]; then
 fi
 [[ "${TP_COMM_OVERLAP}" == true ]] && OVERRIDES+=("comm_overlap.tp_comm_overlap=true")
 
-if [[ "$MODEL" == qwen-image-2.1 ]]; then
+if [[ "$MODEL" == gemma* ]]; then
+    TRAIN_ARGS=("$REPO_ROOT/scripts/training/run_gemma_dense.py" "$MODEL")
+    for setting in "${OVERRIDES[@]}"; do
+        case "$setting" in
+            model.mtp_num_layers=*|model.linear_attention_freq=*|model.cuda_graph_modules=*) continue;;
+        esac
+        TRAIN_ARGS+=("$setting")
+    done
+elif [[ "$MODEL" == qwen-image-2.1 ]]; then
     TRAIN_ARGS=("$REPO_ROOT/scripts/training/run_qwen_image_21.py" "$RESOLUTION" "$NUM_LAYERS" "$MICRO_BATCH_SIZE")
     for setting in "${OVERRIDES[@]}"; do
         case "$setting" in
@@ -982,7 +1005,7 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
     COMMAND+=("${NUMA_WRAPPER[@]}")
 fi
 WORKER_ENV=()
-if [[ "$MODEL" == qwen-image-2.1 ]]; then
+if [[ "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]]; then
     if [[ "$GRAPH_IMPL" == full_iteration ]]; then unset FSDP3_MULTIMEM_TRACE_DIR; fi
     export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
     export CUDA_DEVICE_MAX_COPY_CONNECTIONS="${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-32}"
@@ -1057,7 +1080,7 @@ INFO=(
     "num_microbatches=${NUM_MICROBATCHES}" "numa=${NUMA_MODE}" "offload=${OFFLOAD:-none}"
     "cpu_grad_accumulation=${CPU_GRAD_ACCUMULATION}" "cpu_optimizer=${CPU_OPTIMIZER}" "nvme=$([[ -n ${NVME_PATH} ]] && echo true || echo false)"
 )
-if [[ "$MODEL" == qwen-image-2.1 ]]; then
+if [[ "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]]; then
     INFO+=("cuda_device_max_connections=$CUDA_DEVICE_MAX_CONNECTIONS"
            "cuda_device_max_copy_connections=$CUDA_DEVICE_MAX_COPY_CONNECTIONS")
 fi

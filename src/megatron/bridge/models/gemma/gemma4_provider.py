@@ -174,6 +174,9 @@ class Gemma4DenseProvider(GPTModelProvider):
     use_double_wide_mlp: bool = False
     per_layer_embed_vocab_size: int = 262144
     per_layer_embed_dim: int = 256
+    # Mock training only. Layer-owned tables have a different checkpoint layout.
+    layer_local_ple: bool = False
+    use_te_dense_linears: bool = False
     final_logit_softcapping: float | None = 30.0
 
     num_moe_experts: Optional[int] = None

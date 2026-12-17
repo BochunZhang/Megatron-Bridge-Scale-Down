@@ -2241,3 +2241,50 @@ class TestGemma4OutputHelpers:
 
         torch.testing.assert_close(out, 2.0 * torch.tanh(logits / 2.0))
         assert bias is None
+
+
+def test_layer_local_ple_owns_table_and_matches_packed_gradient(monkeypatch):
+    """The matching FSDP unit must own and use only its slice of the packed PLE."""
+    cfg = SimpleNamespace(
+        layer_local_ple=True,
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+        recompute_granularity=None,
+        num_layers=2,
+        per_layer_embed_dim=3,
+        per_layer_embed_vocab_size=8,
+        hidden_size=4,
+        init_method=None,
+        layernorm_epsilon=1e-6,
+        params_dtype=torch.float32,
+    )
+    layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+    model = SimpleNamespace(config=cfg, decoder=SimpleNamespace(layers=layers), pg_collection=SimpleNamespace(tp=None))
+    monkeypatch.setattr(tensor_parallel, "VocabParallelEmbedding", lambda n, d, **kw: torch.nn.Embedding(n, d))
+    monkeypatch.setattr(
+        tensor_parallel, "ColumnParallelLinear", lambda *args, **kw: lambda x: (x.repeat(1, 1, 2)[..., :6], None)
+    )
+    _attach_ple_modules(model, cfg, cfg)
+    assert not hasattr(model, "per_layer_embedding")
+    packed = torch.nn.Embedding(8, 6)
+    ids = torch.tensor([[2, 3, 2]])
+    x = torch.randn(3, 1, 4)
+    inputs = _compute_per_layer_inputs(model, ids, x)
+    reference = (inputs[0] + packed(ids).view(1, 3, 2, 3) * 3**0.5) * 2**-0.5
+    for i, layer in enumerate(layers):
+        layer.layer_number = i + 1
+        layer.config = cfg
+        layer.per_layer_embedding.weight.data.copy_(packed.weight[:, 3 * i : 3 * i + 3])
+        layer._forward_attention = lambda x, **kw: (x, None)
+        layer._forward_mlp = lambda x, *args, **kw: x
+        layer.per_layer_input_gate = torch.nn.Linear(4, 3)
+        layer.per_layer_projection = torch.nn.Linear(3, 4)
+        layer.post_per_layer_input_norm = torch.nn.Identity()
+        layer.layer_scalar = 1.0
+        result, _ = Gemma4DenseTransformerLayer.forward(layer, x, per_layer_input=_gemma4_layer_input(inputs, layer))
+        gate = torch.nn.functional.gelu(layer.per_layer_input_gate(x), approximate="tanh")
+        expected = x + layer.per_layer_projection(gate * reference[:, :, i].transpose(0, 1))
+        torch.testing.assert_close(result, expected)
+        actual_grad = torch.autograd.grad(result.sum(), layer.per_layer_embedding.weight)[0]
+        packed_grad = torch.autograd.grad(expected.sum(), packed.weight, retain_graph=True)[0]
+        torch.testing.assert_close(actual_grad, packed_grad[:, 3 * i : 3 * i + 3])
