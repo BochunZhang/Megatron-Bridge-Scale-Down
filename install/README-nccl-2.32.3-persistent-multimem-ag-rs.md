@@ -104,7 +104,7 @@ bash "$cases/02_tp_with_fsdp3.sh" --persistent --launch-comm-first --bf16
 
 ### Hopper 的 CTA 和梯度平均
 
-FSDP-3 依据传给队列的进程组大小选择 CTA。Hopper 上 4 个 rank 使用 4 CTA，8 个 rank 使用 2 CTA。8 卡 TP2 的两个 DP4 组各用 4 CTA。其他组大小及其他架构沿用 2 CTA。显式设置 `NCCL_SYM_CTAS` 可覆盖自动选择，复现实验前应取消该变量。每个 CTA 仍为 256 线程。
+FSDP-3 依据传给队列的进程组大小选择 CTA。Hopper 上 4 个 rank 使用 4 CTA，8 个 rank 使用 2 CTA。8 卡 TP2 的两个 DP4 组各用 4 CTA。GB200 四卡串行使用 6 CTA。其他组大小可由启动脚本覆盖。显式设置 `NCCL_SYM_CTAS` 可覆盖自动选择，复现实验前应取消该变量。当前版 FIFO 和 HBM Plan 在 H800 和 GB200 上都使用每 CTA 512 个线程（16 个 warp），与 NCCL 2.32.3 symmetric 调优配置一致。历史 v1 保留 256 个线程。升级后需要重新编译。
 
 在 NCCL 2.32.3 环境中，`run_pretrain_fsdp3.sh` 的 dense FSDP-3 `--multimem` 训练默认使用 `ddp.average_in_collective=true`。LDMC 的 AVG 在写回时对归约结果乘以组大小的倒数。原版和持久队列路径都不再对每个输入梯度桶单独执行 `mul_`。可通过 `--override ddp.average_in_collective=false` 复测预乘 + SUM。Bridge 在较旧 NCCL 上保留原有的对称注册兼容处理。
 

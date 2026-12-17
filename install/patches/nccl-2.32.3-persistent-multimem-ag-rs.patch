@@ -1,9 +1,9 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd7b192e50f72cbe08b28d3ae5ba4a76129dd1f9
+index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d7a84c3ed
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,422 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -178,6 +178,12 @@ index 0000000000000000000000000000000000000000..fd7b192e50f72cbe08b28d3ae5ba4a76
 +      size_t nodes = 0;
 +      CUDA_OK(cudaGraphGetNodes(graph, nullptr, &nodes));
 +      REQUIRE(nodes == 1);
++      cudaGraphNode_t node;
++      CUDA_OK(cudaGraphGetNodes(graph, &node, &nodes));
++      cudaKernelNodeParams params{};
++      CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
++      REQUIRE(params.blockDim.x == 512 && params.blockDim.y == 1 && params.blockDim.z == 1);
++      REQUIRE(params.gridDim.x == (split ? 2u : 1u) * ctas);
 +      CUDA_OK(cudaGraphInstantiate(&execs[i], graph, 0));
 +      CUDA_OK(cudaGraphDestroy(graph));
 +    }
@@ -464,10 +470,10 @@ index ba07bd9176504cdfed2ce0a1eec2391bdd95bb97..fc085b6a1691fecaf0d1392889681342
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9359e0476f673eea447ac1fb851d84634158389
+index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4adbfdbfa
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,309 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -481,7 +487,9 @@ index 0000000000000000000000000000000000000000..a9359e0476f673eea447ac1fb851d846
 +#include <cstddef>
 +
 +namespace {
-+constexpr int Threads = 256;
++// Match the 16 warps selected by NCCL 2.32.3's symmetric tuning model.
++constexpr int Threads = 16 * WARP_SIZE;
++static_assert(Threads == ncclSymkMaxThreads, "Recheck the symmetric launch geometry");
 +constexpr int MaxCtas = MultimemMaxCtas;
 +
 +// Fixed storage for one full-width work item. nMaxChannels is the capacity,
