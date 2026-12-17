@@ -18,7 +18,6 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import torch
@@ -32,7 +31,7 @@ from megatron.bridge.diffusion.data.qwen_image_21_mock import QwenImage21MockDat
 from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import TokenizerConfig
-from megatron.bridge.training.losses import masked_next_token_loss
+from megatron.bridge.training.losses import create_masked_next_token_loss_function
 
 
 class _Unit(TransformerLayer):
@@ -77,8 +76,12 @@ class _Data(DatasetProvider):
 
 
 class _Step:
-    def __init__(self, resolution, *, full_iteration: bool):
+    def __init__(self, resolution, *, full_iteration: bool, rerun_config):
         self.full_iteration = full_iteration
+        self.check_nan = rerun_config.check_for_nan_in_loss
+        self.check_spiky = rerun_config.check_for_spiky_loss
+        if full_iteration and (self.check_nan or self.check_spiky):
+            raise ValueError("Qwen-Image full_iteration requires check_for_nan_in_loss and check_for_spiky_loss off")
         self.grid = (1, resolution // 16, resolution // 16)
         self.generator = None
 
@@ -96,7 +99,12 @@ class _Step:
         loss = mock_flow_loss(
             model, next(data_iterator), grid=self.grid, generator=self.generator, model_dtype=torch.bfloat16
         )
-        return loss, partial(masked_next_token_loss, torch.ones_like(loss))
+        # Rerun validation branches on a CUDA scalar, even when reruns are disabled.
+        return loss, create_masked_next_token_loss_function(
+            torch.ones_like(loss),
+            check_for_nan_in_loss=self.check_nan,
+            check_for_spiky_loss=self.check_spiky,
+        )
 
 
 def main() -> None:
@@ -145,7 +153,7 @@ def main() -> None:
     run_config(
         config=cfg,
         mode="pretrain",
-        step_func=_Step(size, full_iteration=full_iteration),
+        step_func=_Step(size, full_iteration=full_iteration, rerun_config=cfg.rerun_state_machine),
         dryrun=dry,
         dryrun_world_size=int(os.environ.get("WORLD_SIZE", "4")) if dry else None,
     )

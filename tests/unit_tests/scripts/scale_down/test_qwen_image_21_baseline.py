@@ -44,6 +44,7 @@ def test_matrix(tmp_path, monkeypatch, dp):
             "model.cuda_graph_impl=full_iteration",
             "ddp.megatron_fsdp_cuda_graph_mode=true",
             "model.cuda_graph_warmup_steps=3",
+            "rerun_state_machine.check_for_nan_in_loss=false",
             "--gpu-metrics-devices=cuda-visible",
             f"--nproc_per_node={dp}",
             f"train.global_batch_size={4 * dp}",
