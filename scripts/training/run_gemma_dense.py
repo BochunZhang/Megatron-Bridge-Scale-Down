@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Offline, random-init Gemma text benchmarks using the first eight decoder layers."""
+"""Offline, random-init Gemma text benchmarks with reduced decoder depth."""
 
 import logging
 import os
@@ -41,6 +41,7 @@ def _provider(name):
     if name == "gemma3-27b":
         return Gemma3ModelProvider(
             **common,
+            use_te_rng_tracker=True,
             hidden_size=5376,
             ffn_hidden_size=21504,
             kv_channels=128,
@@ -76,8 +77,8 @@ def _provider(name):
 def _check_units(models):
     for model in models:
         layers = model.decoder.layers
-        if len(layers) != 8:
-            raise RuntimeError("Expected eight decoder layers")
+        if len(layers) != model.config.num_layers:
+            raise RuntimeError(f"Expected {model.config.num_layers} decoder layers, got {len(layers)}")
         if getattr(model.config, "layer_local_ple", False):
             weights = [layer.per_layer_embedding.weight for layer in layers]
             if (
@@ -96,12 +97,14 @@ def main() -> None:
     cfg = _pretrain_common()
     cfg.mixed_precision = bf16_mixed()
     cfg.model = _provider(sys.argv[1])
+    if sys.argv[1] == "gemma3-27b":
+        cfg.rng.te_rng_tracker = True
     cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=cfg.model.vocab_size)
     cfg.dataset = build_dataset_config(cfg, "mock")
     cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False)
     cfg = apply_runtime_environment(apply_cli_overrides(cfg, sys.argv[2:]))
     if not (
-        cfg.model.num_layers == 8
+        (cfg.model.num_layers == 8 or (sys.argv[1] == "gemma4-31b" and cfg.model.num_layers == 4))
         and cfg.model.seq_length == 4096
         and cfg.model.cuda_graph_impl == "full_iteration"
         and cfg.ddp.megatron_fsdp_cuda_graph_mode
@@ -111,7 +114,12 @@ def main() -> None:
         and not cfg.ddp.fsdp3_ag_rs_overlap
         and cfg.ddp.megatron_fsdp_grad_comm_dtype == torch.bfloat16
     ):
-        raise ValueError("Expected Gemma 8L 4K serial persistent FSDP3, BF16 RS and full iteration graphs")
+        raise ValueError("Expected Gemma 8L or 31B 4L, 4K serial persistent FSDP3, BF16 RS and full iteration graphs")
+    if sys.argv[1] == "gemma3-27b" and not (cfg.model.use_te_rng_tracker and cfg.rng.te_rng_tracker):
+        raise ValueError("Gemma 3 full iteration graphs require the TE RNG tracker")
+    if cfg.model.num_layers == 4:
+        # Retain one global layer (normally layer 6) so the memory probe exercises both attention paths.
+        cfg.model.window_attn_skip_freq = 4
     cfg.model.register_pre_wrap_hook(_check_units)
     dry = os.getenv("GEMMA_VALIDATE_ONLY") == "1"
     run_config(

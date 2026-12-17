@@ -11,6 +11,7 @@ set -u
 dp=$2
 model=$3
 precision=$4
+layers=${5:-8}
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp sources.txt binaries.sha256 "$out/"
@@ -39,6 +40,6 @@ for name, root in [("megatron.bridge", "bridge/src"), ("megatron.core", "mcore")
 PY
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
 bash examples/scale-down/01-analyse/04-fsdp3-comm/09-gemma/01_baseline.sh \
-    --gpu "$dp" --model "$model" --precision "$precision" --output-dir "$out" 2>&1 | tee "$out/launch.log"
+    --gpu "$dp" --model "$model" --precision "$precision" --layer "$layers" --output-dir "$out" 2>&1 | tee "$out/launch.log"
 find "$out" -name '*.nsys-rep' -size +0c > "$out/reports.txt"
 test "$(wc -l < "$out/reports.txt")" = 1
