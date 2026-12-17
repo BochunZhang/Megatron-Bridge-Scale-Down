@@ -10,6 +10,8 @@ num_experts=""
 gpu_override=""
 case_filter=""
 persistent=false
+dual=false
+extra=()
 comm_tag=""
 output_dir="${RESULTS_ROOT:-${repo_root}/results/01-analyse/04-fsdp3-comm}/${script_dir##*/}/01-baseline/$(date +%y%m%d-%H%M%S)"
 run_options=()
@@ -17,16 +19,16 @@ run_options=()
 usage() {
     cat <<'USAGE'
 Usage: 01_baseline.sh [--model 27b|2.4t] [--num-experts N] [--gpu N]
-                      [--fp32-rs-only|--fp8-bf16-rs-only] [--output-dir DIR] [--dry-run]
-                      [--persistent] [--launch-comm-first]
+                      [--bf16-rs-only|--fp32-rs-only|--fp8-bf16-rs-only] [--output-dir DIR] [--dry-run]
+                      [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--launch-comm-first]
 
-Profiles a single-node Megatron-FSDP3 run with serialized, high-priority
+Profiles a single-node Megatron-FSDP3 run with high-priority
 multimem AllGather and ReduceScatter. The default is 27B with eight full-attention
 layers. The 2.4T model uses four full-attention layers and 64 experts by default.
 GB200 uses four GPUs by default and accepts --gpu. H20 and H800 use every visible GPU.
 Hopper cases share attention head dimension 128 for the FP8 DPA comparison.
-On Hopper, RMSNorm backward leaves 4 SMs free for AG/RS with 4 GPUs, or 2 with 8 GPUs.
-Use --fp32-rs-only to rerun the cases that communicate gradients in FP32.
+On Hopper, persistent RMSNorm backward margin follows the total AG/RS CTA count.
+Use --bf16-rs-only or --fp32-rs-only to select the gradient communication precision.
 Use --fp8-bf16-rs-only for FP8 Linear and FP8 DPA with BF16 gradient reduce-scatter on Hopper.
 USAGE
 }
@@ -45,12 +47,22 @@ while (( $# )); do
             esac
             shift 2
             ;;
-        --fp32-rs-only|--fp8-bf16-rs-only)
+        --bf16-rs-only|--fp32-rs-only|--fp8-bf16-rs-only)
             [[ -z "${case_filter}" || "${case_filter}" == "$1" ]] ||
-                die "--fp32-rs-only and --fp8-bf16-rs-only are mutually exclusive"
+                die "${case_filter} and $1 are mutually exclusive"
             case_filter="$1"
             shift
             ;;
+        --fsdp3-ag-rs-overlap) persistent=true; dual=true; extra+=("$1"); shift;;
+        --nvlink-only) extra+=("$1"); shift;;
+        --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
+            [[ $# -ge 2 ]] || { echo "$1 requires a cycle count" >&2; exit 2; }
+            persistent=true; extra+=("$1" "$2"); shift 2;;
+        --fsdp3-enable-qos-tensor-parallel-awareness)
+            die "TP QoS needs 02_tp_with_fsdp3.sh with TP2 overlap";;
+        --cuda-graph)
+            [[ ${2:-} == on || ${2:-} == off ]] || { echo "Expected --cuda-graph on|off" >&2; exit 2; }
+            extra+=("$1" "$2"); shift 2;;
         --persistent) persistent=true; shift;;
         --launch-comm-first|--fsdp3-launch-comm-first)
             run_options+=(--launch-comm-first); comm_tag="-comm-first"; shift;;
@@ -110,12 +122,17 @@ if [[ "$persistent" == true ]]; then
 else
     run_options+=(--override ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true)
 fi
+if [[ "$persistent" == true && "$hopper" == true ]]; then
+    source "$script_dir/persistent_margin.sh"
+    set_hopper_persistent_margin "$gpus" "$dual"
+fi
 common=(
+    ${extra[@]+"${extra[@]}"}
     --model "${model}" "${model_args[@]}" --full --seq 4096
     --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "${gpus}" --nproc-per-node "${gpus}" --nnodes 1 --node-rank 0
-    --mbs 1 --gbs "$((4 * gpus))" --cuda-graph off --keep-gpu-clocks
+    --mbs 1 --gbs "$((4 * gpus))" --keep-gpu-clocks
     --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'
-    # LDMC supports SUM. Apply gradient scaling before RS instead of using NCCL PREMUL_SUM.
+    # Dense LDMC uses AVG directly. Do not request a separate PREMUL_SUM op.
     --override ddp.gradient_reduce_div_fusion=false
     --override dataset.create_attention_mask=false
     --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 --nsys-report-only
@@ -127,6 +144,7 @@ failed=0
 run_case() {
     local precision="$1" ag_dtype="$2" rs_dtype="$3"
     local name="train_${precision}-ag_${ag_dtype}-rs_${rs_dtype}${head_dim_tag}${comm_tag}"
+    if [[ "$dual" == true ]]; then name="train${comm_tag}"; fi
     if ! env -u NCCL_ALGO -u NCCL_PROTO NCCL_COMM_SPLIT_SHARE_RESOURCES=0 \
         bash "${script_dir}/../run_pretrain_fsdp3.sh" "${common[@]}" \
         --precision "${precision}" --grad-comm-dtype "${rs_dtype}" --run-name "${name}"; then
@@ -139,14 +157,18 @@ if [[ "${case_filter}" == --fp8-bf16-rs-only ]]; then
     run_case fp8-linear-fp8-dpa fp8 bf16
     exit "${failed}"
 fi
-if [[ -z "${case_filter}" ]]; then
+if [[ "${case_filter}" != --fp32-rs-only ]]; then
     run_case bf16 bf16 bf16
 fi
-run_case bf16 bf16 fp32
+if [[ "${case_filter}" != --bf16-rs-only ]]; then
+    run_case bf16 bf16 fp32
+fi
 if [[ "${hopper}" == true ]]; then
-    if [[ -z "${case_filter}" ]]; then
+    if [[ "${case_filter}" != --fp32-rs-only ]]; then
         run_case fp8-linear-fp8-dpa fp8 bf16
     fi
-    run_case fp8-linear-fp8-dpa fp8 fp32
+    if [[ "${case_filter}" != --bf16-rs-only ]]; then
+        run_case fp8-linear-fp8-dpa fp8 fp32
+    fi
 fi
 exit "${failed}"

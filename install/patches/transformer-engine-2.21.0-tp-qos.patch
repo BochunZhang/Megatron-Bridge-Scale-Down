@@ -1,0 +1,165 @@
+diff --git a/transformer_engine/common/comm_gemm_overlap/userbuffers/userbuffers.cu b/transformer_engine/common/comm_gemm_overlap/userbuffers/userbuffers.cu
+--- a/transformer_engine/common/comm_gemm_overlap/userbuffers/userbuffers.cu
++++ b/transformer_engine/common/comm_gemm_overlap/userbuffers/userbuffers.cu
+@@ -21,6 +21,57 @@
+ #include "common/util/system.h"
+ #include "common/util/vectorized_pointwise.h"
+ #include "userbuffers.h"
++
++#include <atomic>
++#include <cstdlib>
++
++// One CUDA primary context per rank. Megatron explicitly supplies the NCCL
++// device symbol. Unmodified NCCL and non-QoS training leave the hook disabled.
++namespace {
++std::atomic<unsigned*> tp_qos{nullptr};
++std::atomic<int> tp_qos_device{-1};
++
++__global__ void nvte_tp_qos_enter(unsigned* words) {
++  atomicAdd(words, 1u);
++  atomicAdd(words + 1, 1u);
++}
++__global__ void nvte_tp_qos_leave(unsigned* words) {
++  if (atomicSub(words, 1u) == 0) asm volatile("trap;");
++  atomicAdd(words + 2, 1u);
++}
++
++struct TpQosScope {
++  unsigned* words;
++  cudaStream_t stream;
++  explicit TpQosScope(cudaStream_t s) : words(tp_qos.load()), stream(s) {
++    if (!words) return;
++    int device;
++    NVTE_CHECK_CUDA(cudaGetDevice(&device));
++    NVTE_CHECK(device == tp_qos_device.load(), "TP QoS requires one device per process");
++    nvte_tp_qos_enter<<<1, 1, 0, stream>>>(words);
++    NVTE_CHECK_CUDA(cudaGetLastError());
++  }
++  ~TpQosScope() {
++    if (!words) return;
++    nvte_tp_qos_leave<<<1, 1, 0, stream>>>(words);
++    // Continuing with an unmatched counter can leave other ranks spinning.
++    if (cudaGetLastError() != cudaSuccess) std::abort();
++  }
++};
++}  // namespace
++
++extern "C" __attribute__((visibility("default"))) int nvte_set_tp_qos_v1(unsigned* words) {
++  int device;
++  if (cudaGetDevice(&device) != cudaSuccess) return 1;
++  if (words) {
++    cudaPointerAttributes attr{};
++    if (cudaPointerGetAttributes(&attr, words) != cudaSuccess || attr.type != cudaMemoryTypeDevice ||
++        attr.device != device || (tp_qos.load() && tp_qos.load() != words)) return 1;
++  }
++  tp_qos_device.store(device);
++  tp_qos.store(words);
++  return 0;
++}
+
+ #define MAX_THREADS 1024
+
+@@ -1667,6 +1718,7 @@
+                                      const int rowelements, const int colelements,
+                                      const int strideelements, communicator *comm,
+                                      cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -1689,6 +1741,7 @@
+                                             const int strideelements, const int numchunks,
+                                             void *counters, communicator *comm,
+                                             cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -1716,6 +1769,7 @@
+                                                    const int strideelements_in, const int numchunks,
+                                                    const int atomicindex, void *counters,
+                                                    communicator *comm, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -1761,6 +1815,7 @@
+                                                  const int strideelements, const int numchunks,
+                                                  void *counters, communicator *comm,
+                                                  cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -1783,6 +1838,7 @@
+ void allgather2_userbuff_inplace(const int handler, const int offset, const int elements,
+                                  communicator *comm, cudaStream_t stream,
+                                  cudaEvent_t comm_launch_event) {
++  TpQosScope qos_scope(stream);
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+       op == userbuffers_allreduceop_nonsharp ? comm->ar_firstgpu : comm->ar2_firstgpu;
+@@ -1830,6 +1886,7 @@
+ void reducescatter2_userbuff_inplace(const int handler, const int offset, const int elements,
+                                      communicator *comm, cudaStream_t stream,
+                                      cudaEvent_t comm_launch_event) {
++  TpQosScope qos_scope(stream);
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+       op == userbuffers_allreduceop_nonsharp ? comm->ar_firstgpu : comm->ar2_firstgpu;
+@@ -1862,6 +1919,7 @@
+                                            const int rowelements, const int colelements,
+                                            const int strideelements, communicator *comm,
+                                            cudaStream_t stream, cudaEvent_t comm_launch_event) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -1908,6 +1966,7 @@
+                                                const int colelements, const int strideelements,
+                                                communicator *comm, cudaStream_t stream,
+                                                cudaEvent_t comm_launch_event) {
++  TpQosScope qos_scope(stream);
+   const int elements = rowelements * colelements;
+   const int op = userbuffers_allreduceop_nonsharp2;
+   const int ar_firstgpu =
+@@ -2315,6 +2374,7 @@
+ void userbuffers_send(const int srchandler, const size_t srcoffset, const int dsthandler,
+                       const size_t dstoffset, const size_t bytes, communicator *comm,
+                       const int peer, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   int peerlocal = peer % comm->nvsize;
+   void *flagptr = GET_SEND_PTR_BY_INDEX(peerlocal, comm, dsthandler, 0);
+   // void *ce_send_start_ptr = GET_SEND_PTR_BY_INDEX(peerlocal, comm, dsthandler, 1);
+@@ -2352,6 +2412,7 @@
+ void userbuffers_sendrecv(const int srchandler, const int dsthandler, const size_t send_offset,
+                           const size_t recv_offset, const size_t bytes, communicator *comm,
+                           const int send_peer, const int recv_peer, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   bool signalonly = (bytes / 16 == 0) || (comm->use_ce != 0);
+   int send_peerlocal = send_peer % comm->nvsize;
+   int recv_peerlocal = recv_peer % comm->nvsize;
+@@ -2407,6 +2468,7 @@
+                                  const size_t send_offset, const size_t recv_offset,
+                                  const size_t bytes, communicator *comm, const int send_peer,
+                                  const int recv_peer, void *counters, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   assert(comm->push && comm->use_ce == 0);
+   bool signalonly = (bytes / 16 == 0) || (comm->use_ce != 0);
+
+@@ -2465,6 +2527,7 @@
+                                       const size_t bytes, communicator *comm, const int send_peer,
+                                       const int recv_peer, const int nchunks, void *counters,
+                                       bool shuffle, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   assert(comm->push && comm->use_ce == 0);
+   // CE is not supported
+
+@@ -2509,6 +2572,7 @@
+ void userbuffers_recv(const int srchandler, const size_t srcoffset, const int dsthandler,
+                       const size_t dstoffset, const size_t bytes, communicator *comm,
+                       const int peer, cudaStream_t stream) {
++  TpQosScope qos_scope(stream);
+   int peerlocal = peer % comm->nvsize;
+   void *flagptr = GET_RECV_PTR_BY_INDEX(peer, comm, dsthandler, 0);
+   bool signalonly = (bytes / 16 == 0) || (comm->use_ce != 0);

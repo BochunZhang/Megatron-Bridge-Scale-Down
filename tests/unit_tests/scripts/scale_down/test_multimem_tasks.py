@@ -115,3 +115,19 @@ def test_reject_ambiguous_intervals(trace, problem):
         rows[0]["name"] = "invalid"
     with pytest.raises(ValueError):
         convert(db, rows)
+
+
+def test_disjoint_cta_sets_can_overlap(trace):
+    db, rows = trace
+    db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=4")
+    for row in rows[4:]:
+        for col in ("cta", "sm"):
+            row[col] = str(int(row[col]) + 2)
+        for col in ("start", "end"):
+            row[col] = str(int(row[col]) - 32)
+    result = convert(db, rows)
+    assert f'16, 25, 1000, 0xFF187CB0, "{RS}"' in result
+    assert f'16, 25, 1002, 0xFF11805C, "{AG}"' in result
+    rows[4]["cta"] = "0"
+    with pytest.raises(ValueError):
+        convert(db, rows)

@@ -8,15 +8,30 @@ repo_root="$(cd "${script_dir}/../../../../.." && pwd)"
 precision=fp8-linear-fp8-dpa
 dry_run=false
 persistent=false
+dual=false
+extra=()
 launch_first=false
+overlap_only=false
+usage="Usage: ${0##*/} [--bf16] [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--fsdp3-enable-qos-tensor-parallel-awareness] [--launch-comm-first] [--fsdp3-tp-overlap-only] [--dry-run]"
 while (( $# )); do
     case "$1" in
         --bf16) precision=bf16;;
+        --fsdp3-ag-rs-overlap) persistent=true; dual=true; extra+=("$1");;
+        --nvlink-only) extra+=("$1");;
+        --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
+            [[ $# -ge 2 ]] || { echo "$1 requires a cycle count" >&2; exit 2; }
+            persistent=true; extra+=("$1" "$2"); shift;;
+        --fsdp3-enable-qos-tensor-parallel-awareness)
+            persistent=true; overlap_only=true; extra+=("$1");;
+        --cuda-graph)
+            [[ ${2:-} == on || ${2:-} == off ]] || { echo "Expected --cuda-graph on|off" >&2; exit 2; }
+            extra+=("$1" "$2"); shift;;
         --persistent) persistent=true;;
+        --fsdp3-tp-overlap-only) overlap_only=true;;
         --launch-comm-first|--fsdp3-launch-comm-first) launch_first=true;;
         --dry-run) dry_run=true;;
-        -h|--help) printf 'Usage: %s [--bf16] [--persistent] [--launch-comm-first] [--dry-run]\n' "${0##*/}"; exit 0;;
-        *) printf 'Usage: %s [--bf16] [--persistent] [--launch-comm-first] [--dry-run]\n' "${0##*/}" >&2; exit 2;;
+        -h|--help) echo "$usage"; exit 0;;
+        *) echo "$usage" >&2; exit 2;;
     esac
     shift
 done
@@ -34,7 +49,7 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 common=(
     --model 27b --num-layers 8 --full --seq 4096 --precision "${precision}"
     --tp 2 --cp 1 --ep 1 --gpu 8 --nproc-per-node 8 --nnodes 1 --node-rank 0
-    --mbs 1 --gbs 16 --cuda-graph off --keep-gpu-clocks
+    --mbs 1 --gbs 16 --keep-gpu-clocks
     --override model.kv_channels=128 --override dataset.create_attention_mask=false
     --override ddp.gradient_reduce_div_fusion=false
     --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 --nsys-report-only
@@ -73,9 +88,22 @@ run_case() {
     fi
 }
 
-# The distributed optimizer gathers updated DDP parameters synchronously in step().
-run_case 01-ddp-tp-overlap-optimizer-ag --fsdp ddp --tp-comm-overlap \
-    --override mixed_precision.grad_reduce_in_fp32=false --override ddp.grad_reduce_in_fp32=false
-run_case "02-fsdp3-tp${comm_tag}" "${fsdp[@]}" --override comm_overlap.tp_comm_overlap=false
-run_case "03-fsdp3-tp-overlap${comm_tag}" "${fsdp[@]}" --tp-comm-overlap
+if [[ "$dual" == true ]]; then
+    overlap_only=true
+    comm_tag="-p"
+    [[ "$launch_first" == true ]] && comm_tag="-p-first"
+fi
+if [[ "$overlap_only" == false ]]; then
+    # The distributed optimizer gathers updated DDP parameters synchronously in step().
+    run_case 01-ddp-tp-overlap-optimizer-ag --fsdp ddp --tp-comm-overlap \
+        --override mixed_precision.grad_reduce_in_fp32=false --override ddp.grad_reduce_in_fp32=false
+fi
+if [[ "$persistent" == true && ( "$gpu_model" == *H800* || "$gpu_model" == *H100* || "$gpu_model" == *H20* ) ]]; then
+    source "$script_dir/persistent_margin.sh"
+    set_hopper_persistent_margin 4 "$dual"
+fi
+if [[ "$overlap_only" == false ]]; then
+    run_case "02-fsdp3-tp${comm_tag}" "${fsdp[@]}" --override comm_overlap.tp_comm_overlap=false ${extra[@]+"${extra[@]}"}
+fi
+run_case "03-fsdp3-tp-overlap${comm_tag}" "${fsdp[@]}" --tp-comm-overlap ${extra[@]+"${extra[@]}"}
 exit "${failed}"

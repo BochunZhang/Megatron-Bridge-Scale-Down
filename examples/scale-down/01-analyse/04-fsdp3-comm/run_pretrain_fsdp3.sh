@@ -39,7 +39,7 @@ ATTENTION=hybrid
 MTP_NUM_LAYERS=""
 DISPATCHER="${DISPATCHER:-hybridep}"
 DISPATCHER_EXPLICIT=false
-CUDA_GRAPH="${CUDA_GRAPH:-off}"
+CUDA_GRAPH="${CUDA_GRAPH:-}"
 LOCAL_ATTENTION_GRAPH=false
 LABEL_DTYPE_AND_DP=false
 MERGE_GRAPHS=false
@@ -51,6 +51,8 @@ TP_COMM_OVERLAP=false
 SYMMETRIC=false
 SYMMETRIC_KERNEL_FLAG=""
 PERSISTENT_RS_AG=false
+FSDP3_AG_RS_OVERLAP=false
+FSDP3_TP_QOS=false
 NVLINK_ONLY=false
 metric_failed=0
 LAUNCH_COMM_FIRST=false
@@ -118,6 +120,11 @@ Options:
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
+  --fsdp3-ag-rs-overlap           Use disjoint AG and RS CTA sets, implies --persistent
+  --fsdp3-enable-qos-tensor-parallel-awareness
+                                 Pause multimem during TE TP communication, implies --persistent
+  --fsdp3-ag-pause-cycles N       SM cycles per eight STMC stores (runtime, 0 disables)
+  --fsdp3-rs-pause-cycles N       SM cycles per eight LDMC loads (runtime, 0 disables)
   --nvlink-only                   Sample only NVLink metrics at 20 kHz and export per-GPU intervals
   --launch-comm-first            Wait on FSDP3 NCCL grid launch before compute (NCCL 2.32+, CUDA 12.3+)
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
@@ -127,7 +134,8 @@ Options:
   --tp-comm-overlap              Enable TE TP communication overlap (requires TP > 1);
                                  names get "-tp-overlap"
   --cp N                         Context parallel size (default: 1)
-  --cuda-graph off|on            off: no CUDA graph (default). on with FSDP: dense uses
+  --cuda-graph off|on            Dense persistent FSDP3 defaults to on except --launch-comm-first.
+                                 Other runs default to off. With FSDP, dense uses
                                  full_iteration; MoE uses native local graphs for attention,
                                  router and preprocess. Extended FSDP1/2 support for HybridEP,
                                  TP and quantized compute requires the corresponding MCore code.
@@ -253,6 +261,17 @@ while [[ $# -gt 0 ]]; do
         --separate-rs) SEPARATE_RS=true; shift;;
         --symmetric) SYMMETRIC=true; shift;;
         --persistent) PERSISTENT_RS_AG=true; shift;;
+        --fsdp3-ag-rs-overlap) FSDP3_AG_RS_OVERLAP=true; PERSISTENT_RS_AG=true; shift;;
+        --fsdp3-enable-qos-tensor-parallel-awareness) FSDP3_TP_QOS=true; PERSISTENT_RS_AG=true; shift;;
+        --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
+            need_value "$@"
+            if [[ "$1" == --fsdp3-ag-pause-cycles ]]; then
+                export NCCL_SYM_AG_STMC_PAUSE_CYCLES="$2"
+            else
+                export NCCL_SYM_RS_LDMC_PAUSE_CYCLES="$2"
+            fi
+            PERSISTENT_RS_AG=true
+            shift 2;;
         --nvlink-only) NVLINK_ONLY=true; shift;;
         --launch-comm-first|--fsdp3-launch-comm-first) LAUNCH_COMM_FIRST=true; shift;;
         --symmetric-ldst|--multimem) SYMMETRIC_KERNEL_FLAG="$1"; shift;;
@@ -311,8 +330,8 @@ done
 
 if [[ "$MODEL" == qwen-image-2.1 ]]; then
     [[ "$NSYS_BIN" != nsys ]] || NSYS_BIN="NsightSystems-2026.6.1/bin/nsys"
-    [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" == bf16 && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$CUDA_GRAPH" == off && "$FSDP_LEVEL" == 3 ]] ||
-        { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 FSDP3 TP=CP=1 eager" >&2; exit 2; }
+    [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" == bf16 && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$FSDP_LEVEL" == 3 ]] ||
+        { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 FSDP3 TP=CP=1" >&2; exit 2; }
     joint=$((256 + (RESOLUTION / 16)**2))
     [[ -z "$SEQ_LENGTH" || "$SEQ_LENGTH" == "$joint" ]] || { echo "Expected --seq $joint" >&2; exit 2; }
     SEQ_LENGTH=$joint
@@ -355,6 +374,23 @@ if [[ "$NVLINK_ONLY" == true ]]; then
     NSYS_REPORT_ONLY=true
     export NSYS_GPU_METRICS_SET="file:$SCRIPT_DIR/07-fsdp3-multimem/nvlink.config"
 fi
+if [[ "$FSDP3_AG_RS_OVERLAP" == true || "$FSDP3_TP_QOS" == true ]]; then
+    SYMMETRIC=true
+    SYMMETRIC_KERNEL_FLAG="${SYMMETRIC_KERNEL_FLAG:---multimem}"
+fi
+if [[ "$FSDP3_TP_QOS" == true && "$TP_COMM_OVERLAP" != true ]]; then
+    echo "FSDP3 TP QoS requires --tp-comm-overlap and TP > 1" >&2; exit 2
+fi
+if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    for cycles in "${NCCL_SYM_AG_STMC_PAUSE_CYCLES-0}" "${NCCL_SYM_RS_LDMC_PAUSE_CYCLES-0}"; do
+        if ! [[ "$cycles" =~ ^(0|[1-9][0-9]{0,9})$ ]] || (( cycles > 4294967295 )); then
+            echo "Expected unsigned 32-bit pause cycles" >&2; exit 2
+        fi
+    done
+    if [[ "$FSDP3_AG_RS_OVERLAP" == true && ! "${NCCL_SYM_CTAS:-2}" =~ ^(1|2|4)$ ]]; then
+        echo "AG/RS overlap needs 1, 2 or 4 CTAs per direction" >&2; exit 2
+    fi
+fi
 case "${PROFILE}" in none|nsys|pytorch) ;; *) echo "--profile must be none, nsys or pytorch" >&2; exit 2;; esac
 if [[ "${PROFILE}" == pytorch && -n "${METRIC_FREQUENCY}" ]]; then
     echo "--metric requires Nsight Systems and cannot be used with --profile pytorch" >&2; exit 2
@@ -364,6 +400,12 @@ case "${DISPATCHER}" in
     hybridep|alltoall|ncclep) ;;
     *) echo "--dispatcher must be hybridep, alltoall, or ncclep" >&2; exit 2;;
 esac
+if [[ -z "$CUDA_GRAPH" ]]; then
+    CUDA_GRAPH=off
+    if [[ "$DENSE" == true && "$PERSISTENT_RS_AG" == true && "$LAUNCH_COMM_FIRST" == false ]]; then
+        CUDA_GRAPH=on
+    fi
+fi
 case "${CUDA_GRAPH}" in off|on) ;; *) echo "--cuda-graph must be off or on" >&2; exit 2;; esac
 # nsys --cuda-graph-trace mode; only a profiled graph run has one. --merge without a
 # graph or without nsys changes nothing, so a sweep can pass it to every case.
@@ -611,6 +653,12 @@ if [[ "${STABLE_RESULT_DIR}" == true ]]; then
     CASE_TAG="${RUN_NAME:+-${RUN_NAME}}"
 fi
 [[ "$NVLINK_ONLY" == true ]] && CASE_TAG+="-nvl"
+[[ "$FSDP3_AG_RS_OVERLAP" == true ]] && CASE_TAG+="-dual"
+[[ "$FSDP3_TP_QOS" == true ]] && CASE_TAG+="-qos"
+if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    [[ "${NCCL_SYM_AG_STMC_PAUSE_CYCLES:-0}" == 0 ]] || CASE_TAG+="-ag$NCCL_SYM_AG_STMC_PAUSE_CYCLES"
+    [[ "${NCCL_SYM_RS_LDMC_PAUSE_CYCLES:-0}" == 0 ]] || CASE_TAG+="-rs$NCCL_SYM_RS_LDMC_PAUSE_CYCLES"
+fi
 CASE_NAME="model_${MODEL}-${DP_TAG}${OVERLAP_TAG}${DTYPE_TAG}-layers_${LAYERS_TAG}${ATTN_TAG}-mtp_${MTP_TAG}-experts_${EXPERTS_TAG}-cg_${CG_TAG}-mbs_${MICRO_BATCH_SIZE}-seq_${SEQ_LENGTH}${TP_TAG}-cp_${CONTEXT_PARALLEL}-ep_${EXPERT_PARALLEL}-disp_${DISPATCHER}-gbs_${GLOBAL_BATCH_SIZE}-gpus_${GPU_COUNT}-profile_${PROFILE}${CASE_TAG}${OFFLOAD_TAG}${TORCH_THREAD_TAG}${GRAD_COMM_TAG}${METRIC_TAG}"
 RESULT_DIR="${RESULTS_ROOT}/${CASE_NAME}/node${NODE_RANK}"
 if [[ "${PRINT_RESULT_DIR}" == true ]]; then
@@ -628,7 +676,8 @@ EXPORT_NVLINK=false
 TRACE_MULTIMEM=false
 if [[ "$NSYS_POSTPROCESS" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
     EXPORT_NVLINK=$NVLINK_ONLY
-    TRACE_MULTIMEM=$PERSISTENT_RS_AG
+    # Only the eager FIFO exports CPU ticket rows. Graph runs use the Nsight kernel trace.
+    if [[ "$GRAPH_IMPL" == none ]]; then TRACE_MULTIMEM=$PERSISTENT_RS_AG; fi
 fi
 has_required_profile() {
     if [[ "$EXPORT_NVLINK" == true ]]; then
@@ -699,7 +748,7 @@ fi
 # The symmetric LDMC kernel averages the reduced shard before writing it.
 # Keep the existing scaling policy for expert groups and other backends.
 AVERAGE_IN_COLLECTIVE=false
-if [[ "${FSDP_LEVEL}" == 3 && "${SYMMETRIC_KERNEL_FLAG}" == --multimem && "$MODEL" == qwen-image-2.1 ]]; then
+if [[ "${FSDP_LEVEL}" == 3 && "${SYMMETRIC_KERNEL_FLAG}" == --multimem && "${DENSE}" == true ]]; then
     AVERAGE_IN_COLLECTIVE=true
 fi
 OVERRIDES=(
@@ -834,8 +883,12 @@ fi
 # and expert compute; only the expert choice of each token becomes uniform random.
 [[ "${FORCE_BALANCE}" == true ]] && OVERRIDES+=("model.moe_router_force_load_balancing=true")
 if [[ "$PERSISTENT_RS_AG" == true || "$LAUNCH_COMM_FIRST" == true ]]; then
-    if [[ "$FSDP_LEVEL" != 3 || "$CUDA_GRAPH" != off || -n "$OFFLOAD" ]]; then
-        echo "Native FSDP3 communication requires --fsdp 3 --cuda-graph off and GPU-resident buffers" >&2
+    if [[ "$CUDA_GRAPH" == on && ( "$GRAPH_IMPL" != full_iteration || "$LAUNCH_COMM_FIRST" == true ) ]]; then
+        echo "Persistent CUDA graphs require full_iteration without --launch-comm-first (launch events are eager only)" >&2
+        exit 2
+    fi
+    if [[ "$FSDP_LEVEL" != 3 || -n "$OFFLOAD" ]]; then
+        echo "Native FSDP3 communication requires --fsdp 3 and GPU-resident buffers" >&2
         exit 2
     fi
     if [[ -z "${MEGATRON_LM_DIR:-}" && -d "$REPO_ROOT/../megatron-lm/megatron/core" ]]; then
@@ -848,6 +901,8 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
         exit 2
     fi
     OVERRIDES+=("ddp.fsdp3_persistent_kernel_rs_ag=true")
+    [[ "$FSDP3_AG_RS_OVERLAP" == true ]] && OVERRIDES+=("ddp.fsdp3_ag_rs_overlap=true")
+    [[ "$FSDP3_TP_QOS" == true ]] && OVERRIDES+=("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true")
 fi
 if [[ "$LAUNCH_COMM_FIRST" == true ]]; then
     OVERRIDES+=("ddp.fsdp3_launch_comm_first=true")
@@ -927,6 +982,13 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
     COMMAND+=("${NUMA_WRAPPER[@]}")
 fi
 WORKER_ENV=()
+if [[ "$MODEL" == qwen-image-2.1 ]]; then
+    if [[ "$GRAPH_IMPL" == full_iteration ]]; then unset FSDP3_MULTIMEM_TRACE_DIR; fi
+    export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
+    export CUDA_DEVICE_MAX_COPY_CONNECTIONS="${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-32}"
+    WORKER_ENV+=("CUDA_DEVICE_MAX_CONNECTIONS=$CUDA_DEVICE_MAX_CONNECTIONS"
+                 "CUDA_DEVICE_MAX_COPY_CONNECTIONS=$CUDA_DEVICE_MAX_COPY_CONNECTIONS")
+fi
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
     if [[ "$TRACE_MULTIMEM" == true ]]; then
         WORKER_ENV+=("FSDP3_MULTIMEM_TRACE_DIR=$RESULT_DIR/multimem")
@@ -995,7 +1057,11 @@ INFO=(
     "num_microbatches=${NUM_MICROBATCHES}" "numa=${NUMA_MODE}" "offload=${OFFLOAD:-none}"
     "cpu_grad_accumulation=${CPU_GRAD_ACCUMULATION}" "cpu_optimizer=${CPU_OPTIMIZER}" "nvme=$([[ -n ${NVME_PATH} ]] && echo true || echo false)"
 )
-INFO+=("nvlink_only=$NVLINK_ONLY" "nsys_postprocess=$NSYS_POSTPROCESS")
+if [[ "$MODEL" == qwen-image-2.1 ]]; then
+    INFO+=("cuda_device_max_connections=$CUDA_DEVICE_MAX_CONNECTIONS"
+           "cuda_device_max_copy_connections=$CUDA_DEVICE_MAX_COPY_CONNECTIONS")
+fi
+INFO+=("fsdp3_ag_rs_overlap=$FSDP3_AG_RS_OVERLAP" "fsdp3_tp_qos=$FSDP3_TP_QOS" "nvlink_only=$NVLINK_ONLY" "nsys_postprocess=$NSYS_POSTPROCESS")
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
 if [[ -n "${NCCL_ALGO:-}${NCCL_SYM_KERNEL:-}" ]]; then
@@ -1040,6 +1106,8 @@ printf ' %q' "${COMMAND[@]}" >>"${RESULT_DIR}/command.txt"
 printf '\n' >>"${RESULT_DIR}/command.txt"
 cat >"${RESULT_DIR}/launch.json" <<JSON
 {"torch_thread":${TORCH_THREAD:-null},"model":"${MODEL_ID}","recipe":"${RECIPE}","run_name":"${RUN_NAME}","dtype":"${DTYPE}","fsdp":${FSDP_JSON},"fsdp_cpu_offload":${OFFLOAD_JSON},"fsdp_cpu_grad_accumulation":${CPU_GRAD_ACCUMULATION},"fsdp_cpu_optimizer":${CPU_OPTIMIZER},"fsdp_nvme":$([[ -n ${NVME_PATH} ]] && echo true || echo false),"data_parallel":"${DP_TAG}","create_all_gather_group":${OVERLAP},"create_reduce_scatter_group":${SEPARATE_RS},"nccl_ub":${SYMMETRIC},"num_layers":"${LAYERS_TAG}","attention":"${ATTENTION}","linear_attention_freq":"${LINEAR_ATTENTION_FREQ}","mtp_num_layers":${MTP_TAG},"num_moe_experts":"${EXPERTS_TAG}","force_balance":${FORCE_BALANCE},"cuda_graph":"${CUDA_GRAPH}","cuda_graph_impl":"${GRAPH_IMPL}","cuda_graph_modules":"${GRAPH_MODULES}","cuda_graph_trace":"${GRAPH_TRACE}","seq_length":${SEQ_LENGTH},"tensor_model_parallel_size":${TENSOR_PARALLEL},"sequence_parallel":${SEQUENCE_PARALLEL},"context_parallel_size":${CONTEXT_PARALLEL},"data_parallel_size":${DATA_PARALLEL},"expert_model_parallel_size":${EXPERT_PARALLEL},"dispatcher":"${DISPATCHER}","micro_batch_size":${MICRO_BATCH_SIZE},"global_batch_size":${GLOBAL_BATCH_SIZE},"num_microbatches":${NUM_MICROBATCHES},"gpu_count":${GPU_COUNT},"gpu_clocks":"${GPU_CLOCK_MODE}","nnodes":${NNODES},"node_rank":${NODE_RANK},"numa_mode":"${NUMA_MODE}","pytorch_cuda_alloc_conf":"${PYTORCH_CUDA_ALLOC_CONF:-}","nccl_graph_register":"${NCCL_GRAPH_REGISTER:-}","nccl_nvls_enable":"${NCCL_NVLS_ENABLE:-}","nvte_cutedsl_fused_grouped_mlp":"${NVTE_CUTEDSL_FUSED_GROUPED_MLP:-}","run_date":"${RUN_DATE}",
+"nccl_sym_ctas":"${NCCL_SYM_CTAS:-}","cuda_device_max_connections":"${CUDA_DEVICE_MAX_CONNECTIONS:-}","cuda_device_max_copy_connections":"${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-}",
+"fsdp3_ag_rs_overlap":$FSDP3_AG_RS_OVERLAP,"fsdp3_enable_qos_tensor_parallel_awareness":$FSDP3_TP_QOS,
 "nvlink_only":$NVLINK_ONLY,"nsys_postprocess":$NSYS_POSTPROCESS,"metric_frequency":${METRIC_FREQUENCY:-null},
 "fsdp_grad_comm_dtype":${GRAD_COMM_JSON}}
 JSON

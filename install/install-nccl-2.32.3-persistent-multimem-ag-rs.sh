@@ -36,7 +36,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Build NCCL 2.32.3 with one persistent CTA cluster for a dynamic FIFO of multimem tasks.
+Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
   --arch sm_100|sm_90     Default sm_100 (SM100a queue with FP8 support)
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
@@ -45,6 +45,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for a dynamic FIFO of multimem
   --check-only            Verify a previously built checkout, no patch or library rebuild
   --host-test             Compile the example and test API symbols without a GPU
   --smoke-test 2|4        Check results on this many visible NVLink GPUs
+  --graph-test 2|4        Capture one HBM plan and verify three replays per case
 
 Optional smoke test filters:
   --order rs-ag|ag-rs|both  Default rs-ag
@@ -68,16 +69,17 @@ while (( $# )); do
             [[ -z "$test_mode" ]] || die "choose only one test mode"
             test_mode=--host-only
             ;;
-        --arch|--dest|--cuda-home|--jobs|--smoke-test|--ctas|--order|--ag-type|--rs-type|--op|--trace-csv)
+        --arch|--dest|--cuda-home|--jobs|--graph-test|--smoke-test|--ctas|--order|--ag-type|--rs-type|--op|--trace-csv)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"
             case "$1" in
                 --arch) arch=$2 ;;
                 --dest) dest=$2 ;;
                 --cuda-home) cuda_home=$2 ;;
                 --jobs) jobs=$2 ;;
-                --smoke-test)
-                    [[ -z "$test_mode" && "$2" =~ ^(2|4)$ ]] || die "choose one --smoke-test 2 or 4"
+                --graph-test|--smoke-test)
+                    [[ -z "$test_mode" && "$2" =~ ^(2|4)$ ]] || die "choose one --graph-test or --smoke-test 2 or 4"
                     test_mode=$2
+                    if [[ "$1" == --graph-test ]]; then export NCCL_MULTIMEM_SMOKE_GRAPH=1; fi
                     ;;
                 *)
                     case "$1:$2" in
@@ -113,7 +115,7 @@ case "$arch" in
 esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
 [[ "$mode" != patch-only || -z "$test_mode" ]] || die "cannot test with --patch-only"
-[[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test"
+[[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test or --graph-test"
 [[ -f "$patch" ]] || die "missing $patch"
 if [[ "$mode" != patch-only ]]; then
     [[ -x "$cuda_home/bin/cuobjdump" && -x "$cuda_home/bin/nvcc" ]] || die "set --cuda-home to a CUDA toolkit"
@@ -153,13 +155,15 @@ fi
 [[ -f "$lib" ]] || die "missing $lib"
 grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs+cuda' "$lib" || die "incorrect version in $lib"
 exports="$(nm -D --defined-only "$lib")"
-for symbol in ncclMultimem{QueueSize,Check,Start,Submit,Wait,Query,Trace,Stop}; do
+for symbol in ncclMultimem{QueueSize,Check,Start,StartEx,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
-info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
-[[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
-echo "$kernel $info"
+for kernel in "$kernel" ncclSymkDevKernel_Persistent_Multimem_Plan; do
+    info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
+    [[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
+    echo "$kernel $info"
+done
 echo "Library: $lib"
 if [[ -n "$test_mode" ]]; then
     example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"

@@ -23,9 +23,17 @@ SCRIPTS = ROOT / "examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
     ],
 )
 @pytest.mark.parametrize(
-    "flags", [(), ("--persistent",), ("--launch-comm-first",), ("--persistent", "--launch-comm-first")]
+    "flags",
+    [
+        (),
+        ("--persistent",),
+        ("--persistent", "--cuda-graph", "off"),
+        ("--launch-comm-first",),
+        ("--persistent", "--launch-comm-first"),
+    ],
 )
 def test_persistent_flags(tmp_path, monkeypatch, script, gpu, build, n_fsdp, flags):
+    monkeypatch.delenv("CUDA_GRAPH", raising=False)
     inventory = "\n".join(f"{i}, GPU-{i:08d}, NVIDIA {gpu}" for i in range(8))
     smi = tmp_path / "nvidia-smi"
     smi.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(inventory)}\n")
@@ -36,10 +44,12 @@ def test_persistent_flags(tmp_path, monkeypatch, script, gpu, build, n_fsdp, fla
         "MEGATRON_LM_DIR",
         "NCCL_ALGO",
         "NCCL_SYM_KERNEL",
+        "NCCL_SYM_CTAS",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setenv("RESULTS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NVTE_BWD_LAYERNORM_SM_MARGIN", "2")
     run = subprocess.run(
         ["bash", str(SCRIPTS / script), *flags, "--dry-run"], cwd=ROOT, capture_output=True, text=True
     )
@@ -47,21 +57,177 @@ def test_persistent_flags(tmp_path, monkeypatch, script, gpu, build, n_fsdp, fla
     commands = [shlex.split(line) for line in run.stderr.splitlines() if line.startswith("command:")]
     if script.startswith("02"):
         ddp = commands.pop(0)
+        assert "NVTE_BWD_LAYERNORM_SM_MARGIN=2" in ddp
         assert "ddp.use_megatron_fsdp=false" in ddp
+        assert "ddp.average_in_collective=false" in ddp
         assert all("ddp.fsdp3_" not in arg and "persistent-multimem-ag-rs" not in arg for arg in ddp)
     assert len(commands) == n_fsdp
     for command in commands:
         assert "ddp.data_parallel_sharding_strategy=optim_grads_params" in command
         assert "ddp.nccl_ub=true" in command
+        assert "ddp.average_in_collective=true" in command
         fused = "--persistent" in flags
+        if script.startswith("02"):
+            assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={4 if fused else 2}" in command
         assert ("ddp.fsdp3_persistent_kernel_rs_ag=true" in command) == fused
         assert ("ddp.fsdp3_launch_comm_first=true" in command) == ("--launch-comm-first" in flags)
         assert ("ddp.fsdp3_all_gather_after_previous_layer_gradient_accumulation=true" in command) != fused
         libraries = [a for a in command if a.startswith("LD_PRELOAD=")]
         assert len(libraries) == int(fused)
         trace_paths = [arg for arg in command if arg.startswith("FSDP3_MULTIMEM_TRACE_DIR=")]
-        assert len(trace_paths) == int(fused)
-        if fused:
+        graph = fused and "--launch-comm-first" not in flags and "off" not in flags
+        assert ("model.cuda_graph_impl=full_iteration" in command) == graph
+        assert ("ddp.megatron_fsdp_cuda_graph_mode=true" in command) == graph
+        assert len(trace_paths) == int(fused and not graph)
+        if fused and not graph:
             assert trace_paths[0].endswith("/node0/multimem")
         if fused:
             assert f"/nccl-2.32.3-persistent-multimem-ag-rs/{build}/lib/libnccl.so.2" in libraries[0]
+
+
+@pytest.mark.unit
+def test_bf16_rs_filter_rejects_conflicting_precision():
+    run = subprocess.run(
+        ["bash", str(SCRIPTS / "01_baseline.sh"), "--bf16-rs-only", "--fp32-rs-only"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 2
+    assert "--bf16-rs-only and --fp32-rs-only are mutually exclusive" in run.stderr
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gpus,tp", [(4, 1), (8, 2), (8, 1)])
+@pytest.mark.parametrize("override", [None, 8])
+def test_hopper_bf16_rs_matrix(tmp_path, monkeypatch, gpus, tp, override):
+    inventory = "\n".join(f"{i}, GPU-{i:08d}, NVIDIA H800" for i in range(gpus))
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(inventory)}\n")
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("RESULTS_ROOT", str(tmp_path))
+    for key in ("CUDA_VISIBLE_DEVICES", "NCCL_SYM_CTAS", "MEGATRON_LM_DIR", "FSDP3_PERSISTENT_NCCL_LIB"):
+        monkeypatch.delenv(key, raising=False)
+    if override is not None:
+        monkeypatch.setenv("NCCL_SYM_CTAS", str(override))
+    if tp == 1:
+        runs = [["01_baseline.sh", "--bf16-rs-only"]]
+    else:
+        runs = [["02_tp_with_fsdp3.sh", "--fsdp3-tp-overlap-only", *opts] for opts in (["--bf16"], [])]
+    commands = []
+    for script, *args in runs:
+        run = subprocess.run(
+            ["bash", str(SCRIPTS / script), *args, "--persistent", "--launch-comm-first", "--dry-run"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert run.returncode == 0, run.stderr
+        commands.extend(shlex.split(line) for line in run.stderr.splitlines() if line.startswith("command:"))
+    assert len(commands) == 2
+    for command, fp8 in zip(commands, (False, True), strict=True):
+        assert f"--nproc_per_node={gpus}" in command
+        assert f"model.tensor_model_parallel_size={tp}" in command
+        assert f"train.global_batch_size={4 * (gpus // tp)}" in command
+        assert ("comm_overlap.tp_comm_overlap=true" in command) == (tp == 2)
+        assert ("mixed_precision.fp8_dot_product_attention=true" in command) == fp8
+        assert "ddp.data_parallel_sharding_strategy=optim_grads_params" in command
+        assert "ddp.average_in_collective=true" in command
+        assert "ddp.fsdp3_persistent_kernel_rs_ag=true" in command
+        assert "ddp.fsdp3_launch_comm_first=true" in command
+        expected = override or (4 if gpus // tp == 4 else 2)
+        assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={expected}" in command
+        if override is None:
+            assert not any(arg.startswith("NCCL_SYM_CTAS=") for arg in command)
+        else:
+            assert f"NCCL_SYM_CTAS={override}" in command
+        assert next(arg for arg in command if arg.startswith("ddp.megatron_fsdp_grad_comm_dtype=")).endswith(
+            "name:bf16}"
+        )
+
+
+@pytest.mark.parametrize(
+    "tp,gpus,ctas,qos",
+    [(1, 4, 4, False), (1, 8, 2, False), (2, 8, 4, False), (2, 8, 4, True), (2, 8, 1, True)],
+)
+def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos):
+    monkeypatch.delenv("CUDA_GRAPH", raising=False)
+    inventory = "\n".join(f"{i}, GPU-{i:08d}, NVIDIA H800" for i in range(gpus))
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(inventory)}\n")
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("NCCL_SYM_CTAS", str(ctas))
+    monkeypatch.setenv("RESULTS_ROOT", str(tmp_path))
+    case = ["01_baseline.sh", "--bf16-rs-only"] if tp == 1 else ["02_tp_with_fsdp3.sh"]
+    cmd = [
+        "bash",
+        str(SCRIPTS / case[0]),
+        *case[1:],
+        "--dry-run",
+        "--fsdp3-ag-rs-overlap",
+        "--fsdp3-ag-pause-cycles",
+        "128",
+        "--fsdp3-rs-pause-cycles",
+        "256",
+        "--nvlink-only",
+    ]
+    if qos:
+        cmd.append("--fsdp3-enable-qos-tensor-parallel-awareness")
+    run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    commands = [shlex.split(line) for line in run.stderr.splitlines() if line.startswith("command:")]
+    assert len(commands) == (1 if tp == 2 else 2)
+    for args in commands:
+        assert "ddp.fsdp3_persistent_kernel_rs_ag=true" in args
+        assert "ddp.fsdp3_ag_rs_overlap=true" in args
+        assert "model.cuda_graph_impl=full_iteration" in args
+        assert ("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true" in args) == qos
+        assert ("comm_overlap.tp_comm_overlap=true" in args) == (tp == 2)
+        assert f"NCCL_SYM_CTAS={ctas}" in args
+        assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * ctas}" in args
+        assert "NCCL_SYM_AG_STMC_PAUSE_CYCLES=128" in args
+        assert "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=256" in args
+        assert "--gpu-metrics-frequency=20000" in args
+        assert f"--gpu-metrics-set=file:{SCRIPTS}/nvlink.config" in args
+        assert "dist.create_all_gather_group=false" in args
+        assert all(len(part) <= 255 for arg in args if arg.startswith("--output=") for part in arg.split("/"))
+
+
+def test_nvlink_metrics_alias_matches_profile_filename():
+    config = SCRIPTS / "nvlink.config"
+    aliases = [
+        line.split(":", 1)[1].strip()
+        for line in config.read_text().splitlines()
+        if line.strip().startswith("- alias:")
+    ]
+    assert aliases == [config.stem]
+
+
+def test_nvlink_interval_totals_and_missing_counter(tmp_path):
+    import csv
+    import runpy
+    import sqlite3
+
+    module = runpy.run_path(str(SCRIPTS / "nvlink_intervals.py"))
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        "CREATE TABLE GPU_METRICS(typeId,metricId,timestamp,value);"
+        "CREATE TABLE TARGET_INFO_GPU_METRICS(typeId,metricId,metricName);"
+    )
+    for i, (key, direction) in enumerate(module["COLUMNS"].items()):
+        db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES(257,?,?)", (i, key))
+        for end in [0, 50_000, 100_000, 200_000]:
+            if end == 100_000 and not i:
+                continue
+            db.execute("INSERT INTO GPU_METRICS VALUES(257,?,?,?)", (i, end, 1250000 if direction == "RX" else 625000))
+    output = tmp_path / "metrics.csv"
+    module["export"](db, output, gpus=1, peak_gb_s=200)
+    db.close()
+    with output.open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["status"] for row in rows] == ["ok", "invalid", "gap"]
+    assert float(rows[0]["rx_pct"]) == 50 and float(rows[0]["tx_gb_s"]) == 50
+    assert rows[1]["rx_pct"] == rows[2]["tx_gb_s"] == ""

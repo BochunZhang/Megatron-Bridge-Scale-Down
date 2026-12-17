@@ -1,13 +1,54 @@
 # NCCL 2.32.3 Persistent Multimem
 
-补丁基于 NCCL `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`）。入口 `ncclSymkDevKernel_Persistent_Multimem_Kernel` 在一个 CTA cluster 上持续消费有序队列。队列为空时等待新任务，收到退出标志并处理完最后一个任务后退出。普通 NCCL 集合通信的调度保持原样。
+## 版本选择
+
+无后缀的 [安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs.sh) 和 [补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs.patch) 始终对应当前实现。下次升级时给这一对文件追加历史版本号。当前库同时导出 HBM Plan 和原有 FIFO 接口。
+
+历史 [v1 脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v1.sh) 和 [v1 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v1.patch) 默认使用带 `-v1` 的目录。两个补丁各自基于干净的 NCCL `v2.32.3-1`，不能叠加。若旧 FIFO 已占用默认路径，请用 `--dest` 给新版本指定干净目录，并用 `FSDP3_PERSISTENT_NCCL_LIB` 指向新库。
+
+## 静态 HBM Plan
+
+每个 rank 在 capture 前调用 `ncclMultimemPlanCreate`，传入同序的 `ncclMultimemPlanTask_t[]`。每个元素包含原有 AG/RS 描述符、`pauseCycles` 和 `qos`（0/1）。创建时校验并上传一次，返回后可释放 CPU 数组。每组 CTA 数可选 1/2/4/8。`rsPrefix=0` 按序执行，非零表示前缀为 RS、其余为独立 AG，两组各用相同数量的 CTA，总计最多 8 个。
+
+```cpp
+// 示意，正式调用需检查每个 CUDA 和 NCCL 返回值。
+ncclMultimemPlanTask_t batch[] = {{rsTask, 0, 1}, {agTask, 64, 0}};
+ncclMultimemPlan_t plan;
+ncclMultimemPlanCreate(&plan, comm, dev, 2, 0, batch, 2);
+cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+ncclMultimemPlanLaunch(plan, stream);
+cudaStreamEndCapture(stream, &graph);
+cudaGraphInstantiate(&exec, graph, 0);
+cudaGraphDestroy(graph);
+// 每轮所有 rank 在输入就绪后按相同顺序提交。输出由同一流或后继事件消费。
+cudaGraphLaunch(exec, stream);
+// 结束所有回放后
+cudaStreamSynchronize(stream);
+cudaGraphExecDestroy(exec);
+ncclMultimemPlanDestroy(plan);
+```
+
+`ncclSymkDevKernel_Persistent_Multimem_Plan` 每次从第一个任务开始，执行完整批次后退出。没有主机轮询、tail、stop、逐任务 ticket 或 trace。整批输入需要事先就绪。保持 communicator、device communicator、window 和数据地址有效，禁止并发使用同一组 barrier。地址、形状或策略改变时重建 Plan 并重新捕获。QoS 使用原有 TE 共享计数器，调用方负责平衡进入和退出，避免依赖正在暂停的通信来解除暂停。
+
+```bash
+installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+bash "$installer" --arch sm_90 --host-test
+bash "$installer" --arch sm_90 --check-only --graph-test 2 --order both --ctas 2 --ag-type bf16 --rs-type bf16 --op sum
+NCCL_MULTIMEM_SMOKE_SPLIT=1 bash "$installer" --arch sm_90 --check-only --graph-test 2 --order rs-ag --ctas 2 --ag-type bf16 --rs-type bf16 --op sum
+```
+
+SM100 改用 `--arch sm_100`。Graph 测试检查单节点捕获，每组清空输出后连续回放三轮，逐轮检查 AG、RS 和边界。测试覆盖 QoS 开关但不制造 TP 竞争。使用 `--smoke-test` 单独验证旧 FIFO 接口。
+
+## v1 动态 FIFO
+
+补丁基于 NCCL `v2.32.3-1`（`12df1a11afad322be5a204a2db890161cbf8131d`）。入口 `ncclSymkDevKernel_Persistent_Multimem_Kernel` 在一个 CTA cluster 上消费有序队列，支持将独立的 RS 和 AG 分给两组 CTA。队列为空时等待新任务，收到退出标志并处理完最后一个任务后退出。普通 NCCL 集合通信的调度保持原样。
 
 ## 构建与验证
 
 安装脚本和参数名沿用之前的版本。新 ABI 取代固定 RS/AG 接口。请给旧安装保留原目录，用 `--dest` 另建干净的 checkout，并让 Bridge 和 Megatron-LM 同步升级。CUDA 13、Python 3、Linux。
 
 ```bash
-installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs-v1.sh
 dest="$PWD/nccl/multimem-queue"
 bash "$installer" --dest "$dest" --arch sm_90 --jobs 8 --host-test
 bash "$installer" --dest "$dest" --arch sm_90 --check-only --smoke-test 2 \
@@ -42,15 +83,32 @@ export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 
 ## FSDP3
 
+Dense 文本模型使用 `--persistent` 时默认启用 `model.cuda_graph_impl=full_iteration`，可显式传 `--cuda-graph off`。Bridge 捕获前向和反向，优化器由独立开关控制。单独指定 `--launch-comm-first` 时默认走 eager，显式同时要求 graph 会报错。该选项依赖 CUDA launch completion event，不能用整批完成事件替代。
+
+```bash
+cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
+NCCL_SYM_CTAS=2 bash "$cases/01_baseline.sh" --persistent --fsdp3-ag-rs-overlap --cuda-graph on
+```
+
+Megatron-LM 在预热阶段统计描述符所需容量。训练和验证各自持有独立 HBM 存储。捕获时通过 `ncclMultimemPlanRecord` 编码实际的输入、输出地址并录制 kernel，结束捕获后在首次 replay 前一次性上传。必须在对称注册完成后至少预热一轮。超出预热容量会报错。Graph 使用整批完成事件触发梯度累加，不支持逐 RS ticket 或 FIFO 的逐任务 trace。可在 Nsight Systems 中检查 `ncclSymkDevKernel_Persistent_Multimem_Plan`。
+
+### Eager FIFO
+
 ```bash
 cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
 bash "$cases/01_baseline.sh" --persistent --launch-comm-first
 bash "$cases/02_tp_with_fsdp3.sh" --persistent --launch-comm-first --bf16
 ```
 
-`--persistent` 仍对应 `ddp.fsdp3_persistent_kernel_rs_ag`。手动注册之前走预热路径。注册后，每次 gather 或 flush 在同一通信流上按顺序提交所有精度的 RS，再提交所有 AG。同一 communicator 的连续任务共用一个 grid，允许单独一类操作。每次调度关闭队列，避免常驻空转跨越训练步、同步点和 profiler 边界。梯度累加流在第 i 个 RS 完成后就能执行对应的 add，并记录该桶的回收事件。参数使用等待通信流的 grid 完成事件。可选 `--launch-comm-first` 让计算流只等本次调度的第一次启动。
+`--persistent` 仍对应 `ddp.fsdp3_persistent_kernel_rs_ag`。手动注册之前走预热路径。注册后，默认在同一通信流上按顺序提交所有精度的 RS，再提交所有 AG。同一 communicator 的连续任务共用一个 grid，允许单独一类操作。每次调度关闭队列，避免常驻空转跨越训练步、同步点和 profiler 边界。梯度累加流在第 i 个 RS 完成后就能执行对应的 add，并记录该桶的回收事件。参数使用等待通信流的 grid 完成事件。可选 `--launch-comm-first` 让计算流只等本次调度的第一次启动。
 
-## Nsight Systems
+### Hopper 的 CTA 和梯度平均
+
+FSDP-3 依据传给队列的进程组大小选择 CTA。Hopper 上 4 个 rank 使用 4 CTA，8 个 rank 使用 2 CTA。8 卡 TP2 的两个 DP4 组各用 4 CTA。其他组大小及其他架构沿用 2 CTA。显式设置 `NCCL_SYM_CTAS` 可覆盖自动选择，复现实验前应取消该变量。每个 CTA 仍为 256 线程。
+
+在 NCCL 2.32.3 环境中，`run_pretrain_fsdp3.sh` 的 dense FSDP-3 `--multimem` 训练默认使用 `ddp.average_in_collective=true`。LDMC 的 AVG 在写回时对归约结果乘以组大小的倒数。原版和持久队列路径都不再对每个输入梯度桶单独执行 `mul_`。可通过 `--override ddp.average_in_collective=false` 复测预乘 + SUM。Bridge 在较旧 NCCL 上保留原有的对称注册兼容处理。
+
+## Eager FIFO 的 Nsight Systems 标注
 
 每个 CTA 的线程 0 在执行 device 函数前后读取 `%globaltimer`。时间覆盖该函数内部同步，额外的跨任务同步不算入任务。Bridge 的 nsys 入口自动为采集区间写 `multimem/rank-*.csv`，按 GPU UUID 通过 `TIME_DOMAIN` 和 `TIME_SYNCHRONIZATION` 校准到报告时钟。每个 grid 匹配同一 GPU 上的启动次序，严格核对 CTA、序号、先后关系和 kernel 边界。保留原始报告，生成 `multimem/tasks.nvtxt`。装有 ImportNvtxt 时自动生成 `multimem/tasks.nsys-rep`，在 Persistent multimem tasks 下按 rank/CTA 查看。NVTXT 标签使用原生 device 函数名，精度、操作、层号等见 CSV。
 
@@ -65,3 +123,23 @@ ImportNvtxt --cmd merge -i run.nsys-rep -n run.nvtxt -o marked.nsys-rep
 ```
 
 冒烟测试使用同次采集的 `smoke.csv` 代替 `multimem/rank-*.csv`，并省略 `--launch-json`。工具依据 Nsight Systems 2026.6.1 的实验性校准表，缺失或异常时直接报错。
+
+## 并发 AG/RS、运行时限速和 TP QoS
+
+使用 [07 实验入口](../examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/run_ag_rs_overlap.sh)。新构建保留原 FIFO API。开启并发、限速或 QoS 需要额外的 `ncclMultimemStartEx`。请用独立目录构建 NCCL。
+
+```bash
+export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
+cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
+NCCL_SYM_CTAS=4 bash "$cases/01_baseline.sh" --bf16-rs-only --fsdp3-ag-rs-overlap --launch-comm-first --nvlink-only
+NCCL_SYM_CTAS=4 bash "$cases/02_tp_with_fsdp3.sh" --fsdp3-ag-rs-overlap --launch-comm-first \
+    --fsdp3-enable-qos-tensor-parallel-awareness --fsdp3-ag-pause-cycles 128 --fsdp3-rs-pause-cycles 256 --nvlink-only
+```
+
+- `--fsdp3-ag-rs-overlap` 自动启用 persistent。`NCCL_SYM_CTAS=c` 表示每个方向的 CTA 数，支持 1、2、4。混合 grid 内 `[0,c)` 负责 RS，`[c,2c)` 负责 AG。各自从 0 开始划分数据，物理 CTA 使用不同的 LSA barrier。单类 grid 仍使用 c 个 CTA。Hopper 的 RMSNorm 反向 SM margin 随混合 grid 加倍。
+- `ncclMultimemStartEx` 的最后四个参数为 RS 前缀长度、AG pause、RS pause 和 QoS 掩码（AG 位 1、RS 位 2）。前缀为零时保留动态 FIFO。非零时提交一批独立缓冲区，先 RS 再 AG，合计等于 capacity，在等待任何 ticket 之前关闭。两组同时处理各自第 i 项，短列表用完后仍参与轮次同步。全部 rank 完成当前轮后才推进连续完成序号。`ncclMultimemTrace` 接收方向内 CTA ID，训练 CSV 转成物理 CTA ID。
+- `NCCL_SYM_AG_STMC_PAUSE_CYCLES` 和 `NCCL_SYM_RS_LDMC_PAUSE_CYCLES` 可分别设置 0 至 4294967295 的 SM 时钟周期，默认均为 0。两个脚本提供对应的 `--fsdp3-ag-pause-cycles` 和 `--fsdp3-rs-pause-cycles`。Megatron 初始化时读取，NCCL 每次启动均接收运行时数值。两项独立组合成原版、pause、QoS、QoS + pause 四条路径。
+- `--fsdp3-enable-qos-tensor-parallel-awareness` 默认为关闭。限 TP>1、SP 和 TE Userbuffers overlap，当前每进程一张 GPU。用 [TE 构建脚本](build-te-2.21.0-tp-qos.sh) 在 TE 2.21.0 同一套 Linux/Ninja 编译环境下重新编译 Userbuffers，参数依次为源码根目录、已有的 CMake/Ninja 构建目录、全新输出目录。将输出目录下的 `overlay` 加到 `PYTHONPATH` 最前面。未打补丁的 NCCL 或 TE 在启用 QoS 时会被拒绝。
+- NCCL 初始化时保存每 GPU 的设备全局变量地址。Megatron 向 TE 注册同一个地址。TE 在实际通信流上包围 Userbuffers 发送、接收、AG、RS 及分块通信，先原子加一，完成后减一。persistent 的 warp 在第一个数据块前、每 8 条主循环 multimem 操作后及尾部操作前检查计数器，非零时等待。已发出的操作仍可完成。`multimem/qos-<rank>.json` 给出采集步增减次数和两个方向的 warp 等待次数。计数器在采集边界必须归零。
+- `--nvlink-only` 只采集 NVLink GPU metrics，保留 CUDA/NVTX 时间线。20 kHz 的目标间隔为 50 µs。`nvlink-intervals.csv` 使用实际相邻时间戳和每方向 request、response 的 user、protocol 四项字节总和计算 GB/s。百分比按单卡单向标称带宽归一化（H800 为 200 GB/s），原始子计数器保留在 `nvlink.sqlite`。缺失或过长间隔标为 invalid 或 gap，留空数值。整卡计数含 TP 和 FSDP 两类流量。
+- 矩阵脚本接收 `4` 或 `8`，可加 `--dry-run`。每项均测 BF16 和 FP8、BF16 AVG RS。Case 1 和 2 分别测 DP4 和 DP8。Case 3 和 4 均为 TP2 + DP4，只有 Case 4 开启 TP QoS。矩阵关闭固定 pause。使用 `NCCL_MULTIMEM_SMOKE_SPLIT=1` 运行安装器的 `--check-only --smoke-test 2 --ctas 4 --order rs-ag` 可在独立测试中检查拆分网格、不同精度与尾部，测试时不要设置 `--trace-csv`。

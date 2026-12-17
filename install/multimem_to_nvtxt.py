@@ -136,20 +136,33 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_
                 tasks[ticket][cta] = row
             if set(tasks) != set(range(1, len(tasks) + 1)):
                 raise ValueError("Non-contiguous completion tickets")
-            previous = begin
+            # Split grids have one contiguous RS prefix and one AG suffix.
+            # Both start at the grid boundary, preserving order within each half.
+            width = len(tasks[1])
+            split = width * 2 == count
+            if width not in (1, 2, 4, 8) or (not split and width != count):
+                raise ValueError("Missing CTA timestamps")
+            previous = [begin, begin]
+            saw_gather = False
             sms: dict[int, int] = {}
             for ticket, lanes in sorted(tasks.items()):
-                if set(lanes) != set(range(count)):
+                is_ag = next(iter(lanes.values()))["name"] == AG
+                if split and ((not is_ag and saw_gather) or (is_ag and ticket == 1)):
+                    raise ValueError("Missing CTA timestamps or invalid split order")
+                saw_gather |= is_ag
+                cohort = int(split and is_ag)
+                first = cohort * width
+                if set(lanes) != set(range(first, first + width)):
                     raise ValueError("Missing CTA timestamps")
                 if len({(r["name"], r["dtype"], r["op"], r.get("label")) for r in lanes.values()}) != 1:
                     raise ValueError("CTAs disagree on task")
-                latest = previous
+                latest = previous[cohort]
                 for cta, row in sorted(lanes.items()):
                     name, sm = row["name"], int(row["sm"])
                     if name not in COLORS or sm < 0 or sms.setdefault(cta, sm) != sm:
                         raise ValueError("Unknown task or CTA moved between SMs")
                     left, right = (session_time(int(row[key]), paths[gpu]) for key in ("start", "end"))
-                    if not previous <= left < right <= end:
+                    if not previous[cohort] <= left < right <= end:
                         raise ValueError(
                             f"Invalid time bounds on rank {rank}, grid {launch}, task {ticket}, CTA {cta}"
                         )
@@ -160,7 +173,9 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_
                         named.add(tid)
                     message, color = _task_style(row, training_dtype)
                     events.append(f'RangeStartEnd, {left}, {right}, {tid}, {color}, "{message}"')
-                previous = latest
+                previous[cohort] = latest
+            if split and (not saw_gather or len(set(sms.values())) != count):
+                raise ValueError("Missing CTA timestamps or split cohorts reuse an SM")
     return "\n".join(events) + "\n"
 
 

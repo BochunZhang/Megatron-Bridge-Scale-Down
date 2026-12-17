@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Eager Qwen-Image 2.1 training entry point for the shared FSDP3 launcher."""
+"""Qwen-Image 2.1 training entry point for the shared FSDP3 launcher."""
 
 import logging
 import os
@@ -22,6 +22,7 @@ from functools import partial
 from pathlib import Path
 
 import torch
+from megatron.core.tensor_parallel.random import get_all_rng_states, get_cuda_rng_tracker
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
@@ -76,13 +77,22 @@ class _Data(DatasetProvider):
 
 
 class _Step:
-    def __init__(self, resolution):
+    def __init__(self, resolution, *, full_iteration: bool):
+        self.full_iteration = full_iteration
         self.grid = (1, resolution // 16, resolution // 16)
         self.generator = None
 
     def __call__(self, data_iterator, model):
         if self.generator is None:
-            self.generator = torch.Generator(device="cuda").manual_seed(9234 + torch.distributed.get_rank())
+            seed = 9234 + torch.distributed.get_rank()
+            if self.full_iteration:
+                # FullCudaGraphWrapper registers tracked generators before capture.
+                # Keep flow noise rank-local and advance it on every replay.
+                name = "qwen-image-flow-noise"
+                get_cuda_rng_tracker().add(name, seed)
+                self.generator = get_all_rng_states()[name]
+            else:
+                self.generator = torch.Generator(device="cuda").manual_seed(seed)
         loss = mock_flow_loss(
             model, next(data_iterator), grid=self.grid, generator=self.generator, model_dtype=torch.bfloat16
         )
@@ -129,7 +139,16 @@ def main() -> None:
         raise ValueError("Expected serial persistent FSDP3 with BF16 RS")
     cfg.model.register_pre_wrap_hook(_wrap_layers)
     dry = os.getenv("QWEN_IMAGE_VALIDATE_ONLY") == "1"
-    run_config(config=cfg, mode="pretrain", step_func=_Step(size), dryrun=dry, dryrun_world_size=4 if dry else None)
+    full_iteration = cfg.model.cuda_graph_impl == "full_iteration"
+    if full_iteration and (cfg.model.cuda_graph_warmup_steps < 2 or not cfg.ddp.megatron_fsdp_cuda_graph_mode):
+        raise ValueError("Persistent full_iteration needs FSDP graph mode and warmup after registration")
+    run_config(
+        config=cfg,
+        mode="pretrain",
+        step_func=_Step(size, full_iteration=full_iteration),
+        dryrun=dry,
+        dryrun_world_size=int(os.environ.get("WORLD_SIZE", "4")) if dry else None,
+    )
 
 
 if __name__ == "__main__":
