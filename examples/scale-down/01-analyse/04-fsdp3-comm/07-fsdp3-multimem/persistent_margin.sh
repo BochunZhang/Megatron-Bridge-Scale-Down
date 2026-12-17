@@ -9,7 +9,7 @@ set_hopper_persistent_margin() {
     ctas=${NCCL_SYM_CTAS-$default_ctas}
     case "$ctas" in
         1|2|4) ;;
-        8) [[ "$dual" == false ]] || { echo "Invalid CTA count for overlap" >&2; return 2; } ;;
+        6|8) [[ "$dual" == false ]] || { echo "Invalid CTA count for overlap" >&2; return 2; } ;;
         *) echo "Invalid NCCL_SYM_CTAS for persistent kernel: $ctas" >&2; return 2 ;;
     esac
     [[ "$dual" == false ]] || ctas=$((2 * ctas))

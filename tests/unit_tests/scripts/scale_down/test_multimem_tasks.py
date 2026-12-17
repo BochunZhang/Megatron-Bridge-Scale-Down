@@ -131,3 +131,11 @@ def test_disjoint_cta_sets_can_overlap(trace):
     rows[4]["cta"] = "0"
     with pytest.raises(ValueError):
         convert(db, rows)
+
+
+def test_six_ctas_are_shared_by_serial_rs_and_ag(trace):
+    db, rows = trace
+    db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=6")
+    six = [dict(row, cta=str(i), sm=str(7 + i)) for row in rows[::2] for i in range(6)]
+    text = convert(db, six)
+    assert text.count(RS) == text.count(AG) == 12

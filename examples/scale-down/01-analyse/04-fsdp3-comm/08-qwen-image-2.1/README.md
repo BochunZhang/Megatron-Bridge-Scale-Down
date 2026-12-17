@@ -46,14 +46,17 @@ modeled counts, not GPU measurements.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Hopper | 4 | 4 | 4 | 4 | 4 |
 | Hopper | 8 | 2 | 2 | 2 | 2 |
-| GB200 | 4 | 8 | 4 | 6 | 8 |
+| GB200 | 4 | 8 | 4 | 6 | 6 |
 | GB200 | 8 | 4 | 2 | 4 | 4 |
 | GB200 | 16 | 2 | 1 | 2 | 2 |
 | GB200 | 32 | 1 | 1 | 1 | 1 |
 | GB200 | 72 | 1 | 1 | 1 | 1 |
 
-The serial kernel reuses one cluster for both operations. Choose the
-largest supported width from 1, 2, 4 and 8 within the ceiling. On GB200
+The serial kernel reuses one cluster for both operations. GB200 DP4 uses
+`max(4, 6) = 6` for every AG and RS, even in batches with only one direction.
+Rebuild the current NCCL patch and update Megatron-LM before using six CTAs.
+For other configurations the launcher retains the previous default, the
+largest width from 1, 2, 4 and 8 within the ceiling. On GB200
 at DP24 or above both modeled operations use one CTA, so use one.
 Set `NCCL_SYM_CTAS` to override this choice. Only Hopper derives the TE
 backward LayerNorm SM margin from this setting.

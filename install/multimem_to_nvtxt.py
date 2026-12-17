@@ -126,7 +126,7 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_
         if gpu not in paths or set(launches[gpu]) != set(range(len(kernels[gpu]))):
             raise ValueError(f"Missing calibrated clock or launch on rank {rank}")
         for launch, (begin, end, count) in enumerate(kernels[gpu]):
-            if count not in (1, 2, 4, 8):
+            if count not in (1, 2, 4, 6, 8):
                 raise ValueError(f"Unexpected grid size {count}")
             tasks: dict[int, dict[int, dict[str, str]]] = defaultdict(dict)
             for row in launches[gpu][launch]:
@@ -140,7 +140,7 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_
             # Both start at the grid boundary, preserving order within each half.
             width = len(tasks[1])
             split = width * 2 == count
-            if width not in (1, 2, 4, 8) or (not split and width != count):
+            if width not in (1, 2, 4, 6, 8) or (not split and width != count):
                 raise ValueError("Missing CTA timestamps")
             previous = [begin, begin]
             saw_gather = False

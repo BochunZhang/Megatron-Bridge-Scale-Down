@@ -1,6 +1,6 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..7494fa0d8ec20459dd5348a6c1103089ce36ae6e
+index 0000000000000000000000000000000000000000..fd7b192e50f72cbe08b28d3ae5ba4a76129dd1f9
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 @@ -0,0 +1,416 @@
@@ -321,7 +321,7 @@ index 0000000000000000000000000000000000000000..7494fa0d8ec20459dd5348a6c1103089
 +    else if (!std::strcmp(key, "--op")) opArg = value;
 +    else if (!std::strcmp(key, "--ctas")) {
 +      ctasArg = std::atoi(value);
-+      REQUIRE(ctasArg == 1 || ctasArg == 2 || ctasArg == 4 || ctasArg == 8);
++      REQUIRE(ctasArg == 1 || ctasArg == 2 || ctasArg == 4 || ctasArg == 6 || ctasArg == 8);
 +    } else if (!std::strcmp(key, "--trace-csv")) csv = value;
 +    else fail("unknown argument", __LINE__);
 +  }
@@ -374,7 +374,7 @@ index 0000000000000000000000000000000000000000..7494fa0d8ec20459dd5348a6c1103089
 +  for (bool rsFirst : {true, false}) {
 +    if (std::strcmp(orderArg, "both") && std::strcmp(orderArg, rsFirst ? "rs-ag" : "ag-rs"))
 +      continue;
-+    for (int ctas : {1, 2, 4, 8}) {
++    for (int ctas : {1, 2, 4, 6, 8}) {
 +      if (ctasArg && ctas != ctasArg) continue;
 +      for (auto op : {ncclSum, ncclAvg, ncclMin, ncclMax}) {
 +        const char* opName = op == ncclSum ? "sum" : op == ncclAvg ? "avg" : op == ncclMin ? "min" : "max";
@@ -949,7 +949,7 @@ index 091805e4410782740eeb82c451341b99df7ba868..3d36aa9ddc6b5d9518bdc86aa5568ed5
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b077802b50133d6df7d87cd0a01064889..fba017c00f40c67a5a8508f64ea770e72f2bf74a 100644
+index 1392971b077802b50133d6df7d87cd0a01064889..533927e59ef044760c1736b89c3baf78c9b6c77f 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1113,7 +1113,7 @@ index 1392971b077802b50133d6df7d87cd0a01064889..fba017c00f40c67a5a8508f64ea770e7
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream) {
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
-+      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2) ||
++      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2) ||
 +      !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||
 +      (uintptr_t)host % alignof(MultimemPlanEntry) || (uintptr_t)device % alignof(MultimemPlanEntry))
 +    return ncclInvalidArgument;
@@ -1133,7 +1133,7 @@ index 1392971b077802b50133d6df7d87cd0a01064889..fba017c00f40c67a5a8508f64ea770e7
 +  if (!out) return ncclInvalidArgument;
 +  *out = nullptr;
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
-+      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2))
++      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2))
 +    return ncclInvalidArgument;
 +  NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
 +  const size_t bytes = sizeof(MultimemPlanEntry) * count;
@@ -1194,7 +1194,7 @@ index 1392971b077802b50133d6df7d87cd0a01064889..fba017c00f40c67a5a8508f64ea770e7
 +  if (qosMask > 3 || rsPrefix >= capacity || (rsPrefix && ctas > MultimemMaxCtas / 2))
 +    return ncclInvalidArgument;
 +  if (!storage || (uintptr_t)storage % alignof(MultimemQueue) || !ncclMultimemQueueSize(capacity) ||
-+      !comm || !stream || !started || (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 8))
++      !comm || !stream || !started || (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8))
 +    return ncclInvalidArgument;
 +  cudaStreamCaptureStatus capture;
 +  CUDACHECK(cudaStreamIsCapturing(stream, &capture));

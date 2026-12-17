@@ -49,7 +49,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
 
 Optional smoke test filters:
   --order rs-ag|ag-rs|both  Default rs-ag
-  --ctas 1|2|4|8          Default all, shared by RS and AG
+  --ctas 1|2|4|6|8        Default all, shared by RS and AG
   --ag-type TYPE          Default bf16
   --rs-type TYPE          Default all supported types
   --op sum|avg|min|max    Default all, min/max require bf16 or f16
@@ -83,7 +83,7 @@ while (( $# )); do
                     ;;
                 *)
                     case "$1:$2" in
-                        --ctas:1|--ctas:2|--ctas:4|--ctas:8|--order:rs-ag|--order:ag-rs|--order:both|--op:sum|--op:avg|--op:min|--op:max|--trace-csv:*) ;;
+                        --ctas:1|--ctas:2|--ctas:4|--ctas:6|--ctas:8|--order:rs-ag|--order:ag-rs|--order:both|--op:sum|--op:avg|--op:min|--op:max|--trace-csv:*) ;;
                         --ag-type:*|--rs-type:*)
                             [[ "$2" =~ ^(bf16|f16|f32|f8e4m3|f8e5m2)$ ]] || die "unsupported type $2"
                             ;;

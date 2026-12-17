@@ -8,7 +8,7 @@
 
 ## 静态 HBM Plan
 
-每个 rank 在 capture 前调用 `ncclMultimemPlanCreate`，传入同序的 `ncclMultimemPlanTask_t[]`。每个元素包含原有 AG/RS 描述符、`pauseCycles` 和 `qos`（0/1）。创建时校验并上传一次，返回后可释放 CPU 数组。每组 CTA 数可选 1/2/4/8。`rsPrefix=0` 按序执行，非零表示前缀为 RS、其余为独立 AG，两组各用相同数量的 CTA，总计最多 8 个。
+每个 rank 在 capture 前调用 `ncclMultimemPlanCreate`，传入同序的 `ncclMultimemPlanTask_t[]`。每个元素包含原有 AG/RS 描述符、`pauseCycles` 和 `qos`（0/1）。创建时校验并上传一次，返回后可释放 CPU 数组。串行模式可选 1/2/4/6/8 个 CTA，AG 和 RS 共用这一数量。重叠模式每组可选 1/2/4 个 CTA。`rsPrefix=0` 按序执行，非零表示前缀为 RS、其余为独立 AG，两组各用相同数量的 CTA，总计最多 8 个。
 
 ```cpp
 // 示意，正式调用需检查每个 CUDA 和 NCCL 返回值。

@@ -55,8 +55,11 @@ ctas=1
 for candidate in 2 4 8; do
     if (( candidate <= limit )); then ctas=$candidate; fi
 done
+# GB200 DP4, 16 MiB per rank: STMC selects 4 CTAs and LDMC selects 6.
+# The serial persistent grid must accommodate both directions.
+if (( budget == 32 && gpu == 4 )); then ctas=6; fi
 export NCCL_SYM_CTAS="${NCCL_SYM_CTAS:-$ctas}"
-case "$NCCL_SYM_CTAS" in 1|2|4|8) ;; *) die "Expected NCCL_SYM_CTAS=1, 2, 4 or 8";; esac
+case "$NCCL_SYM_CTAS" in 1|2|4|6|8) ;; *) die "Expected NCCL_SYM_CTAS=1, 2, 4, 6 or 8";; esac
 if (( budget == 16 )); then
     source "$script_dir/../07-fsdp3-multimem/persistent_margin.sh"
     set_hopper_persistent_margin "$gpu" false
