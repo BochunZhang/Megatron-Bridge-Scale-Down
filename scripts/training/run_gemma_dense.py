@@ -14,6 +14,7 @@ from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.recipes.utils.dataset_utils import build_dataset_config
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import TokenizerConfig
+from megatron.bridge.training.mixed_precision import bf16_mixed
 
 
 LOG = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ def main() -> None:
     """Launch mock LM pretraining without resolving a gated HF checkpoint."""
     logging.basicConfig(level=logging.INFO)
     cfg = _pretrain_common()
+    cfg.mixed_precision = bf16_mixed()
     cfg.model = _provider(sys.argv[1])
     cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=cfg.model.vocab_size)
     cfg.dataset = build_dataset_config(cfg, "mock")
