@@ -56,6 +56,8 @@ class QwenImage21Provider(TransformerConfig, ModelProviderMixin[QwenImage21Model
     dit_config: dict = field(default_factory=dict)
     seq_length: int | None = None
     vocab_size: int | None = None
+    # Bridge's first-step memory report pads the NullTokenizer vocabulary.
+    make_vocab_size_divisible_by: int = 1
     should_pad_vocab: bool = False
     share_embeddings_and_output_weights: bool = False
 
