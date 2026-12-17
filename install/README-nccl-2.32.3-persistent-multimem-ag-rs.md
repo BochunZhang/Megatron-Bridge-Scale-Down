@@ -6,6 +6,19 @@
 
 历史 [v1 脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v1.sh) 和 [v1 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v1.patch) 默认使用带 `-v1` 的目录。两个补丁各自基于干净的 NCCL `v2.32.3-1`，不能叠加。若旧 FIFO 已占用默认路径，请用 `--dest` 给新版本指定干净目录，并用 `FSDP3_PERSISTENT_NCCL_LIB` 指向新库。
 
+## 同步与共享内存
+
+当前版 FIFO 和 HBM Plan 只用静态共享内存，启动时动态共享内存为 0。每个 grid 仍为一个 cluster，CTA 实际放置由 GPU 决定。串行模式保留原生 STMC/LDMC 每个 channel 的开闭 LSA barrier，去掉轮次末额外的系统 fence 和全 rank barrier。Plan 仅在相邻任务间执行本地 cluster 同步。FIFO 在本地 CTA 汇合后用 release.sys 发布完成序号。并行分组仍使用独立的跨 rank 轮次 barrier，空闲 CTA 也参与。完成事件和 ticket 只表示本 rank 的完成。
+
+下面的依赖测试在同一组缓冲上连续执行 BF16 RS AVG、AG、RS SUM、AG。FIFO 测试回绕复用，Graph 每种形状验证 16 次回放，同时检查捕获节点的动态共享内存为零。使用当前版安装脚本构建后运行。
+
+```bash
+for mode in --smoke-test --graph-test; do
+    NCCL_MULTIMEM_SMOKE_CHAIN=1 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh \
+        --arch sm_90 --check-only "$mode" 2 --order rs-ag --ag-type bf16 --rs-type bf16 --op avg
+done
+```
+
 ## 静态 HBM Plan
 
 每个 rank 在 capture 前调用 `ncclMultimemPlanCreate`，传入同序的 `ncclMultimemPlanTask_t[]`。每个元素包含原有 AG/RS 描述符、`pauseCycles` 和 `qos`（0/1）。创建时校验并上传一次，返回后可释放 CPU 数组。串行模式可选 1/2/4/6/8 个 CTA，AG 和 RS 共用这一数量。重叠模式每组可选 1/2/4 个 CTA。`rsPrefix=0` 按序执行，非零表示前缀为 RS、其余为独立 AG，两组各用相同数量的 CTA，总计最多 8 个。
@@ -28,7 +41,7 @@ cudaGraphExecDestroy(exec);
 ncclMultimemPlanDestroy(plan);
 ```
 
-`ncclSymkDevKernel_Persistent_Multimem_Plan` 每次从第一个任务开始，执行完整批次后退出。没有主机轮询、tail、stop、逐任务 ticket 或 trace。整批输入需要事先就绪。保持 communicator、device communicator、window 和数据地址有效，禁止并发使用同一组 barrier。地址、形状或策略改变时重建 Plan 并重新捕获。QoS 使用原有 TE 共享计数器，调用方负责平衡进入和退出，避免依赖正在暂停的通信来解除暂停。
+`ncclSymkDevKernel_Persistent_Multimem_Plan` 每次从第一个任务开始，执行完整批次后退出。没有主机轮询、tail、stop、逐任务 ticket 或 trace。所有外部输入需要事先就绪，串行批次内允许后项消费前项输出。保持 communicator、device communicator、window 和数据地址有效，禁止并发使用同一组 barrier。地址、形状或策略改变时重建 Plan 并重新捕获。QoS 使用原有 TE 共享计数器，调用方负责平衡进入和退出，避免依赖正在暂停的通信来解除暂停。
 
 ```bash
 installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
@@ -60,7 +73,7 @@ export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 - `--smoke-test 2|4` 在同一 NVLink 域运行。每次 launch 以容量 2 的队列执行 4 项工作。程序在未关闭队列时读取完成序号，再复用槽位。核对所有输出、尾部、原始计时、关闭后的拒绝行为。两卡示例显式创建带 multimem 资源的 device communicator，训练借用 NCCL 的 symmetric communicator，要求同组至少三卡。
 - `--order rs-ag|ag-rs|both` 选择测试顺序，`--ctas 1|2|4|8` 选择 cluster 大小。测试中的第一组类型由 `--ag-type`、`--rs-type` 和 `--op` 指定，第二组为 BF16 AG 和 BF16 MAX RS。支持 `bf16`、`f16`、`f32`、`f8e4m3`、`f8e5m2`。必须保证 cluster 能在设备上同时驻留。
 
-## 动态提交
+## 当前版动态提交
 
 包含新库的 `nccl_device.h`。一次 launch 只有一个 host 生产者。每个任务保留自己的地址、元素数、类型和归约操作。不需要拼接不同精度的张量。
 
@@ -75,11 +88,11 @@ export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 | `ncclMultimemTrace(q, ticket, cta, &row)` | 从完成的槽位读取每个 CTA 的时间、SM 和序号。在槽位复用之前调用。 |
 | `ncclMultimemStop(q)` | 原子关闭提交端。已发布的任务仍会执行，关闭后禁止追加。等待 grid 和所有消费者结束后才能回收或重启队列。 |
 
-每次启动最多提交 2³¹−1 个任务。退出位与最后发布的序号共用一个字，避免读到过期的空队列状态。设备在所有 CTA 的数据与计时写入可见、阶段间跨 rank 同步完成后发布序号。各 rank 必须保持任务类型、顺序、元素数、对称偏移和运算一致。队列只保证同一 launcher 内的顺序，调用者负责在启动前排好数据依赖，动态追加时也必须保证相应输入已就绪。等待的 ticket 不能依赖同一等待流上尚未完成的工作。
+每次启动最多提交 2³¹−1 个任务。退出位与最后发布的序号共用一个字，避免读到过期的空队列状态。设备在本卡所有 CTA 完成本轮数据与计时写入后发布序号。各 rank 必须保持任务类型、顺序、元素数、对称偏移和运算一致。队列只保证同一 launcher 内的顺序，调用者负责在启动前排好数据依赖，动态追加时也必须保证相应输入已就绪。等待的 ticket 不能依赖同一等待流上尚未完成的工作。
 
 - AG 使用 `ncclSymkRun_AllGather_STMC`，按字节复制。count 是每卡输入元素数。RS 使用 `ncclSymkRun_ReduceScatter_LDMC`，count 是每卡输出元素数。FP16、BF16 支持 SUM/AVG/MIN/MAX，FP32 支持 SUM/AVG。FP8 RS 的 SUM/AVG 需要 SM100a 构建和支持的 GPU。其他组合在提交前拒绝。AG 输出和 RS 输入要求注册对称窗口，分片字节数与地址至少 4 字节对齐，每个任务输入输出互不重叠。
-- 使用非阻塞流。关闭 CUDA Graph 和 `CUDA_LAUNCH_BLOCKING`，不要设置 `CUDA_DEVICE_MAX_CONNECTIONS=1`。每个 grid 独占同一 LSA team 的前 `ctas+1` 个 barrier 槽位。在所有 rank 关闭前不得执行设备同步、同步分配或等待 grid 结束。避免与其他使用相同 barrier 的操作并发。保留窗口、输入、输出、启动事件和队列直到相应访问全部结束。
-- `started` 是启动事件，首次提交消费者等待之前不要用另一 grid 重录它。任务完成通过独立序号通知。原生 CTA 内部阶段之间有 cluster 和跨 rank 同步。实际并发度仍由 GPU 调度决定。
+- 使用非阻塞流。关闭 CUDA Graph 和 `CUDA_LAUNCH_BLOCKING`，不要设置 `CUDA_DEVICE_MAX_CONNECTIONS=1`。串行 grid 使用同一 LSA team 的前 `ctas` 个 barrier 槽位，分组模式使用 `2*ctas+1` 个。在所有 rank 关闭前不得执行设备同步、同步分配或等待 grid 结束。避免与其他使用相同 barrier 的操作并发。保留窗口、输入、输出、启动事件和队列直到相应访问全部结束。
+- `started` 是启动事件，首次提交消费者等待之前不要用另一 grid 重录它。任务完成通过独立序号通知。串行模式的跨 rank 同步由原生通信操作提供。实际并发度仍由 GPU 调度决定。
 
 ## FSDP3
 

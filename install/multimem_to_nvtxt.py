@@ -174,8 +174,9 @@ def convert(db: sqlite3.Connection, rows: Iterable[dict[str, str]], *, training_
                     message, color = _task_style(row, training_dtype)
                     events.append(f'RangeStartEnd, {left}, {right}, {tid}, {color}, "{message}"')
                 previous[cohort] = latest
-            if split and (not saw_gather or len(set(sms.values())) != count):
-                raise ValueError("Missing CTA timestamps or split cohorts reuse an SM")
+            # CTA identities remain distinct even when the GPU co-schedules them on an SM.
+            if split and not saw_gather:
+                raise ValueError("Missing gather timestamps in split grid")
     return "\n".join(events) + "\n"
 
 

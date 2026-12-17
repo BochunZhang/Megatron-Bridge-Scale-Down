@@ -117,12 +117,14 @@ def test_reject_ambiguous_intervals(trace, problem):
         convert(db, rows)
 
 
-def test_disjoint_cta_sets_can_overlap(trace):
+@pytest.mark.parametrize("shared_sms", [False, True])
+def test_disjoint_cta_sets_can_overlap(trace, shared_sms):
     db, rows = trace
     db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=4")
     for row in rows[4:]:
-        for col in ("cta", "sm"):
-            row[col] = str(int(row[col]) + 2)
+        row["cta"] = str(int(row["cta"]) + 2)
+        if not shared_sms:
+            row["sm"] = str(int(row["sm"]) + 2)
         for col in ("start", "end"):
             row[col] = str(int(row[col]) - 32)
     result = convert(db, rows)

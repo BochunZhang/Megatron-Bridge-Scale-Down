@@ -1,9 +1,9 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d7a84c3ed
+index 0000000000000000000000000000000000000000..6488c9c5c3987573cb2b3742c4d07764497aceaf
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,445 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -79,6 +79,9 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRedOp_t op,
 +                bool rsFirst, int ctas, uint64_t id, FILE* out) {
 +  const int n = ranks.size();
++  const bool split = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") != nullptr;
++  const bool chain = std::getenv("NCCL_MULTIMEM_SMOKE_CHAIN") != nullptr;
++  if (chain) REQUIRE(!split && rsFirst && ag.id == ncclBfloat16 && rs.id == ncclBfloat16 && op == ncclAvg);
 +  // Four separate buffers per operation. The fixed second RS and AG exercise
 +  // a change of type and reduction inside one already running kernel.
 +  const size_t off = id % 2 ? 4 : 0;
@@ -102,13 +105,20 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +      {r.agSend + off, r.agRecv + off, a / ag.bytes, ag.id, ncclSum, ncclMultimemAG},
 +      {r.agSend + off + a, r.agRecv + off + n * a, small / 2, ncclBfloat16, ncclSum, ncclMultimemAG}
 +    };
++    if (chain) {
++      // RS -> AG -> RS -> AG. Reuse both outputs so stale data cannot pass:
++      // the first pair averages, the second sums. Each rank owns a distinct shard.
++      auto reduce = tasks[rank][0];
++      ncclMultimemTask_t gather{r.rsRecv + off, r.agRecv + off, b / 2, ncclBfloat16, ncclSum, ncclMultimemAG};
++      tasks[rank] = {reduce, gather,
++                     {r.agRecv + off, r.rsRecv + off, b / 2, ncclBfloat16, ncclSum, ncclMultimemRS}, gather};
++    }
 +    auto bad = tasks[rank][0];
 +    bad.op = ncclProd;
 +    REQUIRE(ncclMultimemCheck(r.comm, &bad) == ncclInvalidArgument);
 +    if (!rsFirst) std::rotate(tasks[rank].begin(), tasks[rank].begin()+2, tasks[rank].end());
 +    for (const auto& t : tasks[rank]) NCCL_OK(ncclMultimemCheck(r.comm, &t));
 +  }
-+  const bool split = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") != nullptr;
 +  auto verify = [&]() {
 +    for (int rank = 0; rank < n; ++rank) {
 +      auto& r = ranks[rank];
@@ -117,6 +127,17 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +      CUDA_OK(cudaStreamSynchronize(r.compute));
 +      CUDA_OK(cudaMemcpy(actual.data(), r.agRecv, n * Capacity, cudaMemcpyDeviceToHost));
 +      std::fill(expected.begin(), expected.end(), 0);
++      if (chain) {
++        for (size_t i = 0; i < n * b / 2; ++i) {
++          float sum = 0;
++          for (int peer = 0; peer < n; ++peer) sum += rsValue(peer, i, id);
++          pack(&expected[off + i * 2], ncclBfloat16, sum);
++        }
++        REQUIRE(actual == expected);
++        CUDA_OK(cudaMemcpy(actual.data(), r.rsRecv, Capacity, cudaMemcpyDeviceToHost));
++        REQUIRE(std::memcmp(actual.data() + off, expected.data() + off + rank * b, b) == 0);
++        continue;
++      }
 +      for (size_t i = 0; i < n * a; ++i) expected[off + i] = agValue(i / a, i % a, id);
 +      for (size_t i = 0; i < n * small; ++i) expected[off + n * a + i] = agValue(i / small, a + i % small, id);
 +      REQUIRE(actual == expected);
@@ -182,12 +203,13 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +      CUDA_OK(cudaGraphGetNodes(graph, &node, &nodes));
 +      cudaKernelNodeParams params{};
 +      CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
++      REQUIRE(params.sharedMemBytes == 0);
 +      REQUIRE(params.blockDim.x == 512 && params.blockDim.y == 1 && params.blockDim.z == 1);
 +      REQUIRE(params.gridDim.x == (split ? 2u : 1u) * ctas);
 +      CUDA_OK(cudaGraphInstantiate(&execs[i], graph, 0));
 +      CUDA_OK(cudaGraphDestroy(graph));
 +    }
-+    for (int replay = 0; replay < 3; ++replay) {
++    for (int replay = 0; replay < (chain ? 16 : 3); ++replay) {
 +      for (int i = 0; i < n; ++i) {
 +        CUDA_OK(cudaSetDevice(i));
 +        auto& r = ranks[i];
@@ -239,7 +261,7 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +          Trace left{}, right{};
 +          NCCL_OK(ncclMultimemTrace(r.queue, 1, c, &left));
 +          NCCL_OK(ncclMultimemTrace(r.queue, 3, c, &right));
-+          REQUIRE(left.sm != right.sm && left.start < left.end && right.start < right.end);
++          REQUIRE(left.start < left.end && right.start < right.end);
 +        }
 +      }
 +    }
@@ -363,7 +385,8 @@ index 0000000000000000000000000000000000000000..172f43cd973146ecad55185f5191ad4d
 +  NCCL_OK(ncclGroupEnd());
 +  ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
 +  reqs.lsaMultimem = true;
-+  reqs.lsaBarrierCount = MaxCtas + 1;
++  // Exercise serial launches with exactly the native per-channel slots.
++  reqs.lsaBarrierCount = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") ? MaxCtas + 1 : (ctasArg ? ctasArg : MaxCtas);
 +  NCCL_OK(ncclGroupStart());
 +  for (int i = 0; i < n; ++i) {
 +    CUDA_OK(cudaSetDevice(i));
@@ -470,10 +493,10 @@ index ba07bd9176504cdfed2ce0a1eec2391bdd95bb97..fc085b6a1691fecaf0d1392889681342
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4adbfdbfa
+index 0000000000000000000000000000000000000000..e9988e8871126d6a825de856d62858c5c372530f
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,308 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -524,10 +547,10 @@ index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4
 +  return timestamp;
 +}
 +
-+// The grid is exactly one hardware cluster. Before any CTA enters the next
-+// native function, every CTA on every LSA rank must have left the first one.
-+// Use a separate barrier slot: the native functions own [0, gridDim.x).
-+__device__ __forceinline__ void phaseBoundary(const ncclDevComm_t& dev) {
++// Split lanes can finish at different rounds. Idle CTAs must join the same
++// cross-rank boundary as active CTAs. Serial work uses only native LSA slots.
++__device__ __forceinline__ void splitBoundary(const ncclDevComm_t& dev) {
++  __threadfence_system();
 +  auto cluster = cooperative_groups::this_cluster();
 +  cluster.sync();
 +  if (blockIdx.x == 0) {
@@ -675,14 +698,19 @@ index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4
 +      auto& slot = queue->slots()[(ticket - 1) % capacity];
 +      runTask(phase, slot.task, task, slot.rows, ticket, channel, opts);
 +    }
-+    __threadfence_system();
-+    phaseBoundary(phase.args.kcomm.devComm);
++    if (split) {
++      splitBoundary(phase.args.kcomm.devComm);
++    } else {
++      // Join local output and trace writers before CTA 0 publishes done.
++      // The native close already rendezvoused each channel with its peers.
++      cooperative_groups::this_cluster().sync();
++    }
 +    // A higher AG ticket may already be ready. Publish only a contiguous
 +    // prefix after BOTH lanes and all ranks have crossed the round barrier.
 +    uint32_t done = round < reductions ? round : reductions + min(round, gathers);
 +    if (blockIdx.x == 0 && threadIdx.x == 0)
 +      asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&queue->done), "r"(done) : "memory");
-+    cooperative_groups::this_cluster().sync();
++    if (split) cooperative_groups::this_cluster().sync();
 +  }
 +#endif
 +}
@@ -710,9 +738,13 @@ index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4
 +      MultimemOptions policy{nullptr, 0, entry.pauseCycles, entry.pauseCycles, entry.qos ? 3u : 0u, opts.qos};
 +      runTask(phase, entry.task, task, nullptr, first + i + 1, blockIdx.x % width, policy);
 +    }
-+    // Idle CTAs also participate when the two lanes have different lengths.
-+    __threadfence_system();
-+    phaseBoundary(phase.args.kcomm.devComm);
++    if (split) {
++      splitBoundary(phase.args.kcomm.devComm);
++    } else if (i + 1 < count) {
++      // The next task can consume a different local CTA's output. The last
++      // task needs no explicit join because consumers wait on kernel completion.
++      cooperative_groups::this_cluster().sync();
++    }
 +  }
 +#endif
 +}
@@ -730,24 +762,14 @@ index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4
 +  int blocks = options.rsPrefix ? 2 * ctas : ctas;
 +  const void* kernel = options.plan ? (const void*)ncclSymkDevKernel_Persistent_Multimem_Plan
 +                                    : (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel;
-+  int device, supportsCluster, smBytes, blockBytes, reserved;
++  int device, supportsCluster;
 +  CUDACHECK(cudaGetDevice(&device));
 +  CUDACHECK(cudaDeviceGetAttribute(&supportsCluster, cudaDevAttrClusterLaunch, device));
 +  if (!supportsCluster) return ncclInvalidUsage;
-+  CUDACHECK(cudaDeviceGetAttribute(&smBytes, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
-+  CUDACHECK(cudaDeviceGetAttribute(&blockBytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-+  CUDACHECK(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
 +  cudaFuncAttributes attr{};
 +  CUDACHECK(cudaFuncGetAttributes(&attr, kernel));
-+  if (attr.binaryVersion < 90 || reserved <= 0 || blockBytes + reserved != smBytes ||
-+      attr.sharedSizeBytes > (size_t)blockBytes)
-+    return ncclInvalidUsage;
++  if (attr.binaryVersion < 90) return ncclInvalidUsage;
 +
-+  // Leave no room for a second CTA, including a GEMM CTA with zero user smem.
-+  const int dynamicBytes = blockBytes - (int)attr.sharedSizeBytes;
-+  if (attr.maxDynamicSharedSizeBytes < dynamicBytes) {
-+    CUDACHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamicBytes));
-+  }
 +  cudaLaunchAttribute attributes[2]{};
 +  auto& cluster = attributes[0];
 +  cluster.id = cudaLaunchAttributeClusterDimension;
@@ -756,7 +778,7 @@ index 0000000000000000000000000000000000000000..14813541e6e720545e6a2a0895eb3cf4
 +  cudaLaunchConfig_t launch{};
 +  launch.gridDim = dim3(blocks);
 +  launch.blockDim = dim3(Threads);
-+  launch.dynamicSmemBytes = dynamicBytes;
++  launch.dynamicSmemBytes = 0;  // Phase and task use static shared storage only.
 +  launch.stream = stream;
 +  launch.attrs = attributes;
 +  launch.numAttrs = 1;
@@ -957,7 +979,7 @@ index 091805e4410782740eeb82c451341b99df7ba868..3d36aa9ddc6b5d9518bdc86aa5568ed5
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b077802b50133d6df7d87cd0a01064889..533927e59ef044760c1736b89c3baf78c9b6c77f 100644
+index 1392971b077802b50133d6df7d87cd0a01064889..cbb224c7f17fc12b098065573473487005a63552 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1077,7 +1099,7 @@ index 1392971b077802b50133d6df7d87cd0a01064889..533927e59ef044760c1736b89c3baf78
 +  if (comm->cudaDev != ordinal || comm->minCompCap < 90 || !comm->nvlsSupport ||
 +      dev->magic != NCCL_API_MAGIC || dev->version != NCCL_VERSION_CODE ||
 +      comm->rank != dev->rank || comm->nRanks != dev->nRanks || dev->lsaSize != dev->nRanks ||
-+      !dev->lsaMultimem.mcBasePtr || dev->lsaBarrier.nBarriers < (rsPrefix ? 2 * ctas : ctas) + 1) return ncclInvalidUsage;
++      !dev->lsaMultimem.mcBasePtr || dev->lsaBarrier.nBarriers < (rsPrefix ? 2 * ctas + 1 : ctas)) return ncclInvalidUsage;
 +  const ncclTeam_t lsa = ncclTeamLsa(comm);
 +  const ncclDevrTeam* team = comm->devrState.teamHead;
 +  while (team && (team->team.rank != lsa.rank || team->team.nRanks != lsa.nRanks || team->team.stride != lsa.stride))
@@ -1351,17 +1373,18 @@ index 0000000000000000000000000000000000000000..d578c36e80fae7bb51bf5f1a017101fd
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options);
 +bool ncclMultimemHasFp8();
 diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
-index 12cb0491ca873503b5aed78c193fecafd53f2127..51d2bb8a1f6672d455b219a3133ea4b4d2661cf0 100644
+index 12cb0491ca873503b5aed78c193fecafd53f2127..d4320fbc3710ae6dfa0a76f494fe3a80bc328779 100644
 --- a/src/include/nccl_device/host.h
 +++ b/src/include/nccl_device/host.h
-@@ -152,6 +152,70 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
+@@ -152,6 +152,71 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
                                               ncclDevComm_t* outDevComm);
  NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
 
 +// Experimental, single-producer FIFO. Provide aligned, mapped pinned storage of
 +// ncclMultimemQueueSize(capacity) bytes. Retain it until both the launch stream
 +// and all ticket-waiting streams have retired. One grid owns the communicator's
-+// first ctas+1 LSA barriers. Issue the same task sequence on every rank.
++// first ctas LSA slots for serial work, or 2*ctas+1 for split work.
++// All ranks must issue the same sequence. Completion is local to the rank.
 +typedef enum { ncclMultimemAG = 0, ncclMultimemRS = 1 } ncclMultimemKind_t;
 +typedef struct {
 +  const void* send;
