@@ -14,6 +14,7 @@ RESULTS_ROOT="${RESULTS_ROOT:-${REPO_ROOT}/results/01-analyse/04-fsdp3-comm}"
 source "${SCRIPT_DIR}/../gpu_clocks.sh"
 
 MODEL=""
+RESOLUTION=""
 RECIPE=""
 SEQ_LENGTH=""
 DTYPE="${DTYPE:-bf16}"
@@ -22,6 +23,7 @@ PROFILE="${PROFILE:-none}"
 NSYS_BIN="${NSYS_BIN:-nsys}"
 METRIC_FREQUENCY=""
 NSYS_REPORT_ONLY=false
+NSYS_POSTPROCESS=""
 TENSOR_PARALLEL="1"
 CONTEXT_PARALLEL="1"
 MICRO_BATCH_SIZE="1"
@@ -49,6 +51,8 @@ TP_COMM_OVERLAP=false
 SYMMETRIC=false
 SYMMETRIC_KERNEL_FLAG=""
 PERSISTENT_RS_AG=false
+NVLINK_ONLY=false
+metric_failed=0
 LAUNCH_COMM_FIRST=false
 OFFLOAD=""
 CPU_GRAD_ACCUMULATION=false
@@ -75,7 +79,7 @@ EXTRA_OVERRIDES=()
 
 usage() {
     cat <<'USAGE'
-Usage: run_pretrain_fsdp3.sh --model 27b|qwen38-27b|397b|2.4t|122b --seq-length N [options]
+Usage: run_pretrain_fsdp3.sh --model 27b|qwen38-27b|397b|2.4t|122b|qwen-image-2.1 --seq-length N [options]
 
 Models: 27b / 397b / 122b are Qwen3.5-27B / 397B-A17B / 122B-A10B; 2.4t (alias 2p4t)
 is Qwen3.8-2.4T-A95B. qwen38-27b is Qwen3.8-27B.
@@ -114,6 +118,7 @@ Options:
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
+  --nvlink-only                   Sample only NVLink metrics at 20 kHz and export per-GPU intervals
   --launch-comm-first            Wait on FSDP3 NCCL grid launch before compute (NCCL 2.32+, CUDA 12.3+)
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
                                  AllGather and LDMC ReduceScatter, with Ring fallback
@@ -133,7 +138,8 @@ Options:
   --gbs|--global-batch-size N    Global batch size, a multiple of MBS*DP with
                                  DP = gpus / (TP*CP) (default: 16)
   --train-iters N                Training iterations (default: 10)
-  --num-layers N                 Crop decoder layers for this case
+  --resolution N                 Qwen-Image square pixels, with 256 text tokens
+  --layer|--num-layers N                 Crop decoder layers for this case
   --full                         Every decoder layer uses gated (full) attention
   --linear                       Every decoder layer uses GatedDeltaNet (needs --num-layers)
                                  Default: 3 GatedDeltaNet + 1 gated attention per 4 layers
@@ -181,7 +187,8 @@ Options:
                                  into one report. pytorch exports per-rank Chrome traces
                                  under each node's torch_profile directory.
   --nsys                         Alias for --profile nsys
-  --nsys-report-only             Capture the native Nsight Systems report without SQLite export
+  --nsys-report-only             Skip the SM Active export
+  --postprocess                  Enable NVLink and multimem exports for Qwen-Image (off by default)
   NSYS_BIN                       Nsight Systems executable (default: nsys on PATH)
   --metric [HZ]                  Enable nsys GPU metrics on all GPUs on node 0
                                  (default frequency: 20000 Hz)
@@ -227,7 +234,8 @@ while [[ $# -gt 0 ]]; do
         --mbs|--micro-batch-size) need_value "$@"; MICRO_BATCH_SIZE="$2"; shift 2;;
         --gbs|--global-batch-size) need_value "$@"; GLOBAL_BATCH_SIZE="$2"; shift 2;;
         --train-iters) need_value "$@"; TRAIN_ITERS="$2"; shift 2;;
-        --num-layers) need_value "$@"; NUM_LAYERS="$2"; shift 2;;
+        --resolution) need_value "$@"; RESOLUTION="$2"; shift 2;;
+        --layer|--num-layers) need_value "$@"; NUM_LAYERS="$2"; shift 2;;
         --full) [[ "${ATTENTION}" != linear ]] || { echo "--full and --linear are exclusive" >&2; exit 2; }; ATTENTION=full; shift;;
         --linear) [[ "${ATTENTION}" != full ]] || { echo "--full and --linear are exclusive" >&2; exit 2; }; ATTENTION=linear; shift;;
         --num-experts) need_value "$@"; NUM_EXPERTS="$2"; shift 2;;
@@ -245,6 +253,7 @@ while [[ $# -gt 0 ]]; do
         --separate-rs) SEPARATE_RS=true; shift;;
         --symmetric) SYMMETRIC=true; shift;;
         --persistent) PERSISTENT_RS_AG=true; shift;;
+        --nvlink-only) NVLINK_ONLY=true; shift;;
         --launch-comm-first|--fsdp3-launch-comm-first) LAUNCH_COMM_FIRST=true; shift;;
         --symmetric-ldst|--multimem) SYMMETRIC_KERNEL_FLAG="$1"; shift;;
         --cpu-grad-accumulation) CPU_GRAD_ACCUMULATION=true; shift;;
@@ -267,6 +276,7 @@ while [[ $# -gt 0 ]]; do
         --profile) need_value "$@"; PROFILE="$2"; shift 2;;
         --nsys) PROFILE=nsys; shift;;
         --nsys-report-only) NSYS_REPORT_ONLY=true; shift;;
+        --postprocess) NSYS_POSTPROCESS=true; shift;;
         --metric|--metric=*)
             METRIC_FREQUENCY=20000
             if [[ "$1" == --metric=* ]]; then
@@ -299,18 +309,32 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$MODEL" == qwen-image-2.1 ]]; then
+    [[ "$NSYS_BIN" != nsys ]] || NSYS_BIN="NsightSystems-2026.6.1/bin/nsys"
+    [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" == bf16 && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$CUDA_GRAPH" == off && "$FSDP_LEVEL" == 3 ]] ||
+        { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 FSDP3 TP=CP=1 eager" >&2; exit 2; }
+    joint=$((256 + (RESOLUTION / 16)**2))
+    [[ -z "$SEQ_LENGTH" || "$SEQ_LENGTH" == "$joint" ]] || { echo "Expected --seq $joint" >&2; exit 2; }
+    SEQ_LENGTH=$joint
+    NUM_LAYERS=${NUM_LAYERS:-8}
+    ATTENTION=block-causal
+    NSYS_POSTPROCESS="${NSYS_POSTPROCESS:-false}"
+elif [[ -n "$RESOLUTION" ]]; then
+    echo "--resolution requires qwen-image-2.1" >&2; exit 2
+fi
 [[ -n "${MODEL}" && -n "${SEQ_LENGTH}" ]] || { echo "--model and --seq-length are required" >&2; exit 2; }
 [[ "${DTYPE}" == fp8mx ]] && DTYPE=mxfp8
 case "${MODEL}" in
+    qwen-image-2.1) MODEL_ID=Qwen/Qwen-Image-2.1; MODEL_TAG=qwen_image_21; DEFAULT_RECIPE=qwen_image_21_mock;;
     397b) MODEL_ID=Qwen/Qwen3.5-397B-A17B; MODEL_TAG=qwen35_397b; DEFAULT_RECIPE=qwen35_text_397b_a17b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
     122b) MODEL_ID=Qwen/Qwen3.5-122B-A10B; MODEL_TAG=qwen35_122b; DEFAULT_RECIPE=qwen35_text_122b_a10b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
     27b) MODEL_ID=Qwen/Qwen3.5-27B; MODEL_TAG=qwen35_27b; DEFAULT_RECIPE=qwen35_text_27b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
     qwen38-27b) MODEL_ID=Qwen/Qwen3.8-27B; MODEL_TAG=qwen38_27b; DEFAULT_RECIPE=qwen38_text_27b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
     2.4t) MODEL_ID=Qwen/Qwen3.8-2.4T-A95B; MODEL_TAG=qwen38_2.4t; DEFAULT_RECIPE=qwen38_text_2p4t_a95b_pretrain_4gpu_gb200_bf16_fsdp1_config;;
-    *) echo "Unsupported model: ${MODEL} (use 27b, qwen38-27b, 397b, 2.4t or 122b)" >&2; exit 2;;
+    *) echo "Unsupported model: ${MODEL} (use 27b, qwen38-27b, 397b, 2.4t, 122b or qwen-image-2.1)" >&2; exit 2;;
 esac
 DENSE=false
-[[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b ]] && DENSE=true
+[[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b || "$MODEL" == qwen-image-2.1 ]] && DENSE=true
 RECIPE="${RECIPE:-${DEFAULT_RECIPE}}"
 case "${DTYPE}" in
     bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa) ;;
@@ -319,6 +343,17 @@ esac
 if [[ "${KEEP_GPU_CLOCKS}" == true && "${UNLOCK_GPU_CLOCKS}" == true ]]; then
     echo "--keep-gpu-clocks and --unlock are mutually exclusive" >&2
     exit 2
+fi
+NSYS_POSTPROCESS="${NSYS_POSTPROCESS:-true}"
+if [[ "$NSYS_POSTPROCESS" == false && "$PROFILE" == nsys ]]; then
+    NSYS_REPORT_ONLY=true
+    unset FSDP3_MULTIMEM_TRACE_DIR
+fi
+if [[ "$NVLINK_ONLY" == true ]]; then
+    [[ "${METRIC_FREQUENCY:-20000}" == 20000 ]] || { echo "--nvlink-only requires 20000 Hz" >&2; exit 2; }
+    METRIC_FREQUENCY=20000
+    NSYS_REPORT_ONLY=true
+    export NSYS_GPU_METRICS_SET="file:$SCRIPT_DIR/07-fsdp3-multimem/nvlink.config"
 fi
 case "${PROFILE}" in none|nsys|pytorch) ;; *) echo "--profile must be none, nsys or pytorch" >&2; exit 2;; esac
 if [[ "${PROFILE}" == pytorch && -n "${METRIC_FREQUENCY}" ]]; then
@@ -529,6 +564,7 @@ fi
 # linear_attention_freq: N puts one gated attention layer after every N-1 GatedDeltaNet
 # layers, so 1 is all gated attention; a list gives the per-layer pattern (1 = GDN).
 case "${ATTENTION}" in
+    block-causal) LINEAR_ATTENTION_FREQ=null;;
     hybrid) LINEAR_ATTENTION_FREQ=4;;
     full) LINEAR_ATTENTION_FREQ=1;;
     linear) LINEAR_ATTENTION_FREQ="$(ones_list "${NUM_LAYERS}")";;
@@ -574,6 +610,7 @@ if [[ "${STABLE_RESULT_DIR}" == true ]]; then
     }
     CASE_TAG="${RUN_NAME:+-${RUN_NAME}}"
 fi
+[[ "$NVLINK_ONLY" == true ]] && CASE_TAG+="-nvl"
 CASE_NAME="model_${MODEL}-${DP_TAG}${OVERLAP_TAG}${DTYPE_TAG}-layers_${LAYERS_TAG}${ATTN_TAG}-mtp_${MTP_TAG}-experts_${EXPERTS_TAG}-cg_${CG_TAG}-mbs_${MICRO_BATCH_SIZE}-seq_${SEQ_LENGTH}${TP_TAG}-cp_${CONTEXT_PARALLEL}-ep_${EXPERT_PARALLEL}-disp_${DISPATCHER}-gbs_${GLOBAL_BATCH_SIZE}-gpus_${GPU_COUNT}-profile_${PROFILE}${CASE_TAG}${OFFLOAD_TAG}${TORCH_THREAD_TAG}${GRAD_COMM_TAG}${METRIC_TAG}"
 RESULT_DIR="${RESULTS_ROOT}/${CASE_NAME}/node${NODE_RANK}"
 if [[ "${PRINT_RESULT_DIR}" == true ]]; then
@@ -586,8 +623,18 @@ NSYS_NAME="${MODEL_TAG}-${DP_TAG}${OVERLAP_TAG}${DTYPE_TAG}${ATTN_TAG}-experts_$
 if [[ "${LABEL_DTYPE_AND_DP}" == true ]]; then
     NSYS_NAME+="-dp_${DATA_PARALLEL}"
 fi
+NSYS_REPORT="${RESULT_DIR}/${NSYS_NAME}.nsys-rep"
+EXPORT_NVLINK=false
+TRACE_MULTIMEM=false
+if [[ "$NSYS_POSTPROCESS" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+    EXPORT_NVLINK=$NVLINK_ONLY
+    TRACE_MULTIMEM=$PERSISTENT_RS_AG
+fi
 has_required_profile() {
-    if [[ "$PERSISTENT_RS_AG" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+    if [[ "$EXPORT_NVLINK" == true ]]; then
+        [[ -s "$RESULT_DIR/nvlink-intervals.csv" ]] || return 1
+    fi
+    if [[ "$TRACE_MULTIMEM" == true ]]; then
         [[ -s "$RESULT_DIR/multimem/tasks.nvtxt" ]] || return 1
     fi
     if [[ "${PROFILE}" == pytorch ]]; then
@@ -649,6 +696,12 @@ if [[ "${FSDP_LEVEL}" == ddp ]]; then
 else
     DP_OVERRIDES=("dist.use_megatron_fsdp=true" "ddp.use_megatron_fsdp=true" "checkpoint.ckpt_format=fsdp_dtensor")
 fi
+# The symmetric LDMC kernel averages the reduced shard before writing it.
+# Keep the existing scaling policy for expert groups and other backends.
+AVERAGE_IN_COLLECTIVE=false
+if [[ "${FSDP_LEVEL}" == 3 && "${SYMMETRIC_KERNEL_FLAG}" == --multimem && "$MODEL" == qwen-image-2.1 ]]; then
+    AVERAGE_IN_COLLECTIVE=true
+fi
 OVERRIDES=(
     "model.seq_length=${SEQ_LENGTH}" "dataset.seq_length=${SEQ_LENGTH}" "dataset.blend=null"
     "train.train_iters=${TRAIN_ITERS}" "train.global_batch_size=${GLOBAL_BATCH_SIZE}" "train.micro_batch_size=${MICRO_BATCH_SIZE}"
@@ -666,7 +719,7 @@ OVERRIDES=(
     "ddp.nccl_ub=${SYMMETRIC}"
     # grad_reduce_in_fp32 selects the MCore DDP buffer dtype. Megatron-FSDP
     # uses megatron_fsdp_grad_comm_dtype or falls back to the main gradient dtype.
-    "ddp.data_parallel_sharding_strategy=${SHARDING_STRATEGY}" "ddp.average_in_collective=false"
+    "ddp.data_parallel_sharding_strategy=${SHARDING_STRATEGY}" "ddp.average_in_collective=${AVERAGE_IN_COLLECTIVE}"
     "ddp.overlap_grad_reduce=${GRAD_OVERLAP}" "ddp.overlap_param_gather=${PARAM_OVERLAP}" "ddp.grad_reduce_in_fp32=true"
     # CommOverlapConfig.setup() applies these settings to DDP at runtime.
     "comm_overlap.overlap_grad_reduce=${GRAD_OVERLAP}" "comm_overlap.overlap_param_gather=${PARAM_OVERLAP}"
@@ -828,7 +881,17 @@ if [[ -n "${NVME_PATH}" ]]; then
 fi
 [[ "${TP_COMM_OVERLAP}" == true ]] && OVERRIDES+=("comm_overlap.tp_comm_overlap=true")
 
-TRAIN_ARGS=("${REPO_ROOT}/scripts/training/run_recipe.py" --recipe "${RECIPE}" --mode pretrain --dataset mock --step-func llm_step "${OVERRIDES[@]}")
+if [[ "$MODEL" == qwen-image-2.1 ]]; then
+    TRAIN_ARGS=("$REPO_ROOT/scripts/training/run_qwen_image_21.py" "$RESOLUTION" "$NUM_LAYERS" "$MICRO_BATCH_SIZE")
+    for setting in "${OVERRIDES[@]}"; do
+        case "$setting" in
+            dataset.blend=*|model.mtp_num_layers=*|model.linear_attention_freq=*|model.cuda_graph_modules=*) continue;;
+        esac
+        TRAIN_ARGS+=("$setting")
+    done
+else
+    TRAIN_ARGS=("${REPO_ROOT}/scripts/training/run_recipe.py" --recipe "${RECIPE}" --mode pretrain --dataset mock --step-func llm_step "${OVERRIDES[@]}")
+fi
 if (( NNODES == 1 )); then
     DIST_ARGS=(--standalone --nproc_per_node="${GPUS_PER_NODE}" --master_port="${MASTER_PORT}")
 else
@@ -844,7 +907,10 @@ if [[ "${PROFILE}" == nsys ]] && (( NODE_RANK == 0 )); then
     # cudaProfilerStart / Stop, bounding the capture to the profiled steps.
     COMMAND=("${NSYS_BIN}" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true --output="${RESULT_DIR}/${NSYS_NAME}")
     if [[ -n "${METRIC_FREQUENCY}" ]]; then
-        COMMAND+=(--gpu-metrics-devices=all --gpu-metrics-frequency="${METRIC_FREQUENCY}")
+        METRIC_DEVICES=all
+        [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]] && METRIC_DEVICES=cuda-visible
+        COMMAND+=(--gpu-metrics-devices="${METRIC_DEVICES}" --gpu-metrics-frequency="${METRIC_FREQUENCY}")
+        [[ "$NVLINK_ONLY" == true ]] && COMMAND+=(--cuda-event-trace=false --gpu-metrics-set="${NSYS_GPU_METRICS_SET}")
     fi
     if [[ "${NSYS_REPORT_ONLY}" == true ]]; then
         COMMAND+=(--export=none --stats=false)
@@ -862,7 +928,7 @@ if (( ${#NUMA_WRAPPER[@]} > 0 )); then
 fi
 WORKER_ENV=()
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
-    if [[ "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+    if [[ "$TRACE_MULTIMEM" == true ]]; then
         WORKER_ENV+=("FSDP3_MULTIMEM_TRACE_DIR=$RESULT_DIR/multimem")
     fi
     persistent_lib="${FSDP3_PERSISTENT_NCCL_LIB:-}"
@@ -929,6 +995,7 @@ INFO=(
     "num_microbatches=${NUM_MICROBATCHES}" "numa=${NUMA_MODE}" "offload=${OFFLOAD:-none}"
     "cpu_grad_accumulation=${CPU_GRAD_ACCUMULATION}" "cpu_optimizer=${CPU_OPTIMIZER}" "nvme=$([[ -n ${NVME_PATH} ]] && echo true || echo false)"
 )
+INFO+=("nvlink_only=$NVLINK_ONLY" "nsys_postprocess=$NSYS_POSTPROCESS")
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
 if [[ -n "${NCCL_ALGO:-}${NCCL_SYM_KERNEL:-}" ]]; then
@@ -973,6 +1040,7 @@ printf ' %q' "${COMMAND[@]}" >>"${RESULT_DIR}/command.txt"
 printf '\n' >>"${RESULT_DIR}/command.txt"
 cat >"${RESULT_DIR}/launch.json" <<JSON
 {"torch_thread":${TORCH_THREAD:-null},"model":"${MODEL_ID}","recipe":"${RECIPE}","run_name":"${RUN_NAME}","dtype":"${DTYPE}","fsdp":${FSDP_JSON},"fsdp_cpu_offload":${OFFLOAD_JSON},"fsdp_cpu_grad_accumulation":${CPU_GRAD_ACCUMULATION},"fsdp_cpu_optimizer":${CPU_OPTIMIZER},"fsdp_nvme":$([[ -n ${NVME_PATH} ]] && echo true || echo false),"data_parallel":"${DP_TAG}","create_all_gather_group":${OVERLAP},"create_reduce_scatter_group":${SEPARATE_RS},"nccl_ub":${SYMMETRIC},"num_layers":"${LAYERS_TAG}","attention":"${ATTENTION}","linear_attention_freq":"${LINEAR_ATTENTION_FREQ}","mtp_num_layers":${MTP_TAG},"num_moe_experts":"${EXPERTS_TAG}","force_balance":${FORCE_BALANCE},"cuda_graph":"${CUDA_GRAPH}","cuda_graph_impl":"${GRAPH_IMPL}","cuda_graph_modules":"${GRAPH_MODULES}","cuda_graph_trace":"${GRAPH_TRACE}","seq_length":${SEQ_LENGTH},"tensor_model_parallel_size":${TENSOR_PARALLEL},"sequence_parallel":${SEQUENCE_PARALLEL},"context_parallel_size":${CONTEXT_PARALLEL},"data_parallel_size":${DATA_PARALLEL},"expert_model_parallel_size":${EXPERT_PARALLEL},"dispatcher":"${DISPATCHER}","micro_batch_size":${MICRO_BATCH_SIZE},"global_batch_size":${GLOBAL_BATCH_SIZE},"num_microbatches":${NUM_MICROBATCHES},"gpu_count":${GPU_COUNT},"gpu_clocks":"${GPU_CLOCK_MODE}","nnodes":${NNODES},"node_rank":${NODE_RANK},"numa_mode":"${NUMA_MODE}","pytorch_cuda_alloc_conf":"${PYTORCH_CUDA_ALLOC_CONF:-}","nccl_graph_register":"${NCCL_GRAPH_REGISTER:-}","nccl_nvls_enable":"${NCCL_NVLS_ENABLE:-}","nvte_cutedsl_fused_grouped_mlp":"${NVTE_CUTEDSL_FUSED_GROUPED_MLP:-}","run_date":"${RUN_DATE}",
+"nvlink_only":$NVLINK_ONLY,"nsys_postprocess":$NSYS_POSTPROCESS,"metric_frequency":${METRIC_FREQUENCY:-null},
 "fsdp_grad_comm_dtype":${GRAD_COMM_JSON}}
 JSON
 printf '%s\n' "${INFO[*]}" | tee "${RESULT_DIR}/run_info.txt"
@@ -983,9 +1051,25 @@ PIPE_STATUSES=("${PIPESTATUS[@]}")
 set -e
 STATUS=${PIPE_STATUSES[0]}
 if (( STATUS == 0 )); then STATUS=${PIPE_STATUSES[1]}; fi
+if (( STATUS == 0 )) && [[ "$EXPORT_NVLINK" == true ]]; then
+    cp "${NSYS_GPU_METRICS_SET#file:}" "$RESULT_DIR/nvlink.config"
+    inventory=$(bash "$REPO_ROOT/scripts/scale-down/common/nvidia_gpu_info.sh")
+    case "$inventory" in
+        *H800*) peak=200;;
+        *GB200*|*B200*) peak=900;;
+        *) peak="${NVLINK_PEAK_GB_S:?Set NVLINK_PEAK_GB_S to the per-GPU per-direction nominal bandwidth}";;
+    esac
+    if ! "$NSYS_BIN" export --type=sqlite '--tables=^GPU_METRICS$,^TARGET_INFO_GPU_METRICS$' \
+        --output="$RESULT_DIR/nvlink.sqlite" "$NSYS_REPORT" ||
+        ! uv run --no-sync python "$SCRIPT_DIR/07-fsdp3-multimem/nvlink_intervals.py" \
+            "$RESULT_DIR/nvlink.sqlite" "$GPUS_PER_NODE" "$peak"; then
+        echo "NVLink export failed, retaining the raw report" >&2
+        metric_failed=1
+    fi
+fi
 # Keep the unmodified report as evidence. Only the CUDA profiler window writes
 # task CSVs. The merged copy uses device-clock bounds, never CPU submit time.
-if (( STATUS == 0 )) && [[ "$PERSISTENT_RS_AG" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+if (( STATUS == 0 )) && [[ "$TRACE_MULTIMEM" == true ]]; then
     report="${RESULT_DIR}/${NSYS_NAME}.nsys-rep"
     trace_dir="$RESULT_DIR/multimem"
     if ! bash "$REPO_ROOT/install/mark-multimem.sh" "$NSYS_BIN" "$report" "$trace_dir"; then
@@ -993,6 +1077,7 @@ if (( STATUS == 0 )) && [[ "$PERSISTENT_RS_AG" == true && "$PROFILE" == nsys && 
         STATUS=1
     fi
 fi
+if [[ "$metric_failed" == 1 ]]; then STATUS=1; fi
 if (( STATUS == 0 )) && ! has_required_profile; then
     if [[ "${PROFILE}" == pytorch ]]; then
         echo "missing or empty PyTorch rank trace in ${RESULT_DIR}/torch_profile" >&2

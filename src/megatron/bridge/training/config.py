@@ -1156,8 +1156,17 @@ class ConfigContainer(Container):
             self.ddp.megatron_fsdp_use_decoupled_grad = True
 
         if self.ddp.average_in_collective and not self.ddp.disable_symmetric_registration:
-            print_rank_0("average_in_collective not supported with NCCL symmetric registration. Deactivating...")
-            self.ddp.average_in_collective = False
+            # NCCL 2.32.3 symmetric ReduceScatter supports AVG via SumPostDiv.
+            # Keep the existing fallback for other sharding strategies and older runtimes.
+            supports_symmetric_avg = (
+                self.ddp.data_parallel_sharding_strategy == "optim_grads_params"
+                and self.ddp.nccl_ub
+                and torch.distributed.is_nccl_available()
+                and torch.cuda.nccl.version()[:3] >= (2, 32, 3)
+            )
+            if not supports_symmetric_avg:
+                print_rank_0("Disabling average_in_collective for this symmetric FSDP configuration.")
+                self.ddp.average_in_collective = False
 
         # reuse_grad_buf_for_mxfp8_param_ag is not implemented for Megatron-FSDP
         if self.ddp.reuse_grad_buf_for_mxfp8_param_ag or self.optimizer.reuse_grad_buf_for_mxfp8_param_ag:
