@@ -1,14 +1,16 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6488c9c5c3987573cb2b3742c4d07764497aceaf
+index 0000000000000000000000000000000000000000..87bf8fbfbca37007dca8d0b6d23d13da99296898
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,452 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
 + *************************************************************************/
 +
++#include <cuda.h>
++#include <cudaTypedefs.h>
 +#include <cuda_bf16.h>
 +#include <cuda_fp8.h>
 +#include <cuda_runtime.h>
@@ -201,11 +203,16 @@ index 0000000000000000000000000000000000000000..6488c9c5c3987573cb2b3742c4d07764
 +      REQUIRE(nodes == 1);
 +      cudaGraphNode_t node;
 +      CUDA_OK(cudaGraphGetNodes(graph, &node, &nodes));
-+      cudaKernelNodeParams params{};
-+      CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
++      // libnccl and the executable can have separate static CUDA runtimes.
++      // Inspect the CUfunction directly without resolving a local host stub.
++      void* symbol = nullptr;
++      CUDA_OK(cudaGetDriverEntryPointByVersion("cuGraphKernelNodeGetParams", &symbol, 12000, cudaEnableDefault));
++      auto getParams = reinterpret_cast<PFN_cuGraphKernelNodeGetParams_v12000>(symbol);
++      CUDA_KERNEL_NODE_PARAMS_v2 params{};
++      REQUIRE(getParams && getParams(reinterpret_cast<CUgraphNode>(node), &params) == CUDA_SUCCESS);
 +      REQUIRE(params.sharedMemBytes == 0);
-+      REQUIRE(params.blockDim.x == 512 && params.blockDim.y == 1 && params.blockDim.z == 1);
-+      REQUIRE(params.gridDim.x == (split ? 2u : 1u) * ctas);
++      REQUIRE(params.blockDimX == 512 && params.blockDimY == 1 && params.blockDimZ == 1);
++      REQUIRE(params.gridDimX == (split ? 2u : 1u) * ctas);
 +      CUDA_OK(cudaGraphInstantiate(&execs[i], graph, 0));
 +      CUDA_OK(cudaGraphDestroy(graph));
 +    }
