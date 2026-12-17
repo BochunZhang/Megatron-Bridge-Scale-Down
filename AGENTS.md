@@ -69,6 +69,19 @@ the authoritative rules. For judgment calls not covered by tooling, see
 
 ## Testing
 
+**Git synchronization is mandatory for every SuperPOD test and retry.**
+
+1. Make code and script changes locally. Commit and push them to the corresponding
+   branch on `origin` for each affected repository, including Megatron-Bridge and
+   Megatron-LM.
+2. On SuperPOD, fetch from `origin` and check out the intended commits in clean
+   checkouts. Do not copy source files over SSH, edit code directly on SuperPOD,
+   or reuse uncommitted source overlays.
+3. Before submitting to Slurm, verify that each source path the job will load
+   resolves to the expected Git commit. Record the repository, branch and full
+   SHA in the job metadata and verify them again at job start. If the code differs
+   or synchronization fails, resolve the mismatch before running the test.
+
 - **No foreign `setattr` on config dataclasses in tests.** When a test applies overrides to a recipe config via `setattr(config_obj, key, value)`, always guard with `if not hasattr(config_obj, key): raise ValueError(...)` first. Setting an attribute that does not exist on the dataclass silently creates a phantom field — the test passes but the recipe would fail for a real user who never sets that key. This applies to all override patterns (`model_overrides`, `checkpoint_overrides`, `config_overrides`, etc.) in `tests/functional_tests/`.
 
 ## Contributing
