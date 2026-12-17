@@ -7,6 +7,7 @@ import os
 import sys
 
 import torch
+from megatron.core.transformer.enums import AttnBackend
 from recipe_runner import apply_cli_overrides, apply_runtime_environment, load_forward_step, run_config
 
 from megatron.bridge.models.gemma import Gemma3ModelProvider, Gemma4DenseProvider
@@ -41,6 +42,8 @@ def _provider(name):
     if name == "gemma3-27b":
         return Gemma3ModelProvider(
             **common,
+            # Allow TE to select cuDNN for sliding and global layers on hosts without flash-attn.
+            attention_backend=AttnBackend.auto,
             use_te_rng_tracker=True,
             hidden_size=5376,
             ffn_hidden_size=21504,
