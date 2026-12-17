@@ -42,6 +42,7 @@ def test_matrix(tmp_path, monkeypatch, dp):
             f"NCCL_SYM_CTAS={16 // dp}",
             f"NVTE_BWD_LAYERNORM_SM_MARGIN={16 // dp}",
             "model.cuda_graph_impl=full_iteration",
+            "model.gradient_accumulation_fusion=true",
             "ddp.megatron_fsdp_cuda_graph_mode=true",
             "model.cuda_graph_warmup_steps=3",
             "rerun_state_machine.check_for_nan_in_loss=false",
@@ -108,6 +109,13 @@ done
     )
     assert "FSDP3_MULTIMEM_TRACE_DIR=" in eager.stderr
     assert "model.cuda_graph_impl=none" in eager.stderr and "--cuda-graph-trace" not in eager.stderr
+    assert "model.gradient_accumulation_fusion=false" in eager.stderr
+    unfused = subprocess.run(
+        [*args, "--dry-run", "--gradient-accumulation-fusion", "off"], check=True, capture_output=True, text=True
+    )
+    assert "model.cuda_graph_impl=full_iteration" in unfused.stderr
+    assert "model.gradient_accumulation_fusion=false" in unfused.stderr
+    assert "model.gradient_accumulation_fusion=true" not in unfused.stderr
 
 
 @pytest.mark.parametrize(
@@ -157,3 +165,40 @@ def test_requires_available_multimem_group(tmp_path, monkeypatch, visible, reque
     result = subprocess.run(cmd, capture_output=True, text=True)
     assert result.returncode == 2
     assert ("at least 3" if requested is None else "no greater than 4") in result.stderr
+
+
+@pytest.mark.parametrize("dp", [4, 8])
+@pytest.mark.parametrize("script", ["02_overlap_ag_rs.sh", "03_overlap_ag_rs_pause.sh"])
+def test_hopper_overlap(tmp_path, monkeypatch, dp, script):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text('#!/bin/bash\nfor n in {0..7}; do echo "$n, GPU-abcd-$n, NVIDIA H800"; done\n')
+    smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NCCL_SYM_CTAS", raising=False)
+    monkeypatch.setenv("NCCL_SYM_RS_LDMC_PAUSE_CYCLES", "123")
+    result = subprocess.run(
+        ["bash", str(BASELINE.with_name(script)), "--gpu", str(dp), "--dry-run"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    commands = [shlex.split(line) for line in result.stderr.splitlines() if line.startswith("command:")]
+    pauses = range(0, 8193, 1024) if script.startswith("03") else [0]
+    expected = [(pause, size) for pause in pauses for size in (512, 768, 1024)]
+    outputs = set()
+    for cmd, (pause, size) in zip(commands, expected, strict=True):
+        assert {
+            f"NCCL_SYM_CTAS={16 // dp}",
+            f"NVTE_BWD_LAYERNORM_SM_MARGIN={32 // dp}",
+            f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={pause}",
+            "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
+            "model.cuda_graph_impl=full_iteration",
+            "model.gradient_accumulation_fusion=true",
+            "ddp.fsdp3_ag_rs_overlap=true",
+        } <= set(cmd)
+        assert "ddp.fsdp3_ag_rs_overlap=false" not in cmd
+        output = next(arg for arg in cmd if arg.startswith("--output="))
+        assert f"/{size}x{size}/" in output
+        outputs.add(output)
+    assert len(outputs) == len(expected)

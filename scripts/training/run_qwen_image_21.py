@@ -139,12 +139,11 @@ def main() -> None:
     cfg = apply_runtime_environment(apply_cli_overrides(cfg, sys.argv[4:]))
     if not (
         cfg.ddp.fsdp3_persistent_kernel_rs_ag
-        and not cfg.ddp.fsdp3_ag_rs_overlap
         and cfg.ddp.megatron_fsdp_grad_comm_dtype == torch.bfloat16
         and cfg.ddp.use_megatron_fsdp
         and cfg.ddp.data_parallel_sharding_strategy == "optim_grads_params"
     ):
-        raise ValueError("Expected serial persistent FSDP3 with BF16 RS")
+        raise ValueError("Expected persistent FSDP3 with BF16 RS")
     cfg.model.register_pre_wrap_hook(_wrap_layers)
     dry = os.getenv("QWEN_IMAGE_VALIDATE_ONLY") == "1"
     full_iteration = cfg.model.cuda_graph_impl == "full_iteration"

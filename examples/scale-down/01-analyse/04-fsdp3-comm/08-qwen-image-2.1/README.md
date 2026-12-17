@@ -1,4 +1,4 @@
-# Qwen-Image 2.1 FSDP-3 baseline
+# Qwen-Image 2.1 FSDP-3 AG/RS experiments
 
 Run on one Hopper or GB200 node with the current HBM Plan NCCL build and
 Nsight Systems 2026.6.1. The default DP size is the number of visible GPUs
@@ -9,9 +9,15 @@ one NVLink domain. Use `--gpu N` to select the first N visible devices.
 bash 01_baseline.sh
 bash 01_baseline.sh --layer 8 --gpu 4
 bash 01_baseline.sh --layer 8 --gpu 8
+bash 02_overlap_ag_rs.sh --gpu 8
+bash 03_overlap_ag_rs_pause.sh --gpu 8
 ```
 
 Use `--resolution 768` to run one case or `--dry-run` to inspect commands.
+By default, `model.gradient_accumulation_fusion` follows `--cuda-graph` (on by default).
+Use `--gradient-accumulation-fusion off` to profile the unfused baseline with graphs enabled,
+or `--cuda-graph off --gradient-accumulation-fusion on` to test fusion in eager mode.
+
 The default sweep covers 512, 768 and 1024 pixels per side with 256 text
 tokens and 1024, 2304 and 4096 latent tokens respectively. Each job uses
 BF16 mock inputs, BF16 DiT parameters, BF16 reduce-scatter and a shared
@@ -19,10 +25,15 @@ persistent AG/RS queue. Serial AG/RS still allows communication to overlap
 with computation. With one sample per microbatch and four microbatches,
 DP4 uses global batch 16 and DP8 uses 32.
 
+01 runs serial AG/RS. 02 splits mixed batches into concurrent AG and RS
+with zero pause. 03 repeats the overlap run with AG pauses from 0 through
+8192 SM cycles in steps of 1024. RS pause stays at zero. The sweep includes
+a separate zero control under `dpN/ag-0`. Each script uses a distinct
+default output directory. The three scripts produce 3 + 3 + 27 reports per DP.
+
 The shared launcher routes `--model qwen-image-2.1 --resolution N --layer L`
 to the Bridge training loop. It uses the distributed optimizer and wraps
-each DiT layer as an MCore FSDP unit. Use the baseline options for BF16
-serial persistent communication. Training initializes random weights and
+each DiT layer as an MCore FSDP unit. Training initializes random weights and
 requires no pretrained pipeline files.
 
 The default uses eight DiT layers, ten iterations and the profiler window
@@ -51,6 +62,14 @@ modeled counts, not GPU measurements.
 | GB200 | 16 | 2 | 1 | 2 | 2 |
 | GB200 | 32 | 1 | 1 | 1 | 1 |
 | GB200 | 72 | 1 | 1 | 1 | 1 |
+
+For mixed overlap batches the grid uses AG + RS CTAs. Hopper DP4 uses
+4 + 4 = 8 and DP8 uses 2 + 2 = 4. NCCL takes `NCCL_SYM_CTAS` **per
+direction** and only doubles it for mixed batches. A single direction
+uses one set. Hopper reserves the mixed width for the TE LayerNorm margin.
+The current split API requires equal widths of 1, 2 or 4. For asymmetric
+GB200 rows the scripts reject automatic overlap. Set `NCCL_SYM_CTAS`
+explicitly to run an equal-width experiment instead.
 
 The serial kernel reuses one cluster for both operations. GB200 DP4 uses
 `max(4, 6) = 6` for every AG and RS, even in batches with only one direction.
