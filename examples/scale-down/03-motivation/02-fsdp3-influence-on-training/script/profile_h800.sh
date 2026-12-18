@@ -1,0 +1,37 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+profile_h800() {
+    local dp=$1 ctas=$2 pause=$3 root inventory gpu visible mode cycles failed=0
+    shift 3
+    root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)
+    inventory=$(bash "$root/scripts/scale-down/common/nvidia_gpu_info.sh")
+    IFS=$'\t' read -r gpu visible <<< "$inventory"
+    [[ "$gpu" == *H800* && "$visible" == "$dp" ]] || { echo "Expected $dp H800s" >&2; return 2; }
+    local baseline="$root/examples/scale-down/01-analyse/04-fsdp3-comm"
+    local out="${RESULTS_ROOT:-$root/results/qwen27b/$(date +%Y%m%d-%H%M%S)}/dp$dp-cta$ctas"
+    unset NCCL_SYM_KERNEL NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS
+    export NCCL_SYM_CTAS=$ctas
+    source "$baseline/07-fsdp3-multimem/persistent_margin.sh"
+    export GLOO_SOCKET_IFNAME=lo NCCL_COMM_SPLIT_SHARE_RESOURCES=0
+    unset NCCL_ALGO NCCL_PROTO
+    local -a flags
+    for mode in serial parallel parallel-pause; do
+        cycles=0
+        flags=(--persistent --cuda-graph on --nvlink-only --fsdp3-rs-pause-cycles 0)
+        if [[ $mode != serial ]]; then
+            flags+=(--fsdp3-ag-rs-overlap)
+            set_hopper_persistent_margin "$dp" true
+        else
+            set_hopper_persistent_margin "$dp" false
+        fi
+        if [[ $mode == parallel-pause ]]; then cycles=$pause; fi
+        echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=0"
+        bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --fsdp3-ag-pause-cycles "$cycles" \
+            --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$dp" --nnodes 1 --node-rank 0 \
+            --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
+            --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
+            --keep-gpu-clocks --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 \
+            --results-root "$out/$mode" --stable-result-dir "$@" || failed=1
+    done
+    return "$failed"
+}
