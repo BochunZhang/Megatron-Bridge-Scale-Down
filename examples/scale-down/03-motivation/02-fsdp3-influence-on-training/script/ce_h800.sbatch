@@ -66,16 +66,50 @@ cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
 export FSDP3_SERIAL_ONLY=1
 for cta in 1 2; do
-    for ce in 1 0; do
-        export FSDP3_CE_AG=$ce RESULTS_ROOT="$out/ce-$ce"
-        echo "RS CTA=$cta CE AG=$ce" | tee -a "$out/settings.txt"
-        check_reuse "cta$cta-ce$ce"
-        rc=0
-        bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b/run_h800.sh 8 "$cta" || rc=$?
-        sha256sum -c "$job/extensions.sha256"
-        sha256sum -c "$job/sdk.sha256"
-        (( rc == 0 )) || exit "$rc"
-    done
+    export FSDP3_CE_AG=1 RESULTS_ROOT="$out/ce-1"
+    echo "RS CTA=$cta CE AG=1" | tee -a "$out/settings.txt"
+    check_reuse "cta$cta-ce1"
+    rc=0
+    bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b/run_h800.sh 8 "$cta" || rc=$?
+    sha256sum -c "$job/extensions.sha256"
+    sha256sum -c "$job/sdk.sha256"
+    (( rc == 0 )) || exit "$rc"
 done
 find "$out" -name '*.nsys-rep' -size +0c > "$out/reports.txt"
-test "$(wc -l < "$out/reports.txt")" -eq 4
+test "$(wc -l < "$out/reports.txt")" -eq 2
+# Audit both reports after collection so a fallback never passes as CE timing.
+for cta in 1 2; do
+    reports=("$out/ce-1/dp8-cta$cta/serial/"*/node0/*.nsys-rep)
+    test "${#reports[@]}" -eq 1
+    db="$out/cta$cta.sqlite"
+    "$NSYS_BIN" export --type=sqlite --output="$db" \
+        '--tables=^CUPTI_ACTIVITY_KIND_KERNEL$,^CUPTI_ACTIVITY_KIND_MEMCPY$,^StringIds$' "${reports[0]}"
+    uv run --no-sync python - "$db" "$cta" <<'PY'
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+for gpu in range(8):
+    kernels = db.execute(
+        "SELECT start, end, gridX, value FROM CUPTI_ACTIVITY_KIND_KERNEL JOIN StringIds ON shortName=id "
+        "WHERE deviceId=? AND (value LIKE '%Persistent%' OR value LIKE '%AllGather%') ORDER BY start",
+        (gpu,),
+    ).fetchall()
+    if any("AllGather" in name for _, _, _, name in kernels):
+        raise SystemExit(f"GPU {gpu}: found AllGather kernel instead of CE")
+    # Four microbatches, each with output RS and eight layer RS launches.
+    if len(kernels) != 36 or any(grid != int(sys.argv[2]) for _, _, grid, _ in kernels):
+        raise SystemExit(f"GPU {gpu}: unexpected persistent RS count or CTA grid")
+    copies = db.execute(
+        "SELECT start, end FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE deviceId=? AND bytes >= 1048576",
+        (gpu,),
+    ).fetchall()
+    for mb in range(4):
+        for index in range(9 * mb + 1, 9 * mb + 7):
+            end_rs = kernels[index][1]
+            next_rs = kernels[index + 1][0]
+            if not any(end_rs <= start < end <= next_rs for start, end in copies):
+                raise SystemExit(f"GPU {gpu}: missing CE data copy after RS {index}")
+PY
+    echo "Verified persistent RS then CE copies for CTA=$cta" | tee -a "$out/settings.txt"
+done

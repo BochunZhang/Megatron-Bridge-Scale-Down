@@ -416,6 +416,20 @@ def test_apply_runtime_environment_uses_resolved_nccl_ub_config(
     assert recipe_runner.os.environ["NCCL_CTA_POLICY"] == "1"
 
 
+def test_ce_ag_preserves_per_call_cta_policy(recipe_runner: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = SimpleNamespace(ddp=SimpleNamespace(nccl_ub=True))
+    monkeypatch.setenv("FSDP3_CE_AG", "1")
+    monkeypatch.delenv("NCCL_CTA_POLICY", raising=False)
+    monkeypatch.delenv("NCCL_NVLS_ENABLE", raising=False)
+    recipe_runner.apply_runtime_environment(config)
+    assert "NCCL_CTA_POLICY" not in recipe_runner.os.environ
+    assert recipe_runner.os.environ["NCCL_NVLS_ENABLE"] == "1"
+
+    monkeypatch.setenv("NCCL_CTA_POLICY", "1")
+    with pytest.raises(ValueError, match="NCCL_CTA_POLICY"):
+        recipe_runner.apply_runtime_environment(config)
+
+
 def test_apply_runtime_environment_preserves_explicit_process_values(
     recipe_runner: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
