@@ -16,7 +16,9 @@ profile_fsdp3() {
     unset NCCL_ALGO NCCL_PROTO
     local -a flags
     local dual
-    for mode in serial parallel parallel-pause; do
+    local -a modes=(serial parallel parallel-pause)
+    if [[ ${FSDP3_SERIAL_ONLY:-0} == 1 ]]; then modes=(serial); fi
+    for mode in "${modes[@]}"; do
         cycles=0
         dual=false
         flags=(--persistent --cuda-graph on --nvlink-only --fsdp3-rs-pause-cycles 0)
