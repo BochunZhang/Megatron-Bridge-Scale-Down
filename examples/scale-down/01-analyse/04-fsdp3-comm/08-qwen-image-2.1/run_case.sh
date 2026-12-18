@@ -13,7 +13,11 @@ case "$mode" in
     pause)
         experiment=03-overlap-ag-rs-pause
         dual=true
-        for ((i=1024; i<=8192; i+=1024)); do pauses+=("$i"); done
+        read -r -a pauses <<< "${QI21_AG_PAUSES:-0 1024 2048 3072 4096 5120 6144 7168 8192}"
+        (( ${#pauses[@]} )) || { echo "Empty AG pause list" >&2; exit 2; }
+        for pause in "${pauses[@]}"; do
+            [[ $pause =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Invalid AG pause: $pause" >&2; exit 2; }
+        done
         ;;
     *) echo "Unknown experiment: $mode" >&2; exit 2;;
 esac

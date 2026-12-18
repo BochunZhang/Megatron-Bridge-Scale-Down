@@ -5,6 +5,7 @@
 # sources.txt (repo branch SHA) and sdk.sha256 (persistent NCCL header and library).
 # Export NCCL_PREFIX and SCALE_DOWN_ENV_NAME. Pass the stack env.sh as $1.
 # Run "build" on CPU before submitting "profile DP CTAS" on H800.
+# Append AG pause cycles to profile only those values, e.g. profile 4 1 3328 3584 3840.
 set -eo pipefail
 umask 077
 job=$PWD
@@ -63,10 +64,20 @@ for name, root in [("megatron.bridge", "bridge/src"), ("megatron.core", "mcore")
         raise RuntimeError(path)
 PY
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
-for mode in 01_baseline 02_overlap_ag_rs 03_overlap_ag_rs_pause; do
+unset QI21_AG_PAUSES
+modes=(01_baseline 02_overlap_ag_rs 03_overlap_ag_rs_pause)
+expected=33
+if (( $# > 4 )); then
+    shift 4
+    modes=(03_overlap_ag_rs_pause)
+    export QI21_AG_PAUSES="$*"
+    echo "ag_pause_cycles=$QI21_AG_PAUSES" | tee -a "$out/settings.txt"
+    expected=$((3 * $#))
+fi
+for mode in "${modes[@]}"; do
     echo "BEGIN $mode $(date -Is)"
     bash examples/scale-down/01-analyse/04-fsdp3-comm/08-qwen-image-2.1/"$mode".sh \
         --gpu "$dp" --output-dir "$out/$mode" 2>&1 | tee "$out/$mode.log"
 done
 find "$out" -name "*.nsys-rep" -size +0c > "$out/reports.txt"
-test "$(wc -l < "$out/reports.txt")" = 33
+test "$(wc -l < "$out/reports.txt")" -eq "$expected"
