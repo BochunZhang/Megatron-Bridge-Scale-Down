@@ -114,10 +114,10 @@ def main() -> None:
         and cfg.ddp.use_megatron_fsdp
         and cfg.ddp.data_parallel_sharding_strategy == "optim_grads_params"
         and cfg.ddp.fsdp3_persistent_kernel_rs_ag
-        and not cfg.ddp.fsdp3_ag_rs_overlap
+        and (not cfg.ddp.fsdp3_ag_rs_overlap or getattr(cfg.ddp, "fsdp3_ag_warps", 0) > 0)
         and cfg.ddp.megatron_fsdp_grad_comm_dtype == torch.bfloat16
     ):
-        raise ValueError("Expected Gemma 8L or 31B 4L, 4K serial persistent FSDP3, BF16 RS and full iteration graphs")
+        raise ValueError("Expected Gemma 8L or 31B 4L, 4K serial or warp-specialized persistent FSDP3, BF16 RS and full iteration graphs")
     if sys.argv[1] == "gemma3-27b" and not (cfg.model.use_te_rng_tracker and cfg.rng.te_rng_tracker):
         raise ValueError("Gemma 3 full iteration graphs require the TE RNG tracker")
     if cfg.model.num_layers == 4:

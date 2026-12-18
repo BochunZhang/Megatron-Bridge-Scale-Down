@@ -52,6 +52,8 @@ SYMMETRIC=false
 SYMMETRIC_KERNEL_FLAG=""
 PERSISTENT_RS_AG=false
 FSDP3_AG_RS_OVERLAP=false
+AG_WARPS=0
+RS_WARPS=0
 FSDP3_TP_QOS=false
 NVLINK_ONLY=false
 metric_failed=0
@@ -120,6 +122,7 @@ Options:
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
+  --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 16 warps per CTA
   --fsdp3-ag-rs-overlap           Use disjoint AG and RS CTA sets, implies --persistent
   --fsdp3-enable-qos-tensor-parallel-awareness
                                  Pause multimem during TE TP communication, implies --persistent
@@ -261,6 +264,16 @@ while [[ $# -gt 0 ]]; do
         --separate-rs) SEPARATE_RS=true; shift;;
         --symmetric) SYMMETRIC=true; shift;;
         --persistent) PERSISTENT_RS_AG=true; shift;;
+        --fsdp3-warp-specialization)
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 )); then
+                echo "Expected positive AG and RS warp counts summing to 16" >&2
+                exit 2
+            fi
+            AG_WARPS=$2
+            RS_WARPS=$3
+            FSDP3_AG_RS_OVERLAP=true
+            PERSISTENT_RS_AG=true
+            shift 3;;
         --fsdp3-ag-rs-overlap) FSDP3_AG_RS_OVERLAP=true; PERSISTENT_RS_AG=true; shift;;
         --fsdp3-enable-qos-tensor-parallel-awareness) FSDP3_TP_QOS=true; PERSISTENT_RS_AG=true; shift;;
         --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
@@ -664,7 +677,11 @@ if [[ "${STABLE_RESULT_DIR}" == true ]]; then
     CASE_TAG="${RUN_NAME:+-${RUN_NAME}}"
 fi
 [[ "$NVLINK_ONLY" == true ]] && CASE_TAG+="-nvl"
-[[ "$FSDP3_AG_RS_OVERLAP" == true ]] && CASE_TAG+="-dual"
+if (( AG_WARPS )); then
+    CASE_TAG+="-warp-ag${AG_WARPS}-rs${RS_WARPS}"
+elif [[ "$FSDP3_AG_RS_OVERLAP" == true ]]; then
+    CASE_TAG+="-dual"
+fi
 [[ "$FSDP3_TP_QOS" == true ]] && CASE_TAG+="-qos"
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
     [[ "${NCCL_SYM_AG_STMC_PAUSE_CYCLES:-0}" == 0 ]] || CASE_TAG+="-ag$NCCL_SYM_AG_STMC_PAUSE_CYCLES"
@@ -916,6 +933,9 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
         exit 2
     fi
     OVERRIDES+=("ddp.fsdp3_persistent_kernel_rs_ag=true")
+    if (( AG_WARPS )); then
+        OVERRIDES+=("ddp.fsdp3_ag_warps=$AG_WARPS" "ddp.fsdp3_rs_warps=$RS_WARPS")
+    fi
     [[ "$FSDP3_AG_RS_OVERLAP" == true ]] && OVERRIDES+=("ddp.fsdp3_ag_rs_overlap=true")
     [[ "$FSDP3_TP_QOS" == true ]] && OVERRIDES+=("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true")
 fi
@@ -1084,6 +1104,7 @@ if [[ "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]]; then
     INFO+=("cuda_device_max_connections=$CUDA_DEVICE_MAX_CONNECTIONS"
            "cuda_device_max_copy_connections=$CUDA_DEVICE_MAX_COPY_CONNECTIONS")
 fi
+INFO+=("fsdp3_ag_warps=$AG_WARPS" "fsdp3_rs_warps=$RS_WARPS")
 INFO+=("fsdp3_ag_rs_overlap=$FSDP3_AG_RS_OVERLAP" "fsdp3_tp_qos=$FSDP3_TP_QOS" "nvlink_only=$NVLINK_ONLY" "nsys_postprocess=$NSYS_POSTPROCESS")
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
@@ -1130,6 +1151,7 @@ printf '\n' >>"${RESULT_DIR}/command.txt"
 cat >"${RESULT_DIR}/launch.json" <<JSON
 {"torch_thread":${TORCH_THREAD:-null},"model":"${MODEL_ID}","recipe":"${RECIPE}","run_name":"${RUN_NAME}","dtype":"${DTYPE}","fsdp":${FSDP_JSON},"fsdp_cpu_offload":${OFFLOAD_JSON},"fsdp_cpu_grad_accumulation":${CPU_GRAD_ACCUMULATION},"fsdp_cpu_optimizer":${CPU_OPTIMIZER},"fsdp_nvme":$([[ -n ${NVME_PATH} ]] && echo true || echo false),"data_parallel":"${DP_TAG}","create_all_gather_group":${OVERLAP},"create_reduce_scatter_group":${SEPARATE_RS},"nccl_ub":${SYMMETRIC},"num_layers":"${LAYERS_TAG}","attention":"${ATTENTION}","linear_attention_freq":"${LINEAR_ATTENTION_FREQ}","mtp_num_layers":${MTP_TAG},"num_moe_experts":"${EXPERTS_TAG}","force_balance":${FORCE_BALANCE},"cuda_graph":"${CUDA_GRAPH}","cuda_graph_impl":"${GRAPH_IMPL}","cuda_graph_modules":"${GRAPH_MODULES}","cuda_graph_trace":"${GRAPH_TRACE}","seq_length":${SEQ_LENGTH},"tensor_model_parallel_size":${TENSOR_PARALLEL},"sequence_parallel":${SEQUENCE_PARALLEL},"context_parallel_size":${CONTEXT_PARALLEL},"data_parallel_size":${DATA_PARALLEL},"expert_model_parallel_size":${EXPERT_PARALLEL},"dispatcher":"${DISPATCHER}","micro_batch_size":${MICRO_BATCH_SIZE},"global_batch_size":${GLOBAL_BATCH_SIZE},"num_microbatches":${NUM_MICROBATCHES},"gpu_count":${GPU_COUNT},"gpu_clocks":"${GPU_CLOCK_MODE}","nnodes":${NNODES},"node_rank":${NODE_RANK},"numa_mode":"${NUMA_MODE}","pytorch_cuda_alloc_conf":"${PYTORCH_CUDA_ALLOC_CONF:-}","nccl_graph_register":"${NCCL_GRAPH_REGISTER:-}","nccl_nvls_enable":"${NCCL_NVLS_ENABLE:-}","nvte_cutedsl_fused_grouped_mlp":"${NVTE_CUTEDSL_FUSED_GROUPED_MLP:-}","run_date":"${RUN_DATE}",
 "nccl_sym_ctas":"${NCCL_SYM_CTAS:-}","cuda_device_max_connections":"${CUDA_DEVICE_MAX_CONNECTIONS:-}","cuda_device_max_copy_connections":"${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-}",
+"fsdp3_ag_warps":$AG_WARPS,"fsdp3_rs_warps":$RS_WARPS,
 "fsdp3_ag_rs_overlap":$FSDP3_AG_RS_OVERLAP,"fsdp3_enable_qos_tensor_parallel_awareness":$FSDP3_TP_QOS,
 "nvlink_only":$NVLINK_ONLY,"nsys_postprocess":$NSYS_POSTPROCESS,"metric_frequency":${METRIC_FREQUENCY:-null},
 "fsdp_grad_comm_dtype":${GRAD_COMM_JSON}}

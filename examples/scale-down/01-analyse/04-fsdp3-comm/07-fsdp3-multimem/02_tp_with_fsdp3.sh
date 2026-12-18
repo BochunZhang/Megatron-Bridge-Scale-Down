@@ -9,13 +9,17 @@ precision=fp8-linear-fp8-dpa
 dry_run=false
 persistent=false
 dual=false
+warp=false
 extra=()
 launch_first=false
 overlap_only=false
-usage="Usage: ${0##*/} [--bf16] [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--fsdp3-enable-qos-tensor-parallel-awareness] [--launch-comm-first] [--fsdp3-tp-overlap-only] [--dry-run]"
+usage="Usage: ${0##*/} [--bf16] [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--fsdp3-warp-specialization AG RS] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--fsdp3-enable-qos-tensor-parallel-awareness] [--launch-comm-first] [--fsdp3-tp-overlap-only] [--dry-run]"
 while (( $# )); do
     case "$1" in
         --bf16) precision=bf16;;
+        --fsdp3-warp-specialization)
+            (( $# >= 3 )) || { echo "Missing AG and RS warp counts" >&2; exit 2; }
+            persistent=true; dual=true; warp=true; extra+=("$1" "$2" "$3"); shift 2;;
         --fsdp3-ag-rs-overlap) persistent=true; dual=true; extra+=("$1");;
         --nvlink-only) extra+=("$1");;
         --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
@@ -100,7 +104,10 @@ if [[ "$overlap_only" == false ]]; then
 fi
 if [[ "$persistent" == true && ( "$gpu_model" == *H800* || "$gpu_model" == *H100* || "$gpu_model" == *H20* ) ]]; then
     source "$script_dir/persistent_margin.sh"
-    set_hopper_persistent_margin 4 "$dual"
+    # Warp groups share physical CTAs, so reserve the grid only once.
+    separate_ctas=$dual
+    if [[ "$warp" == true ]]; then separate_ctas=false; fi
+    set_hopper_persistent_margin 4 "$separate_ctas"
 fi
 if [[ "$overlap_only" == false ]]; then
     run_case "02-fsdp3-tp${comm_tag}" "${fsdp[@]}" --override comm_overlap.tp_comm_overlap=false ${extra[@]+"${extra[@]}"}

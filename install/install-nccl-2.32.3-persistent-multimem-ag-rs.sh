@@ -48,6 +48,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
   --graph-test 2|4        Capture one HBM plan and verify three replays per case
 
 Optional smoke test filters:
+  --warp-specialization AG RS   Use 16 total warps with --ctas 1|2|4 and rs-ag
   --order rs-ag|ag-rs|both  Default rs-ag
   --ctas 1|2|4|6|8        Default all, shared by RS and AG
   --ag-type TYPE          Default bf16
@@ -64,6 +65,13 @@ while (( $# )); do
         --check-only|--patch-only)
             [[ "$mode" == build ]] || die "choose only one build mode"
             mode=${1#--}
+            ;;
+        --warp-specialization)
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 )); then
+                die "expected positive AG and RS warp counts summing to 16"
+            fi
+            export NCCL_MULTIMEM_SMOKE_SPLIT=1 NCCL_MULTIMEM_SMOKE_AG_WARPS="$2"
+            shift 2
             ;;
         --host-test)
             [[ -z "$test_mode" ]] || die "choose only one test mode"
@@ -155,11 +163,11 @@ fi
 [[ -f "$lib" ]] || die "missing $lib"
 grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs+cuda' "$lib" || die "incorrect version in $lib"
 exports="$(nm -D --defined-only "$lib")"
-for symbol in ncclMultimem{QueueSize,Check,Start,StartEx,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
+for symbol in ncclMultimem{QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
-for kernel in "$kernel" ncclSymkDevKernel_Persistent_Multimem_Plan; do
+for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan; do
     info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
     [[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
     echo "$kernel $info"

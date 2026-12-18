@@ -151,7 +151,8 @@ def test_hopper_bf16_rs_matrix(tmp_path, monkeypatch, gpus, tp, override):
     "tp,gpus,ctas,qos",
     [(1, 4, 4, False), (1, 8, 2, False), (2, 8, 4, False), (2, 8, 4, True), (2, 8, 1, True)],
 )
-def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos):
+@pytest.mark.parametrize("warp", [True, False])
+def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos, warp):
     monkeypatch.delenv("CUDA_GRAPH", raising=False)
     inventory = "\n".join(f"{i}, GPU-{i:08d}, NVIDIA H800" for i in range(gpus))
     smi = tmp_path / "nvidia-smi"
@@ -167,7 +168,7 @@ def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos):
         str(SCRIPTS / case[0]),
         *case[1:],
         "--dry-run",
-        "--fsdp3-ag-rs-overlap",
+        *(["--fsdp3-warp-specialization", "8", "8"] if warp else ["--fsdp3-ag-rs-overlap"]),
         "--fsdp3-ag-pause-cycles",
         "128",
         "--fsdp3-rs-pause-cycles",
@@ -187,7 +188,9 @@ def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos):
         assert ("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true" in args) == qos
         assert ("comm_overlap.tp_comm_overlap=true" in args) == (tp == 2)
         assert f"NCCL_SYM_CTAS={ctas}" in args
-        assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * ctas}" in args
+        assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={ctas if warp else 2 * ctas}" in args
+        if warp:
+            assert "ddp.fsdp3_ag_warps=8" in args and "ddp.fsdp3_rs_warps=8" in args
         assert "NCCL_SYM_AG_STMC_PAUSE_CYCLES=128" in args
         assert "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=256" in args
         assert "--gpu-metrics-frequency=20000" in args
@@ -231,3 +234,38 @@ def test_nvlink_interval_totals_and_missing_counter(tmp_path):
     assert [row["status"] for row in rows] == ["ok", "invalid", "gap"]
     assert float(rows[0]["rx_pct"]) == 50 and float(rows[0]["tx_gb_s"]) == 50
     assert rows[1]["rx_pct"] == rows[2]["tx_gb_s"] == ""
+
+
+@pytest.mark.parametrize("graph,impl", [("off", "none"), ("on", "full_iteration")])
+def test_warp_specialization(tmp_path, monkeypatch, graph, impl):
+    monkeypatch.setenv("FSDP3_PERSISTENT_NCCL_LIB", str(tmp_path / "libnccl.so.2"))
+    monkeypatch.setenv("RESULTS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NCCL_SYM_CTAS", "2")
+    args = [
+        "bash",
+        str(SCRIPTS.parent / "run_pretrain_fsdp3.sh"),
+        "--model",
+        "27b",
+        "--seq-length",
+        "1024",
+        "--fsdp",
+        "3",
+        "--cuda-graph",
+        graph,
+        "--dry-run",
+        "--fsdp3-warp-specialization",
+    ]
+    run = subprocess.run([*args, "6", "10"], cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    output = run.stdout + run.stderr
+    for flag in (
+        "ddp.fsdp3_persistent_kernel_rs_ag=true",
+        "ddp.fsdp3_ag_rs_overlap=true",
+        "ddp.fsdp3_ag_warps=6",
+        "ddp.fsdp3_rs_warps=10",
+        f"cuda_graph_impl={impl}",
+        "warp-ag6-rs10",
+    ):
+        assert flag in output
+    invalid = subprocess.run([*args, "8", "9"], cwd=ROOT, capture_output=True, text=True)
+    assert invalid.returncode == 2 and "summing to 16" in invalid.stderr

@@ -11,6 +11,7 @@ gpu_override=""
 case_filter=""
 persistent=false
 dual=false
+warp=false
 extra=()
 comm_tag=""
 output_dir="${RESULTS_ROOT:-${repo_root}/results/01-analyse/04-fsdp3-comm}/${script_dir##*/}/01-baseline/$(date +%y%m%d-%H%M%S)"
@@ -20,7 +21,7 @@ usage() {
     cat <<'USAGE'
 Usage: 01_baseline.sh [--model 27b|2.4t] [--num-experts N] [--gpu N]
                       [--bf16-rs-only|--fp32-rs-only|--fp8-bf16-rs-only] [--output-dir DIR] [--dry-run]
-                      [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--launch-comm-first]
+                      [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--fsdp3-warp-specialization AG RS] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--launch-comm-first]
 
 Profiles a single-node Megatron-FSDP3 run with high-priority
 multimem AllGather and ReduceScatter. The default is 27B with eight full-attention
@@ -53,6 +54,9 @@ while (( $# )); do
             case_filter="$1"
             shift
             ;;
+        --fsdp3-warp-specialization)
+            (( $# >= 3 )) || { echo "Missing AG and RS warp counts" >&2; exit 2; }
+            persistent=true; dual=true; warp=true; extra+=("$1" "$2" "$3"); shift 3;;
         --fsdp3-ag-rs-overlap) persistent=true; dual=true; extra+=("$1"); shift;;
         --nvlink-only) extra+=("$1"); shift;;
         --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
@@ -124,7 +128,10 @@ else
 fi
 if [[ "$persistent" == true && "$hopper" == true ]]; then
     source "$script_dir/persistent_margin.sh"
-    set_hopper_persistent_margin "$gpus" "$dual"
+    # Warp groups share physical CTAs, so reserve the grid only once.
+    separate_ctas=$dual
+    if [[ "$warp" == true ]]; then separate_ctas=false; fi
+    set_hopper_persistent_margin "$gpus" "$separate_ctas"
 fi
 common=(
     ${extra[@]+"${extra[@]}"}
