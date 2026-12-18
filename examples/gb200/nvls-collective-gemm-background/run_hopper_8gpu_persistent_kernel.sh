@@ -34,8 +34,11 @@ case "${1:-}" in
       "$NSYS" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
         --gpu-metrics-devices=cuda-visible --gpu-metrics-frequency=20000 \
         --gpu-metrics-set="file:$metrics" --output="$OUT/$name" \
-        bash -c 'exec ./bench 8 "$1" > "$2.csv"' _ "$c" "$name"
+        bash -c 'exec ./bench 8 "$1" > "$2.stdout"' _ "$c" "$name"
       test -s "$name.nsys-rep"
+      # NCCL may print its version before the benchmark's header.
+      sed '/^NCCL version /d' "$name.stdout" > "$name.csv"
+      test "$(head -n 1 "$name.csv")" = "n,cta,mode,round,rank,op,channel,sm,start,end"
       test "$(wc -l < "$name.csv")" -eq "$((1+8*35*2*c))"
     done
     sha256sum case*.csv case*.nsys-rep > results.sha256
