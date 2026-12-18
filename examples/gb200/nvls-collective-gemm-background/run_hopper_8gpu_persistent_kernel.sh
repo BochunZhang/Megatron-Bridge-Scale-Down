@@ -2,7 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # From a clean Bridge checkout, export BRIDGE_SHA, BRIDGE_BRANCH, NCCL_PREFIX
 # (installed persistent NCCL), NCCL_SHA256, OUT and NSYS. Run build on CPU,
-# then profile on one H800 node with 8 GPUs. Use a fresh OUT per submission.
+# then use "profile 4" or "profile 8" (default) on one H800 node.
+# Use a fresh OUT per submission.
 set -eo pipefail
 source "/project/${SLURM_JOB_ACCOUNT:?}/software/cuda-13.0.3/env.sh"
 set -u
@@ -24,24 +25,31 @@ case "${1:-}" in
     sha256sum bench "$src" "$metrics" "$NCCL_PREFIX"/include/nccl*.h "$NCCL_PREFIX/lib/libnccl.so.2" > build.sha256
     ;;
   profile)
+    gpus=${2:-8}
+    case "$gpus" in
+      4) widths=(4 2 1) ;;
+      8) widths=(2 1) ;;
+      *) echo "Expected 4 or 8 GPUs" >&2; exit 2 ;;
+    esac
     sha256sum -c build.sha256
     nvidia-smi --query-gpu=name,uuid,driver_version --format=csv
     nvidia-smi topo -m
     "${NSYS:?}" --version
     export NCCL_DEBUG=WARN
-    for c in 2 1; do
-      name="case$((3-c))-ag${c}-rs${c}-pause0"
+    for i in "${!widths[@]}"; do
+      c=${widths[i]}
+      name="case$((i+1))-ag${c}-rs${c}-pause0"
       "$NSYS" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
         --gpu-metrics-devices=cuda-visible --gpu-metrics-frequency=20000 \
         --gpu-metrics-set="file:$metrics" --output="$OUT/$name" \
-        bash -c 'exec ./bench 8 "$1" > "$2.stdout"' _ "$c" "$name"
+        bash -c 'exec ./bench "$1" "$2" > "$3.stdout"' _ "$gpus" "$c" "$name"
       test -s "$name.nsys-rep"
       # NCCL may print its version before the benchmark's header.
       sed '/^NCCL version /d' "$name.stdout" > "$name.csv"
       test "$(head -n 1 "$name.csv")" = "n,cta,mode,round,rank,op,channel,sm,start,end"
-      test "$(wc -l < "$name.csv")" -eq "$((1+8*35*2*c))"
+      test "$(wc -l < "$name.csv")" -eq "$((1+gpus*35*2*c))"
     done
     sha256sum case*.csv case*.nsys-rep > results.sha256
     ;;
-  *) echo "Usage: $0 build|profile" >&2; exit 2 ;;
+  *) echo "Usage: $0 build | profile [4|8]" >&2; exit 2 ;;
 esac

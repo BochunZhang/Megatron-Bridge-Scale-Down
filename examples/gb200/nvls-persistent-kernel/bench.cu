@@ -56,9 +56,9 @@ __global__ void data(BF* a, BF* b, BF* ag, BF* rs, int rank, int n, int len, int
 int main(int argc,char** argv){
   REQUIRE(argc==2 || argc==3);
   const int pairCtas = argc == 3 ? atoi(argv[2]) : 0;
-  REQUIRE(argc == 2 || pairCtas == 1 || pairCtas == 2);
   int n=atoi(argv[1]);
   REQUIRE(n==4 || n==8);
+  REQUIRE(argc == 2 || pairCtas == 1 || pairCtas == 2 || (n == 4 && pairCtas == 4));
   size_t Capacity=(1ull<<30)/n;
   constexpr int rounds=35;
   int available;
