@@ -25,7 +25,7 @@ export CUDA_HOME=/usr/local/cuda-13.0
 export JOBS=4
 export MAX_JOBS="$JOBS" TORCH_CUDA_ARCH_LIST=9.0
 export UV_PYTHON_INSTALL_DIR="$STACK/python" UV_CACHE_DIR="$STACK/uv-cache"
-export UV_PROJECT_ENVIRONMENT="$BRIDGE_ROOT/.venv/hopper"
+export UV_PROJECT_ENVIRONMENT="$BRIDGE_ROOT/.venv/python3.12-torch2.13-nccl2.32.3-engine2.21-hybird-ep"
 export NCCL_HOME="$STACK/src/nccl-2.32.3/build-sm_90"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$NCCL_HOME/lib:$CUDA_HOME/extras/CUPTI/lib64:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -309,7 +309,7 @@ bash install/hopper-setup.sh nsys
 
 ## 日常使用
 
-两种方式共用 `.venv/hopper` 和 `.hopper-stack`。请保留后者，其中包含训练所需的 NCCL 共享库和本地 wheel。新终端中进入仓库根目录，按实际 CUDA 路径加载[环境脚本](../../install/hopper-env.sh)。
+两种方式共用 `.venv/python3.12-torch2.13-nccl2.32.3-engine2.21-hybird-ep` 和 `.hopper-stack`。请保留后者，其中包含训练所需的 NCCL 共享库和本地 wheel。新终端中进入仓库根目录，按实际 CUDA 路径加载[环境脚本](../../install/hopper-env.sh)。
 
 ```bash
 export CUDA_HOME=/usr/local/cuda-13.0
