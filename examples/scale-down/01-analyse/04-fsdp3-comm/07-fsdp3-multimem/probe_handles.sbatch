@@ -20,6 +20,14 @@ case "$2" in
         nvidia-smi --query-gpu=index,name,driver_version --format=csv
         grep -i imex /proc/devices || true
         ls -l /dev/nvidia-caps-imex-channels/ || true
-        ./probe ;;
+        # A failed driver request on one device must not affect context creation on the other.
+        rc=0
+        for rank in 0 1; do
+            status=0
+            ./probe "$rank" || status=$?
+            echo "device=$rank status=$status"
+            if (( status != 0 && (rc == 0 || status != 2) )); then rc=$status; fi
+        done
+        exit "$rc" ;;
     *) exit 2 ;;
 esac

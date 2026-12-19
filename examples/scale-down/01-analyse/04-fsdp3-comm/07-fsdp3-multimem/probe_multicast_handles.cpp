@@ -46,12 +46,15 @@ static bool probe(CUmemAllocationHandleType type) {
     return check(cuMemRelease(original), "release original") && ok;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 2) return EXIT_FAILURE;
+    const int rank = std::atoi(argv[1]);
+    if (rank < 0 || rank >= 2) return EXIT_FAILURE;
     int count = 0;
     if (!check(cuInit(0), "cuInit") || !check(cuDeviceGetCount(&count), "cuDeviceGetCount") || count != 2)
         return EXIT_FAILURE;
     bool control = true, supported = true;
-    for (int rank = 0; rank < count; ++rank) {
+    {
         CUdevice dev;
         CUcontext ctx;
         int fabric = 0, mc = 0;
@@ -66,6 +69,6 @@ int main() {
         supported &= probe(CU_MEM_HANDLE_TYPE_FABRIC);
         if (!check(cuDevicePrimaryCtxRelease(dev), "cuDevicePrimaryCtxRelease")) return EXIT_FAILURE;
     }
-    std::printf("self_import posix=%d fabric=%d\n", control, supported);
+    std::printf("device=%d self_import posix=%d fabric=%d\n", rank, control, supported);
     return control ? (supported ? 0 : 2) : EXIT_FAILURE;
 }
