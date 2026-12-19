@@ -1,6 +1,6 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Two or four ranks on one NVSwitch node. Only the creator of the multicast object changes.
+// Two or four ranks on one NVSwitch node. A/D use host barriers. A0/E/H1/H2 use a separate multicast flag window.
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <sys/socket.h>
@@ -75,7 +75,142 @@ static CUdeviceptr mapBuffer(Handle handle, size_t size, int rank) {
     return ptr;
 }
 
-static void run(int rank, int n, const std::vector<int>& peers, int helper) {
+// All ranks join each object. Rank 0 relays the FD when rank 1 created it.
+template<class Sync>
+static void crossGather(int rank, int n, const std::vector<int>& peers, const std::string& mode, Sync syncRanks) {
+    CUDA(cudaSetDevice(rank));
+    const bool split = mode == "H2";
+    const bool dual = split || mode == "H1";
+    CUmulticastObjectProp prop{};
+    prop.numDevices = n;
+    prop.handleTypes = fdType;
+    prop.size = n * shard;
+    size_t gran;
+    CUDA(cuMulticastGetGranularity(&gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM));
+    REQUIRE(shard % gran == 0);
+    CUmemAllocationProp alloc{};
+    alloc.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    alloc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    alloc.location.id = rank;
+    alloc.requestedHandleTypes = fdType;
+    const size_t bytes = n * shard;
+    Handle data, flags;
+    CUDA(cuMemCreate(&data, bytes, &alloc, 0));
+    CUDA(cuMemCreate(&flags, gran, &alloc, 0));
+    auto receive = mapBuffer(data, bytes, rank);
+    auto localFlags = mapBuffer(flags, gran, rank);
+    struct Window { Handle handle; CUdeviceptr base; size_t length; };
+    std::vector<Window> windows;
+    auto bind = [&](int owner, Handle backing, size_t offset, size_t length) {
+        Handle handle = 0;
+        int fd = -1;
+        if (rank == owner) {
+            prop.size = length;
+            CUDA(cuMulticastCreate(&handle, &prop));
+            CUDA(cuMemExportToShareableHandle(&fd, handle, fdType, 0));
+            if (owner) passFd(peers.front(), fd);
+        } else {
+            fd = passFd(rank == 0 ? peers.at(owner - 1) : peers.front());
+            CUDA(cuMemImportFromShareableHandle(&handle, reinterpret_cast<void*>(uintptr_t(fd)), fdType));
+        }
+        if (rank == 0) {
+            for (int r = 1; r < n; ++r) if (r != owner) passFd(peers.at(r - 1), fd);
+        }
+        close(fd);
+        CUDA(cuMulticastAddDevice(handle, rank));
+        syncRanks();
+        CUDA(cuMulticastBindMem(handle, 0, backing, offset, length, 0));
+        syncRanks();
+        auto base = mapBuffer(handle, length, rank);
+        windows.push_back({handle, base, length});
+        return base;
+    };
+    // H1 aliases the entire receive buffer. H2 binds only disjoint slots.
+    auto a = bind(mode == "E" ? 1 : 0, data, split ? shard : 0, split ? bytes - shard : bytes);
+    auto b = dual ? bind(1, data, 0, split ? shard : bytes) : 0;
+    auto signal = bind(0, flags, 0, gran);
+    auto target = dual && rank == 0 ? b : a + (split ? rank - 1 : rank) * shard;
+    std::printf("mode=%s rank=%d data_creator=%d sync_creator=0 gran=%zu\n",
+                mode.c_str(), rank, mode == "E" || (dual && rank == 0), gran);
+    cudaStream_t stream;
+    CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    void *src = nullptr, *one = nullptr;
+    CUDA(cudaMalloc(&src, shard));
+    CUDA(cudaMalloc(&one, sizeof(uint32_t)));
+    CUDA(cudaMemsetAsync(one, 1, sizeof(uint32_t), stream));
+    CUDA(cudaMemsetAsync(reinterpret_cast<void*>(localFlags), 0, gran, stream));
+    CUDA(cudaStreamSynchronize(stream));
+    syncRanks();
+    // Alternate ready and complete slots. Reset each bank before reaching the
+    // opposite barrier, so no rank can overwrite an unconsumed flag on replay.
+    auto fence = [&](size_t bank) {
+        CUDA(cudaMemcpyAsync(reinterpret_cast<void*>(signal + bank + rank * 4), one, 4,
+                             cudaMemcpyDeviceToDevice, stream));
+        CUstreamBatchMemOpParams ops[8]{};
+        unsigned count = 0;
+        for (int peer = 0; peer < n; ++peer) {
+            auto& wait = ops[count++].waitValue;
+            wait.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+            wait.address = localFlags + bank + peer * 4;
+            wait.value = 0x01010101;
+            wait.flags = CU_STREAM_WAIT_VALUE_EQ;
+        }
+        for (int peer = 0; peer < n; ++peer) {
+            auto& reset = ops[count++].writeValue;
+            reset.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+            reset.address = localFlags + bank + peer * 4;
+            reset.value = 0;
+            reset.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+        }
+        CUDA(cuStreamBatchMemOp(stream, count, ops, 0));
+    };
+    auto gather = [&]() {
+        fence(0);
+        CUDA(cudaMemcpyAsync(reinterpret_cast<void*>(target), src, shard, cudaMemcpyDeviceToDevice, stream));
+        fence(128);
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    gather();
+    CUDA(cudaStreamEndCapture(stream, &graph));
+    CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    std::vector<unsigned char> host(bytes);
+    for (int i = 0; i < 10; ++i) {
+        CUDA(cudaMemsetAsync(src, 1 + n * i + rank, shard, stream));
+        CUDA(cudaMemsetAsync(reinterpret_cast<void*>(receive), 0, bytes, stream));
+        if (i < 5) gather();
+        else CUDA(cudaGraphLaunch(exec, stream));
+        CUDA(cudaMemcpyAsync(host.data(), reinterpret_cast<void*>(receive), bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA(cudaStreamSynchronize(stream));
+        for (int r = 0; r < n; ++r) {
+            REQUIRE(std::all_of(host.begin() + r * shard, host.begin() + (r + 1) * shard,
+                                [=](unsigned char c) { return c == 1 + n * i + r; }));
+        }
+    }
+    std::printf("rank=%d verified eager=5 graph=5 bytes_per_copy=%zu\n", rank, shard);
+    syncRanks();
+    CUDA(cudaGraphExecDestroy(exec));
+    CUDA(cudaGraphDestroy(graph));
+    CUDA(cudaStreamDestroy(stream));
+    CUDA(cudaFree(one));
+    CUDA(cudaFree(src));
+    auto unmap = [](CUdeviceptr address, size_t length) {
+        CUDA(cuMemUnmap(address, length));
+        CUDA(cuMemAddressFree(address, length));
+    };
+    for (auto w : windows) {
+        unmap(w.base, w.length);
+        CUDA(cuMulticastUnbind(w.handle, rank, 0, w.length));
+        CUDA(cuMemRelease(w.handle));
+    }
+    unmap(receive, bytes);
+    unmap(localFlags, gran);
+    CUDA(cuMemRelease(data));
+    CUDA(cuMemRelease(flags));
+}
+
+static void run(int rank, int n, const std::vector<int>& peers, int helper, const std::string& mode) {
     // Star barrier. Only rank zero talks to the other ranks, outside GPU capture.
     auto syncRanks = [&]() {
         char token = 'B';
@@ -86,6 +221,10 @@ static void run(int rank, int n, const std::vector<int>& peers, int helper) {
             barrier(peers.front());
         }
     };
+    if (mode != "A" && mode != "D") {
+        crossGather(rank, n, peers, mode, syncRanks);
+        return;
+    }
     // The helper creates on device 0 but never joins the team or copies data.
     CUDA(cudaSetDevice(std::max(0, rank)));
     CUmulticastObjectProp prop{};
@@ -175,13 +314,15 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 5 && !std::strcmp(argv[1], "worker")) {
         int rank = std::atoi(argv[2]), n = std::atoi(argv[3]);
-        REQUIRE((n == 2 || n == 4) && rank >= 0 && rank < n && argc == 5 + (rank ? 1 : n - 1));
+        REQUIRE((n == 2 || n == 4) && rank >= 0 && rank < n && argc == 6 + (rank ? 1 : n - 1));
         std::vector<int> peers;
-        for (int i = 5; i < argc; ++i) peers.push_back(std::atoi(argv[i]));
-        run(rank, n, peers, std::atoi(argv[4]));
+        for (int i = 6; i < argc; ++i) peers.push_back(std::atoi(argv[i]));
+        run(rank, n, peers, std::atoi(argv[4]), argv[5]);
         return 0;
     }
-    REQUIRE((argc == 2 || argc == 3) && (!std::strcmp(argv[1], "A") || !std::strcmp(argv[1], "D")));
+    REQUIRE(argc == 2 || argc == 3);
+    const std::string mode = argv[1];
+    REQUIRE(mode == "A" || mode == "D" || mode == "A0" || mode == "E" || mode == "H1" || mode == "H2");
     const int n = argc == 3 ? std::atoi(argv[2]) : 2;
     REQUIRE(n == 2 || n == 4);
     bool separate = !std::strcmp(argv[1], "D");
@@ -190,7 +331,7 @@ int main(int argc, char** argv) {
     if (separate) REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, helper) == 0);
     for (int rank = 0; rank < n; ++rank) {
         std::vector<std::string> args{argv[0], "worker", std::to_string(rank), std::to_string(n),
-                                      std::to_string(rank == 0 ? helper[0] : -1)};
+                                      std::to_string(rank == 0 ? helper[0] : -1), argv[1]};
         for (int r = 1; r < n; ++r) {
             if (!rank || rank == r) args.push_back(std::to_string(peer[r][rank != 0]));
         }
@@ -218,7 +359,7 @@ int main(int argc, char** argv) {
     }
     if (separate) {
         close(helper[0]);
-        run(-1, n, {}, helper[1]);
+        run(-1, n, {}, helper[1], "D");
     }
     for (int i = 0; i < n; ++i) {
         int status;

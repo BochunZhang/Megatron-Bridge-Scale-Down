@@ -21,7 +21,9 @@ case "$2" in
         n=${3:-2}
         [[ $n == 2 || $n == 4 ]] || exit 2
         rc=0
-        for mode in D A; do
+        modes=(D A)
+        if [[ ${4:-} == cross ]]; then modes=(H2 E A0 H1); fi
+        for mode in "${modes[@]}"; do
             "$NSYS_BIN" profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
                 --output="$PWD/$mode" ./creator "$mode" "$n" 2>&1 | tee "$mode.log" || rc=1
             test "$(grep -c 'verified eager=5 graph=5' "$mode.log")" -eq "$n" || rc=1
