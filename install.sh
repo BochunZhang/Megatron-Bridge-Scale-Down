@@ -124,6 +124,26 @@ system_tools() {
     fi
 }
 
+configure_uv_path() {
+    # Patch existing environments too, without replacing custom activation lines.
+    local file
+    for file in "$TARGET/bin/activate" "$TARGET/bin/scale-down.env"; do
+        [[ -f $file ]] || continue
+        if ! grep -qxF '# Scale-Down uv PATH' "$file"; then
+            cat >> "$file" <<'ACTIVATE'
+
+# Scale-Down uv PATH
+_scale_down_bin="${VIRTUAL_ENV%/*/*}/.install/bin"
+case ":$PATH:" in
+    *":$_scale_down_bin:"*) ;;
+    *) export PATH="$VIRTUAL_ENV/bin:$_scale_down_bin:${PATH#"$VIRTUAL_ENV/bin:"}" ;;
+esac
+unset _scale_down_bin
+ACTIVATE
+        fi
+    done
+}
+
 environment() {
     local version=3.12.12 base=$ROOT/.python/python-3.12.12
     local managed="$ROOT/.python/cpython-$version-linux-$(uname -m)-gnu/bin/python"
@@ -156,6 +176,7 @@ environment() {
         cat "$activate" "$TARGET/bin/scale-down.env" > "$activate.new"
         mv "$activate.new" "$activate"
     fi
+    configure_uv_path
     # The runtime activation script (including older copies) exports NCCL paths.
     # Select only the Python environment here, before the libraries exist.
     export VIRTUAL_ENV="$TARGET" UV_PROJECT_ENVIRONMENT="$TARGET" PATH="$TARGET/bin:$PATH"

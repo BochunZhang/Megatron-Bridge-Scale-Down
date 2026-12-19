@@ -17,6 +17,38 @@ configure
 [[ $SM == sm_100 && $FLASH_MLA_DISABLE_SM90 == 1 && $TORCH_CUDA_ARCH_LIST == 10.0 ]]
 [[ $NAME == python3.12-torch2.13-nccl2.32.3-engine2.21 ]]
 [[ $UV_CACHE_DIR == "$ROOT/.uv-cache" ]]
+(
+    ROOT="$tmp/bridge checkout"
+    configure --arch hopper
+    mkdir -p "$TARGET/bin" "$ROOT/.install/bin"
+    touch "$TARGET/bin/python" "$ROOT/.install/bin/"{python,uv}
+    chmod +x "$TARGET/bin/python" "$ROOT/.install/bin/"{python,uv}
+    cat > "$TARGET/bin/activate" <<'FIXTURE'
+deactivate() {
+    if [[ -n ${_OLD_VIRTUAL_PATH:-} ]]; then
+        PATH=$_OLD_VIRTUAL_PATH
+        unset _OLD_VIRTUAL_PATH
+    fi
+}
+deactivate
+_OLD_VIRTUAL_PATH=$PATH
+export VIRTUAL_ENV="$TARGET" PATH="$TARGET/bin:$PATH"
+# Scale-Down environment
+FIXTURE
+    touch "$TARGET/bin/scale-down.env"
+    configure_uv_path
+    configure_uv_path
+    [[ $(grep -c '^# Scale-Down uv PATH$' "$TARGET/bin/activate") == 1 ]]
+    before=$PATH
+    source "$TARGET/bin/activate"
+    source "$TARGET/bin/activate"
+    source "$TARGET/bin/scale-down.env"
+    [[ $PATH == "$TARGET/bin:$ROOT/.install/bin:$before" ]]
+    [[ $(command -v python) == "$TARGET/bin/python" ]]
+    [[ $(command -v uv) == "$ROOT/.install/bin/uv" ]]
+    deactivate
+    [[ $PATH == "$before" ]]
+)
 for ep in deep-ep-v1 deep-ep-v2 hybrid-ep; do
     configure --arch hopper --ep "$ep" --deepspeed
     [[ $SM == sm_90 && $FLASH_MLA_DISABLE_SM100 == 1 && -z ${FLASH_MLA_DISABLE_SM90:-} ]]
