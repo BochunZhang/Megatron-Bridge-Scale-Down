@@ -136,6 +136,50 @@ bash() { [[ $* == *--check-only* ]]; }
 build_torch
 echo 'Installer control-flow checks passed'
 
+# Exercise wheel selection without contacting either index or compiling CUDA.
+for scenario in installed cached aliyun nvidia source broken; do
+    (
+        WORK=$tmp/$scenario
+        mkdir -p "$WORK/wheels/nvrx"
+        if [[ $scenario == cached ]]; then touch "$WORK/wheels/nvrx/test.whl"; fi
+        PY=false
+        calls=
+        ready=no
+        if [[ $scenario == installed ]]; then ready=yes; fi
+        nvrx_ready() { [[ $ready == yes ]]; }
+        locked_nvrx_wheel() {
+            if [[ $scenario != source ]]; then echo 'https://pypi.nvidia.com/test.whl'; fi
+        }
+        checkout() { calls+=git; }
+        build_wheel() { calls+=build; touch "$WORK/wheels/nvrx/source.whl"; }
+        pip_target() {
+            [[ $* == *--no-deps* ]] || exit 1
+            case ${!#} in
+                */source.whl) calls+=source; ready=yes ;;
+                https://*) calls+=nvidia; [[ $scenario == nvidia ]] || return 1; ready=yes ;;
+                */test.whl) calls+=cached; ready=yes ;;
+                nvidia-resiliency-ext==0.6.0)
+                    calls+=aliyun
+                    [[ $* == *--only-binary* ]] || exit 1
+                    if [[ $scenario == broken ]]; then return 0; fi
+                    [[ $scenario == aliyun ]] || return 1
+                    ready=yes ;;
+                *) exit 1 ;;
+            esac
+        }
+        install_nvrx
+        install_nvrx
+        case $scenario in
+            installed) [[ -z $calls ]] ;;
+            cached|aliyun) [[ $calls == "$scenario" ]] ;;
+            nvidia) [[ $calls == aliyunnvidia ]] ;;
+            source) [[ $calls == aliyungitbuildsource ]] ;;
+            broken) [[ $calls == aliyunnvidiagitbuildsource ]] ;;
+        esac
+    )
+done
+echo 'NVRx fallback checks passed'
+
 # Simulate git failures without network requests or real backoff delays.
 (
     mkdir -p "$tmp/bin"

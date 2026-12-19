@@ -39,7 +39,7 @@ checkout() {
 }
 
 # Build into a temporary directory. Only publish completed wheels for reuse.
-wheel() {
+build_wheel() {
     local name=$1 src=$2 out="$WORK/wheels/$1" tmp
     shift 2
     if ! compgen -G "$out/*.whl" >/dev/null; then
@@ -48,7 +48,11 @@ wheel() {
         UV_NO_CONFIG=1 uv build --wheel --python "$PY" --out-dir "$tmp" "$@" "$src"
         mv "$tmp"/*.whl "$out/"
     fi
-    pip_target --no-deps "$out"/*.whl
+}
+
+wheel() {
+    build_wheel "$@"
+    pip_target --no-deps "$WORK/wheels/$1"/*.whl
 }
 
 build_torch() {
@@ -137,17 +141,77 @@ build_stack() {
     build_apex
 }
 
+nvrx_ready() {
+    "$PY" - <<'PY'
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    if version("nvidia-resiliency-ext") != "0.6.0":
+        raise SystemExit(1)
+except PackageNotFoundError:
+    raise SystemExit(1)
+import torch
+import nvrx_cupti_module
+PY
+}
+
+locked_nvrx_wheel() {
+    "$PY" - "$ROOT/uv.lock" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+from packaging.tags import sys_tags
+from packaging.utils import parse_wheel_filename
+
+packages = tomllib.loads(Path(sys.argv[1]).read_text())["package"]
+package = next(p for p in packages if p["name"] == "nvidia-resiliency-ext" and p["version"] == "0.6.0")
+supported = set(sys_tags())
+for wheel in package["wheels"]:
+    if supported.intersection(parse_wheel_filename(wheel["url"].split("/")[-1])[3]):
+        sys.stdout.write(wheel["url"] + "#" + wheel["hash"].replace(":", "=", 1))
+        break
+PY
+}
+
+install_nvrx() {
+    local src=$WORK/nvrx cache=$WORK/wheels/nvrx url
+    local options=(--no-deps --only-binary :all:)
+    if nvrx_ready; then
+        echo 'Reusing NVRx 0.6.0 with CUPTI'
+        return
+    fi
+    # Replace a broken same-version installation, but allow normal uv cache hits
+    # when the package is absent.
+    if "$PY" -c 'from importlib.metadata import version; version("nvidia-resiliency-ext")' 2>/dev/null; then
+        options+=(--reinstall-package nvidia-resiliency-ext)
+    fi
+    if compgen -G "$cache/*.whl" >/dev/null; then
+        if pip_target "${options[@]}" "$cache"/*.whl && nvrx_ready; then return; fi
+        mv "$cache" "$cache.incompatible.$(date +%s)"
+    fi
+    echo 'Checking Aliyun for a compatible NVRx 0.6.0 wheel'
+    if pip_target "${options[@]}" nvidia-resiliency-ext==0.6.0 && nvrx_ready; then return; fi
+    url=$(locked_nvrx_wheel)
+    if [[ -n $url ]]; then
+        echo 'Trying the compatible NVIDIA wheel pinned in uv.lock'
+        if pip_target "${options[@]}" "$url" && nvrx_ready; then return; fi
+    fi
+    echo 'No usable NVRx wheel. Building 0.6.0 with CUPTI from source.'
+    checkout "$src" https://github.com/NVIDIA/nvidia-resiliency-ext.git 6c5f2a13c7688d92a7ac7ee6e464721eb8b7345d
+    build_wheel nvrx "$src"
+    pip_target --no-deps --reinstall-package nvidia-resiliency-ext "$cache"/*.whl
+    nvrx_ready || fail 'NVRx 0.6.0 or its CUPTI extension failed verification'
+}
+
 install_framework() {
     local stamp=$TARGET/.bridge-sync key
+    install_nvrx
     key=$(sha256sum uv.lock pyproject.toml "$MCORE/pyproject.toml" install/unified-build.sh)
     if [[ -f $stamp && $(cat "$stamp") == "$key" ]] &&
         "$PY" -c 'from importlib.metadata import version; version("megatron-core"); version("megatron-bridge")'; then
         echo 'Reusing synchronized Bridge environment'
         return
     fi
-    # Build NVRx locally for older glibc and CUPTI support.
-    checkout "$WORK/nvrx" https://github.com/NVIDIA/nvidia-resiliency-ext.git 6c5f2a13c7688d92a7ac7ee6e464721eb8b7345d
-    wheel nvrx "$WORK/nvrx"
     local sync=(--frozen --inexact --no-install-package nvidia-cudnn-frontend)
     uv sync "${sync[@]}" --only-group build
     uv sync "${sync[@]}" --group build --extra te --no-install-project \
@@ -215,11 +279,14 @@ import fused_weight_gradient_mlp_cuda
 import transformers
 import megatron.core
 import megatron.bridge
+import nvidia_resiliency_ext
+import nvrx_cupti_module
 
 root = Path(sys.argv[1])
 assert Path(megatron.core.__file__).resolve().is_relative_to(root / "3rdparty/Megatron-LM")
 assert Path(megatron.bridge.__file__).resolve().is_relative_to(root / "src")
 assert version("transformer-engine") == "2.21.0"
+assert version("nvidia-resiliency-ext") == "0.6.0"
 assert torch.cuda.nccl.version()[:3] == (2, 32, 3)
 ctypes.CDLL(os.environ["NCCL_EP_HOME"] + "/lib/libnccl_ep.so")
 if sys.argv[2]:

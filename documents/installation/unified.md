@@ -27,7 +27,7 @@ bash install.sh --arch blackwell --deepspeed --ep deep-ep-v2
 2. 初次运行先更新 apt 索引并安装构建工具。缺少 uv 时使用官方安装器。
 3. 在 .python 安装受管 CPython 3.12.12，以 venv 创建基础环境，再用 virtualenv 创建 .venv 下的目标环境。uv 使用仓库内的 .uv-cache。
 4. NCCL 2.32.3 位于 nccl/。Torch 2.13.0、torchvision 0.28.0、TE 2.21.0 和 Apex 25.09 的源码和构建产物位于 .install/。Blackwell 另装 CUTLASS DSL 4.8.0。两种架构使用独立 checkout，避免同名环境冲突。
-5. 使用冻结的锁文件同步依赖和 editable MCore，再以 editable 方式安装 Bridge。保留已编译的 TE、cuDNN frontend 和 NVRx。按参数安装扩展。DeepEP v2 的安装副本按库文件名识别 NCCL，避免环境名造成误报。
+5. 检查 NVRx 0.6.0 和 CUPTI 扩展。优先复用已安装版本和本地 wheel，再尝试阿里云镜像和锁文件中匹配 Python、架构及 glibc 的 NVIDIA wheel。没有可用 wheel 时才拉取固定提交并编译。随后按锁文件同步依赖和 editable MCore，保留 TE、cuDNN frontend 和 NVRx，再安装 editable Bridge 和可选扩展。DeepEP v2 的安装副本按库文件名识别 NCCL，避免环境名造成误报。
 6. 每次运行最后从阿里云镜像升级 Transformers，随后检查导入、源码路径和 NCCL。最新版本可能超出项目声明上限 5.12.1，导入通过也不能证明训练兼容。启动时用 `uv run --no-sync` 保留定制版本。
 
 中断后用同一命令重跑。脚本复用已有 checkout、有效的 Torch 和已发布的 wheel。未完成的编译可能重新执行。保留原目录，移动目录可能破坏绝对链接路径。安装锁防止同一仓库并发构建。默认环境的激活方式如下，选装时按顺序附加 -deepspeed 和所选 EP 后缀。
