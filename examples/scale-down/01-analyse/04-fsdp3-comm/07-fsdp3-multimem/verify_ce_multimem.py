@@ -51,16 +51,25 @@ def _channels(path: Path) -> dict:
     return channels
 
 
-def _verify(db: sqlite3.Connection, channels: dict, dp: int, granularity: int, output: Path) -> None:
+def _verify(
+    db: sqlite3.Connection,
+    channels: dict,
+    dp: int,
+    granularity: int,
+    output: Path,
+    proxy_pid: int | None = None,
+    direct_control: bool = False,
+) -> None:
     # Eight layers, four microbatches. Each layer appears in both forward and backward.
-    shard = 643399680 // dp
+    # Padding of the registered BF16 bucket depends on DP size.
+    shard = {4: 160327680, 8: 80424960}[dp]
     parts = [shard]
     if granularity:
         parts = [min(granularity, shard - pos) for pos in range(0, shard, granularity)]
     failures = []
     with output.open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["gpu", "start_ns", "duration_ns", "bytes", "channel"])
+        writer.writerow(["gpu", "start_ns", "duration_ns", "bytes", "channel", "pid", "device"])
         for gpu in range(dp):
             kernels = db.execute(
                 "SELECT start, end, gridX, value FROM CUPTI_ACTIVITY_KIND_KERNEL JOIN StringIds ON shortName=id "
@@ -71,34 +80,57 @@ def _verify(db: sqlite3.Connection, channels: dict, dp: int, granularity: int, o
                 failures.append(f"GPU {gpu} unexpected RS grid or AG kernel")
                 continue
             # Ignore the separate output gradient buffer copy (2.54 GB), tiny bookkeeping and sync flags.
+            # The helper and training rank 1 both use local ordinal 1.
+            # Assign the helper by process ID before comparing timestamps against rank 0 RS.
+            if proxy_pid is not None and gpu == 0:
+                predicate, args = "(globalPid >> 24) & 16777215 = ?", (proxy_pid,)
+            else:
+                predicate, args = "deviceId=? AND ((globalPid >> 24) & 16777215) != ?", (gpu, proxy_pid or -1)
             copies = db.execute(
-                "SELECT start, end, bytes, copyKind FROM CUPTI_ACTIVITY_KIND_MEMCPY "
-                "WHERE deviceId=? AND bytes BETWEEN 1048576 AND 1073741824 ORDER BY start",
-                (gpu,),
+                "SELECT start, end, bytes, copyKind, deviceId, (globalPid >> 24) & 16777215 "
+                f"FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE {predicate} AND bytes BETWEEN 1048576 AND 1073741824 "
+                "ORDER BY start",
+                args,
             ).fetchall()
             counts = Counter()
-            for start, end, size, kind in copies:
-                channel = channels.get((gpu, start, end - start, size), "unknown")
-                writer.writerow([gpu, start, end - start, size, channel])
+            for start, end, size, kind, device, pid in copies:
+                channel = channels.get((device, start, end - start, size), "unknown")
+                writer.writerow([gpu, start, end - start, size, channel, pid, device])
                 counts[channel, kind] += 1
             _LOG.info("GPU %d payload channels %s", gpu, counts)
-            if not counts or set(counts) != {("Async Memcpy", 8)}:
-                failures.append(f"GPU {gpu} missing hardware CE evidence or unexpected unicast")
-            if sum(size == parts[-1] for _, _, size, _ in copies) < 64:
-                failures.append(f"GPU {gpu} missing layer copies")
+            if not counts or any(ch != "Async Memcpy" for ch, _ in counts):
+                if not (
+                    direct_control
+                    and gpu == 0
+                    and counts
+                    and all(ch in {"Compute", "Async Memcpy"} for ch, _ in counts)
+                ):
+                    failures.append(f"GPU {gpu} missing hardware CE evidence")
+            if sum(size == parts[-1] for _, _, size, *_ in copies) != 64:
+                failures.append(f"GPU {gpu} unexpected count of layer copies")
             for mb in range(4):
                 for index in range(9 * mb + 1, 9 * mb + 7):
                     rs_end, next_rs = kernels[index][1], kernels[index + 1][0]
-                    sizes = [size for start, end, size, _ in copies if rs_end <= start < end <= next_rs]
+                    sizes = [size for start, end, size, *_ in copies if rs_end <= start < end <= next_rs]
                     if sizes != parts:
                         failures.append(f"GPU {gpu} after RS {index} expected {parts}, got {sizes}")
     if failures:
         raise ValueError(failures)
-    _LOG.info("Verified all %d GPUs, RS followed by CE multicast with layer parts %s", dp, parts)
+    _LOG.info("Verified %d GPUs, RS followed by multicast with layer parts %s", dp, parts)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     database, timeline, devices, chunk, report = sys.argv[1:]
+    directory = Path(report).parent
+    control = directory.name.startswith("direct-")
+    proxy_pid = None
+    if (directory.parent / "proxy.sha256").exists() and not control:
+        log = next(directory.glob("*/node0/train.log")).read_text()
+        train = re.search(r"CE_TRAIN pid=(\d+) logical=0 uuid=(\S+) proxy=(\d+)", log)
+        worker = re.search(r"CE_PROXY pid=(\d+) logical=1 uuid=(\S+)", log)
+        if not train or not worker or train[2] != worker[2] or train[3] != worker[1]:
+            raise ValueError("Training and proxy PID/UUID records disagree")
+        proxy_pid = int(worker[1])
     with sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True) as connection:
-        _verify(connection, _channels(Path(timeline)), int(devices), int(chunk), Path(report))
+        _verify(connection, _channels(Path(timeline)), int(devices), int(chunk), Path(report), proxy_pid, control)

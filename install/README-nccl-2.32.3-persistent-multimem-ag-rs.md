@@ -4,6 +4,14 @@
 
 [归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。
 
+启用 CE Multicast AG 后，MCore 按当前 CUDA 设备的 compute capability 选路。默认 `FSDP3_CE_BACKEND=auto`。
+
+- GB200 使用直接路径。NCCL 在选择 FABRIC 句柄时默认让创建者重新导入自己的句柄。需要平台已配置 IMEX；该开关不会把 POSIX FD 转为 FABRIC。
+- Hopper SM90 使用独立进程承担 rank 0 的 AG。训练进程不改设备顺序。代理单独交换可见设备 0 和 1，并校验 GPU UUID。独立线程共享进程的 CUDA 枚举，不能实现这项隔离。
+- `--arch sm_90` 默认把两个代理文件装到 `build-sm_90/ce-proxy`。自定义位置时传 `--ce-proxy-dir DIR` 并在训练时设置 `FSDP3_CE_PROXY_DIR=DIR`。缺失组件报错。`FSDP3_CE_BACKEND=direct` 和 `proxy` 只用于明确指定对照路径。
+- 代理模式当前面向单节点 4/8 卡、每卡一个训练进程、一个完整 DP 组、固定 MaxPool 和非混合 FSDP3。对称注册后，AG 通信组的原生参与进程分配并注册接收槽位。rank 0 的代理把输出 FD 交给 Megatron，映射成不拥有内存的 Tensor，按槽名和 dtype 复用。原训练分片只用作源，代理不对其执行 multicast bind。训练侧 RS 和梯度累加保持原路径。槽位保留至进程退出，预热期间原训练池的保留空间可能增加显存占用。
+- 预热完成后不得在图捕获中新增或扩容槽位。每次训练图回放通知代理回放对应的通信图，逐 bucket 交接使用共享 GPU flag。无额外参数回读或主机暂存。
+
 在仓库根目录，用 `CUDA_VISIBLE_DEVICES` 选取 4 或 8 张 H800。以下两次各运行一组 Qwen3.5-27B 8 层 full attention、BF16、4096 tokens、MBS 1、4 个 microbatch 的训练。
 
 ```bash

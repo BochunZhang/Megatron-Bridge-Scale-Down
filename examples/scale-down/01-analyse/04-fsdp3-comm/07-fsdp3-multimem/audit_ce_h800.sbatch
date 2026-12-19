@@ -16,10 +16,12 @@ sha256sum -c "$out/reports.sha256"
 dump="$(dirname "$NSYS_BIN")/../host-linux-x64/DumpTimeline"
 cd bridge
 failed=0
-for mode in whole chunk32; do
+modes=(whole chunk32)
+if [[ -d $out/direct-whole ]]; then modes+=(direct-whole direct-chunk32); fi
+for mode in "${modes[@]}"; do
     dir="$out/$mode"
     size=0
-    if [[ $mode == chunk32 ]]; then size=$((32 * 1024 * 1024)); fi
+    if [[ $mode == *chunk32 ]]; then size=$((32 * 1024 * 1024)); fi
     report=("$dir/"*/node0/*.nsys-rep)
     "$NSYS_BIN" export --type=sqlite --output="$dir/kernels.sqlite" \
         '--tables=^CUPTI_ACTIVITY_KIND_KERNEL$,^CUPTI_ACTIVITY_KIND_MEMCPY$,^StringIds$' "${report[0]}"

@@ -86,6 +86,8 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
     fi
     for mode in "${modes[@]}"; do
         unset FSDP3_CE_PROXY_DIR
+        export FSDP3_CE_BACKEND=auto
+        if [[ $mode == direct-* ]]; then export FSDP3_CE_BACKEND=direct; fi
         if [[ $2 == profile-proxy && $mode != direct-* ]]; then
             export FSDP3_CE_PROXY_DIR="$job/proxy"
         fi
@@ -95,7 +97,7 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
         fi
         mkdir "$out/$mode"
         export NCCL_DEBUG_FILE="$out/$mode/nccl-%p.log"
-        echo "DP=$dp RS_CTAs=$NCCL_SYM_CTAS mode=$mode" | tee -a "$out/settings.txt"
+        echo "DP=$dp RS_CTAs=$NCCL_SYM_CTAS mode=$mode backend=$FSDP3_CE_BACKEND" | tee -a "$out/settings.txt"
         check_reuse "$mode"
         rc=0
         bash "$base/01_baseline.sh" --model 27b --bf16-rs-only --cuda-graph on --nvlink-only \
@@ -104,6 +106,16 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
         sha256sum -c "$job/sdk.sha256"
         if [[ $2 == profile-proxy ]]; then sha256sum -c "$job/proxy.sha256"; fi
         (( rc == 0 )) || exit "$rc"
+        train_logs=("$out/$mode/"*/node0/train.log)
+        [[ ${#train_logs[@]} == 1 ]]
+        grep -Eq 'iteration +10/ +10 .*number of skipped iterations: +0 .*number of nan iterations: +0' "${train_logs[0]}"
+        if [[ $2 == profile-proxy && $mode != direct-* ]]; then
+            grep -F 'CE_PROXY owned output' "${train_logs[0]}"
+            grep -F 'CE_PROXY graph=' "${train_logs[0]}"
+        elif [[ $mode == direct-* ]] && grep -q CE_PROXY "${train_logs[0]}"; then
+            echo "Unexpected proxy in direct control" >&2
+            exit 1
+        fi
         reports=("$out/$mode/"*/node0/*.nsys-rep)
         [[ ${#reports[@]} == 1 && -s ${reports[0]} ]]
         sha256sum "${reports[0]}" >> "$out/reports.sha256"

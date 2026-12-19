@@ -470,6 +470,9 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
                 "ddp.fsdp3_persistent_kernel_rs_ag=true",
                 "ddp.nccl_ub=true",
                 "ddp.disable_symmetric_registration=false",
+                "ddp.fsdp_double_buffer=true",
+                "ddp.megatron_fsdp_max_pool_double_buffer=true",
+                "ddp.fsdp_db_use_persist_buf_on_alloc_fail=true",
                 "ddp.fsdp3_enable_copy_engine_multimem_allgather=true",
                 f"ddp.fsdp3_enable_copy_engine_multimem_allgather_granularity={count}",
             ]
