@@ -19,6 +19,20 @@ echo "node=$(hostname) job=$SLURM_JOB_ID step=${SLURM_STEP_ID:-batch}"
 inspect nvidia-smi --query-gpu=index,name,driver_version --format=csv
 inspect grep -i imex /proc/devices
 inspect grep -i imex /proc/driver/nvidia/params
+inspect id
+inspect stat -c '%A %a %U:%G %n' /dev
+inspect test -w /dev
+inspect test -x /dev
+inspect grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status
+# Linux CAP_MKNOD is capability 27. A bounding-set bit alone grants no access.
+while read -r field mask rest; do
+    case "$field" in
+        CapEff:|CapPrm:|CapBnd:)
+            echo "${field} CAP_MKNOD=$(( (16#$mask >> 27) & 1 ))" ;;
+    esac
+done < /proc/self/status
+if command -v capsh >/dev/null; then inspect capsh --print; fi
+if command -v getfacl >/dev/null; then inspect getfacl -p /dev; fi
 inspect ls -ld /dev/nvidia-caps-imex-channels
 inspect ls -la /dev/nvidia-caps-imex-channels/
 inspect cat /proc/self/cgroup
