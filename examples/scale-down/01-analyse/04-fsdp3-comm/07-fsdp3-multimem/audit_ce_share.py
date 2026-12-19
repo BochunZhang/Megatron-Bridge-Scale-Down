@@ -19,7 +19,7 @@ worker = re.search(r"CE_PROXY pid=(\d+) logical=1 uuid=(\S+)", log)
 train = re.search(r"CE_TRAIN pid=(\d+) logical=0 uuid=(\S+) proxy=(\d+)", log)
 assert worker and train and worker[2] == train[2] and worker[1] == train[3]
 shard = {4: 160327680, 8: 80424960}[dp]
-chunk = 32768 if root.name.endswith("small") else shard
+chunk = {"whole": shard, "small": 32768, "256KiB": 262144, "512KiB": 524288}[root.name.split("-")[-1]]
 parts = [min(chunk, shard - i) for i in range(0, shard, chunk)]
 columns = [row[1] for row in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_MEMCPY)")]
 logging.info("%s %s", root.name, columns)
@@ -35,7 +35,7 @@ for gpu in range(dp):
     pred = f"{pid}={int(worker[1])}" if gpu == 0 else f"deviceId={gpu} AND {pid}!={int(worker[1])}"
     copies = db.execute(
         f"SELECT start,end,bytes,copyKind,{channel} FROM CUPTI_ACTIVITY_KIND_MEMCPY "
-        f"WHERE {pred} AND bytes IN (?,?) ORDER BY start", (chunk, parts[-1])
+        f"WHERE {pred} AND copyKind=10 AND bytes IN (?,?) ORDER BY start", (chunk, parts[-1])
     ).fetchall()
     logging.info("GPU%d count=%d kind/channel=%s", gpu, len(copies), set(row[3:] for row in copies))
     layers = []
