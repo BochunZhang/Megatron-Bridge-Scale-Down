@@ -161,9 +161,9 @@ if [[ "$mode" == build ]]; then
     fi
 fi
 [[ -f "$lib" ]] || die "missing $lib"
-grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs+cuda' "$lib" || die "incorrect version in $lib"
+grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs-v4+cuda' "$lib" || die "incorrect version in $lib"
 exports="$(nm -D --defined-only "$lib")"
-for symbol in ncclMultimem{QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
+for symbol in ncclMultimem{CeAllGather,QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"

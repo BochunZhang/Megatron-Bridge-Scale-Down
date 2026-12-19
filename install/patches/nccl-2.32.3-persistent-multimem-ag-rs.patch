@@ -1,6 +1,6 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 0000000..1247294
+index 00000000..1247294d
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 @@ -0,0 +1,466 @@
@@ -471,7 +471,7 @@ index 0000000..1247294
 +  }
 +}
 diff --git a/makefiles/version.mk b/makefiles/version.mk
-index db92434..a62ed05 100644
+index db924347..050e1dda 100644
 --- a/makefiles/version.mk
 +++ b/makefiles/version.mk
 @@ -9,5 +9,5 @@
@@ -479,10 +479,177 @@ index db92434..a62ed05 100644
  NCCL_MINOR   := 32
  NCCL_PATCH   := 3
 -NCCL_SUFFIX  :=
-+NCCL_SUFFIX  := -persistent-multimem-ag-rs
++NCCL_SUFFIX  := -persistent-multimem-ag-rs-v4
  PKG_REVISION := 1
+diff --git a/src/ce_coll.cc b/src/ce_coll.cc
+index 69690278..751c92b2 100644
+--- a/src/ce_coll.cc
++++ b/src/ce_coll.cc
+@@ -653,6 +653,21 @@ ncclResult_t ncclCeAllGather(struct ncclComm* comm, struct ncclCeCollArgs* args,
+ 
+   // declare-then-assign: NCCLCHECKGOTO's goto can't cross a scalar initialization.
+   bool agUseMulticast;
++  if (args->ceMcBytes) {
++    // One ready/complete pair for the entire shard. Stream order also holds during graph replay.
++    void* mcDst = nullptr;
++    offset = myRecvBuff - (uint8_t*)args->recvWin->userPtr;
++    NCCLCHECKGOTO(ncclDevrGetLsaTeamPtrMC(comm, args->recvWin, offset, ncclTeamLsa(comm), &mcDst), ret, fail);
++    for (size_t pos = 0; pos < chunkBytes;) {
++      size_t left = chunkBytes - pos;
++      size_t n = left < args->ceMcBytes ? left : args->ceMcBytes;
++      CUDACHECKGOTO(cudaMemcpyAsync((uint8_t*)mcDst + pos, mySendBuff + pos, n,
++                                    cudaMemcpyDeviceToDevice, stream), ret, fail);
++      pos += n;
++    }
++    NCCLCHECKGOTO(ncclMemOpSync(comm, stream, args), ret, fail);
++    goto exit;
++  }
+   agUseMulticast =
+     ncclCeAllGatherUseMulticast(comm, chunkBytes, ncclCudaGraphValid(comm->planner.capturingGraph),
+                                 ncclAllGatherIsInPlace(args->sendBuff, args->recvBuff, myLsaRank, chunkBytes));
+@@ -2443,6 +2458,7 @@ ncclResult_t scheduleCeCollTaskToPlan(struct ncclComm* comm, struct ncclKernelPl
+ 
+   plan->isCeColl = true;
+   plan->ceCollArgs = ncclMemoryStackAlloc<struct ncclCeCollArgs>(&comm->memScoped);
++  plan->ceCollArgs->ceMcBytes = task->ceMcBytes;
+   plan->ceCollArgs->rootRank = task->root;
+   plan->ceCollArgs->datatype = task->datatype;
+   plan->ceCollArgs->nElts = task->count;
+diff --git a/src/collectives.cc b/src/collectives.cc
+index 337aca50..83802bf9 100644
+--- a/src/collectives.cc
++++ b/src/collectives.cc
+@@ -159,6 +159,19 @@ ncclResult_t ncclAllGatherConfig(const void* sendbuff, void* recvbuff, size_t se
+   return ncclAllGatherConfigImpl(sendbuff, recvbuff, sendcount, datatype, comm, stream, config);
+ }
+ 
++NCCL_API(ncclResult_t, ncclMultimemCeAllGather, const void*, void*, size_t, size_t, ncclComm_t, cudaStream_t);
++ncclResult_t ncclMultimemCeAllGather(const void* src, void* dst, size_t bytes, size_t granularity,
++                                     ncclComm_t comm, cudaStream_t stream) {
++  if (bytes == 0 || ncclParamEnqueueRearchEnable()) return ncclInvalidUsage;
++  struct ncclInfo info = {ncclFuncAllGather, "AllGather", src, dst, bytes, ncclUint8, ncclSum, 0, comm,
++                          stream, ALLGATHER_CHUNKSTEPS, ALLGATHER_SLICESTEPS};
++  ncclCollConfig_t config = NCCL_COLLCONFIG_INITIALIZER;
++  config.CTAPolicy = NCCL_CTA_POLICY_ZERO;
++  NCCLCHECK(ncclParseCollConfig(&config, &info.collConfig));
++  info.ceMcBytes = granularity ? granularity : SIZE_MAX;
++  return ncclEnqueueCheck(&info);
++}
++
+ static inline ncclResult_t ncclAlltoAllConfigImpl(const void* sendbuff, void* recvbuff, size_t count,
+                                                   ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream,
+                                                   const ncclCollConfig_t* config) {
+diff --git a/src/dev_runtime.cc b/src/dev_runtime.cc
+index 2bad06e7..deea31d5 100644
+--- a/src/dev_runtime.cc
++++ b/src/dev_runtime.cc
+@@ -34,6 +34,7 @@ NCCL_PARAM(EnableVersionCheck, "ENABLE_VERSION_CHECK", 1);
+ NCCL_PARAM(ElasticBufferRegister, "ELASTIC_BUFFER_REGISTER", 1);
+ NCCL_PARAM(SymReuseSysmemHandles, "SYM_REUSE_SYSMEM_HANDLES", 0);
+ NCCL_PARAM(DevApiJit, "DEV_API_JIT", 0);
++NCCL_PARAM(CeMcSelfImport, "CE_MC_SELF_IMPORT", 0);
+ 
+ extern struct ncclDevCommCompat ncclDevCommCompat_v22902, ncclDevCommCompat_v22907, ncclDevCommCompat_v23000,
+   ncclDevCommCompat_v23100;
+@@ -491,6 +492,7 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+     } else {
+ #if CUDART_VERSION >= 12010
+       CUmemGenericAllocationHandle mcHandle = 0;
++      CUmemGenericAllocationHandle createdMcHandle = 0;
+       CUdeviceptr mcAddr = 0;
+       CUmulticastObjectProp mcProp = {};
+       char shareableHandle[NVLS_HANDLE_SIZE] = {};
+@@ -499,23 +501,44 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+       mcProp.handleTypes = ncclCuMemHandleType;
+       mcProp.flags = 0;
+       mcProp.size = devr->bigSize;
++      // All ranks must agree on this opt-in because it adds a bootstrap exchange.
++      const bool selfImport = ncclParamCeMcSelfImport() == 1;
+       if (team.rank == 0) {
+-        NCCLCHECKGOTO(ncclMcCreate(comm, &mcProp, team.rank, team.nRanks, &mcHandle, shareableHandle), ret, fail);
+-        NCCLCHECKGOTO(bootstrapIntraNodeBroadcast(comm->bootstrap, t->worldRankList, team.rank, team.nRanks, 0,
+-                                                  shareableHandle, NVLS_HANDLE_SIZE),
++        NCCLCHECKGOTO(ncclMcCreate(comm, &mcProp, team.rank, team.nRanks, &mcHandle, shareableHandle), ret,
++                      fail_mcHandle);
++      }
++      NCCLCHECKGOTO(bootstrapIntraNodeBroadcast(comm->bootstrap, t->worldRankList, team.rank, team.nRanks, 0,
++                                                shareableHandle, NVLS_HANDLE_SIZE),
++                    ret, fail_mcHandle);
++
++      if (selfImport) {
++        ncclUniqueArrayPtr<ncclResult_t> results{nullptr};
++        NCCLCHECKGOTO(ncclCalloc(results, team.nRanks), ret, fail_mcHandle);
++        CUmemGenericAllocationHandle importedMcHandle = 0;
++        ncclResult_t& localResult = results[team.rank];
++        localResult = ncclMcImport(comm, shareableHandle, t->worldRankList[0], &importedMcHandle);
++        if (localResult == ncclSuccess) {
++          // Keep the creator's reference alive until every peer has imported.
++          createdMcHandle = mcHandle;
++          mcHandle = importedMcHandle;
++          CUCHECKGOTO(cuMulticastAddDevice(mcHandle, comm->cudaDev), localResult, exchangeImportResults);
++        }
++      exchangeImportResults:
++        // Propagate import and add-device failures before any rank enters the blocking cuMemMap.
++        NCCLCHECKGOTO(bootstrapIntraNodeAllGather(comm->bootstrap, t->worldRankList, team.rank, team.nRanks,
++                                                   results.get(), sizeof(ncclResult_t)),
+                       ret, fail_mcHandle);
++        for (int r = 0; r < team.nRanks; r++) {
++          NCCLCHECKGOTO(results[r], ret, fail_mcHandle);
++        }
+       } else {
+-        NCCLCHECKGOTO(bootstrapIntraNodeBroadcast(comm->bootstrap, t->worldRankList, team.rank, team.nRanks, 0,
+-                                                  shareableHandle, NVLS_HANDLE_SIZE),
+-                      ret, fail);
+-        NCCLCHECKGOTO(ncclMcImport(comm, shareableHandle, t->worldRankList[0], &mcHandle), ret, fail);
++        if (team.rank != 0) {
++          NCCLCHECKGOTO(ncclMcImport(comm, shareableHandle, t->worldRankList[0], &mcHandle), ret, fail_mcHandle);
++        }
++        CUCHECKGOTO(cuMulticastAddDevice(mcHandle, comm->cudaDev), ret, fail_mcHandle);
+       }
+-
+-      CUCHECKGOTO(cuMulticastAddDevice(mcHandle, comm->cudaDev), ret, fail_mcHandle);
+       CUCHECKGOTO(cuMemAddressReserve(&mcAddr, devr->bigSize, NCCL_MAX_PAGE_SIZE, 0, 0), ret, fail_mcHandle);
+-      // NOTE(preexisting): cuMemMap blocks until every device has been added, and no
+-      // abort-aware barrier precedes it, so a peer failing before its addDevice can
+-      // strand survivors here during abort. ncclMcGroupBuildPartitions guards its map with one.
++      // The stock path relies on cuMemMap to wait for all devices to be added.
+       CUCHECKGOTO(cuMemMap(mcAddr, devr->bigSize, 0, mcHandle, 0), ret, fail_mcHandle_mcAddr);
+       {
+         CUmemAccessDesc accessDesc = {};
+@@ -531,6 +554,12 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+       for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
+         NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mcHandle_mcAddr_unmap_mems);
+       }
++      if (createdMcHandle != 0) {
++        CUCHECKGOTO(cuMemRelease(createdMcHandle), ret, fail_mcHandle_mcAddr_unmap_mems);
++        createdMcHandle = 0;
++        INFO(NCCL_INIT, "CE multicast rank 0 self-imported %s handle",
++             mcProp.handleTypes == CU_MEM_HANDLE_TYPE_FABRIC ? "FABRIC" : "POSIX_FD");
++      }
+       if (needBarrier != nullptr) *needBarrier = true;
+ 
+       if (false) {
+@@ -539,6 +568,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+         for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
+           symUnbindTeamMemory(comm, t, mem);
+         }
++        t->mcHandle = 0;
++        t->mcBasePtr = nullptr;
+       fail_mcHandle_mcAddr_unmap:
+         CUCHECKIGNORE(cuMemUnmap(mcAddr, devr->bigSize));
+         goto fail_mcHandle_mcAddr; // silence unused label warning
+@@ -546,7 +577,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+         CUCHECKIGNORE(cuMemAddressFree(mcAddr, devr->bigSize));
+         goto fail_mcHandle; // silence unused label warning
+       fail_mcHandle:
+-        CUCHECKIGNORE(cuMemRelease(mcHandle));
++        if (mcHandle != 0) CUCHECKIGNORE(cuMemRelease(mcHandle));
++        if (createdMcHandle != 0) CUCHECKIGNORE(cuMemRelease(createdMcHandle));
+         goto fail; // silence unused label warning
+       }
+ #else
 diff --git a/src/device/CMakeLists.txt b/src/device/CMakeLists.txt
-index a582458..5780265 100644
+index a5824586..5780265a 100644
 --- a/src/device/CMakeLists.txt
 +++ b/src/device/CMakeLists.txt
 @@ -63,6 +63,7 @@ else()
@@ -494,13 +661,13 @@ index a582458..5780265 100644
      set_target_properties(nccl_device PROPERTIES
          CUDA_SEPARABLE_COMPILATION ON
 diff --git a/src/device/Makefile b/src/device/Makefile
-index ba07bd9..fc085b6 100644
+index ba07bd91..fc085b6a 100644
 --- a/src/device/Makefile
 +++ b/src/device/Makefile
 @@ -101,7 +101,13 @@ $(OBJDIR)/gensrc/symmetric/rules.mk: $(OBJDIR)/gensrc/symmetric ;
  -include $(OBJDIR)/gensrc/symmetric/rules.mk
  # "gensrc/symmetric/rules.mk" populates $(LIB_OBJS_SYM_GEN)
-
+ 
 -SRCS = common.cu onerank.cu
 +SRCS = common.cu onerank.cu persistent_multimem_ag_rs.cu
 +
@@ -509,12 +676,12 @@ index ba07bd9..fc085b6 100644
 +PERSISTENT_GENCODE ?= $(NVCC_GENCODE)
 +$(OBJDIR)/persistent_multimem_ag_rs.cu.o: persistent_multimem_ag_rs.cu $(OBJDIR)/persistent_multimem_ag_rs.cu.d
 +	$(call COMPILE_SYM,$@,$<,$(PERSISTENT_GENCODE) -Xptxas -v)
-
+ 
  # GIN symbol flow (how ncclGin_BackendMask<...> reaches the test):
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 0000000..a370927
+index 00000000..a370927a
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,457 @@
@@ -976,13 +1143,13 @@ index 0000000..a370927
 +  return ncclSuccess;
 +}
 diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
-index a44f152..db394c1 100644
+index a44f152b..db394c18 100644
 --- a/src/device/symmetric/all_gather.cuh
 +++ b/src/device/symmetric/all_gather.cuh
 @@ -286,8 +286,8 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_TmaST(ncclSymkDevWorkArgs
    ncclSymkRun_AllGather_ST_impl<EnableProfiler, /*EnableTma=*/true>(args);
  }
-
+ 
 -template <bool EnableProfiler, bool EnableTma>
 -__device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkArgs const* args) {
 +template <bool EnableProfiler, bool EnableTma, typename Pace>
@@ -998,30 +1165,30 @@ index a44f152..db394c1 100644
 -  });
 +    bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank, pace);
 +  }, channel);
-
+ 
    if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
    bar.sync(ncclCoopCta(), cuda::memory_order_release);
 @@ -310,12 +310,12 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
-
+ 
  template <bool EnableProfiler>
  __device__ __forceinline__ void ncclSymkRun_AllGather_STMC(ncclSymkDevWorkArgs const* args) {
 -  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/false>(args);
 +  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/false>(args, blockIdx.x, SymkUnpaced{});
  }
-
+ 
  template <bool EnableProfiler>
  __device__ __forceinline__ void ncclSymkRun_AllGather_TmaSTMC(ncclSymkDevWorkArgs const* args) {
 -  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/true>(args);
 +  ncclSymkRun_AllGather_STMC_impl<EnableProfiler, /*EnableTma=*/true>(args, blockIdx.x, SymkUnpaced{});
  }
-
+ 
  template <bool EnableProfiler, typename EltType>
 diff --git a/src/device/symmetric/primitives.cuh b/src/device/symmetric/primitives.cuh
-index 109979c..9a7d834 100644
+index 109979cf..9a7d834a 100644
 --- a/src/device/symmetric/primitives.cuh
 +++ b/src/device/symmetric/primitives.cuh
 @@ -168,10 +168,16 @@ struct ncclSymkArgsHandler {
-
+ 
    template <typename T, typename Fn>
    __device__ void forEachWork(Fn const& fn) {
 +    forEachWork<T>(fn, blockIdx.x);
@@ -1032,10 +1199,10 @@ index 109979c..9a7d834 100644
 +  __device__ void forEachWork(Fn const& fn, unsigned channel) {
      uint16_t workLo, workHi;
      size_t indexLo, indexHi;
-
+ 
 -    getWorkRange<T>(blockIdx.x, workLo, indexLo, workHi, indexHi);
 +    getWorkRange<T>(channel, workLo, indexLo, workHi, indexHi);
-
+ 
      NVCC_PRAGMA_UNROLL_DISABLED
      for (int w = workLo; w <= workHi; w++) {
 @@ -179,8 +185,8 @@ struct ncclSymkArgsHandler {
@@ -1052,7 +1219,7 @@ index 109979c..9a7d834 100644
 @@ -335,10 +341,18 @@ static __device__ __forceinline__ void tmaLoadStoreMc(char* dest, char* smem, ch
  }
  #endif
-
+ 
 +// A zero-cost default for ordinary symmetric kernels. Persistent queues
 +// specialize each warp's issue loop, keeping the payload and tail code shared.
 +struct SymkUnpaced {
@@ -1087,13 +1254,13 @@ index 109979c..9a7d834 100644
    }
  }
 diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
-index 091805e..3d36aa9 100644
+index 091805e4..3d36aa9d 100644
 --- a/src/device/symmetric/reduce_scatter.cuh
 +++ b/src/device/symmetric/reduce_scatter.cuh
 @@ -398,8 +398,9 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_TmaLD(ncclSymkDevWorkA
    ncclSymkRun_ReduceScatter_LD_impl<EnableProfiler, Red, T, /*EnableTma=*/true>(args);
  }
-
+ 
 -template <typename Red, typename T>
 -static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank = 0) {
 +template <typename Red, typename T, typename Pace = SymkUnpaced>
@@ -1119,7 +1286,7 @@ index 091805e..3d36aa9 100644
      *reinterpret_cast<BytePack<sizeof(T)>*>(outputUptr + cursor) = val;
    }
  }
-
+ 
 -template <bool EnableProfiler, template <typename> typename Red, typename T>
 -__device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkArgs const* args) {
 +template <bool EnableProfiler, template <typename> typename Red, typename T, typename Pace>
@@ -1130,16 +1297,16 @@ index 091805e..3d36aa9 100644
 @@ -476,13 +479,18 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
        flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
      int tn = nBlocks * blockDim.x;
-
+ 
 -    reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank);
 -  });
 +    reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank, pace);
 +  }, channel);
-
+ 
    if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_BEFORE_CLOSE);
    bar.sync(ncclCoopCta(), cuda::memory_order_relaxed);
  }
-
+ 
 +template <bool EnableProfiler, template <typename> typename Red, typename T>
 +__device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkArgs const* args) {
 +  ncclSymkRun_ReduceScatter_LDMC_impl<EnableProfiler, Red, T>(args, blockIdx.x, SymkUnpaced{});
@@ -1149,12 +1316,12 @@ index 091805e..3d36aa9 100644
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971..a87bd98 100644
+index 1392971b..8643ae7b 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
   *************************************************************************/
-
+ 
  #include "enqueue.h"
 +#include "../dev_runtime_internal.h"
  #include "argcheck.h"
@@ -1168,11 +1335,19 @@ index 1392971..a87bd98 100644
 +#include "multimem_queue.h"
  #include "config/collconfig.h"
  #include "config/algorithm_registry.h"
-
-@@ -2635,6 +2638,346 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+ 
+@@ -35,6 +38,7 @@ NCCL_PARAM(SymCeThreshold, "SYM_CE_THRESHOLD", 8 * 1024 * 1024);
+ NCCL_PARAM(P2pPerChannelRegNetBw, "P2P_PER_CHANNEL_REG_NET_BW", /*GB/s*/ -1); // -1 = full network bw
+ 
+ // NCCL params accessed in per-call config values resolving.
++int64_t ncclParamCeMcSelfImport();
+ int64_t ncclParamMinCTAs();
+ int64_t ncclParamMaxCTAs();
+ int64_t ncclParamNvlsChannels();
+@@ -2635,6 +2639,346 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
-
+ 
 +static bool persistentWindowFits(ncclDevrWindow* win, size_t offset, size_t bytes) {
 +  if (!(win->winFlags & NCCL_WIN_COLL_SYMMETRIC) || !ncclDevrWinRegEnabled(win->winFlags, ncclDevrRegisterLsa) ||
 +      ncclDevrWindowHasSysmemSegment(win) || offset > win->size || bytes > win->size - offset)
@@ -1516,11 +1691,51 @@ index 1392971..a87bd98 100644
  ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
    struct ncclKernelPlanner* planner = &comm->planner;
    if (info->stream != planner->streamRecent || planner->streams == nullptr) {
+@@ -2938,6 +3282,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
+   t->sendWin = sendWin;
+   t->recvWin = recvWin;
+ 
++  t->ceMcBytes = info->ceMcBytes;
+   ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
+   ncclProfilerStopCollApiEvent();
+ 
+@@ -3395,6 +3740,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+       int perCall = info->collConfig.CTAPolicy;
+       bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
+       info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
++      if (info->ceMcBytes && (!ceAvailable || !comm->symkState.hasLsaMultimem ||
++          !(info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) || ncclParamCeMcSelfImport() != 1)) {
++        WARN("CE multicast AG requires ZERO policy, a registered NVLS team and self-import");
++        return ncclInvalidUsage;
++      }
+       if ((info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) && (ceAvailable || hierCeAvailable)) {
+         NCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev));
+       }
+diff --git a/src/include/ce_coll.h b/src/include/ce_coll.h
+index a575050b..1cf161d9 100644
+--- a/src/include/ce_coll.h
++++ b/src/include/ce_coll.h
+@@ -43,6 +43,7 @@ struct ncclCeInitTask {
+ };
+ 
+ struct alignas(16) ncclCeCollArgs {
++  size_t ceMcBytes;
+   ncclFunc_t func;
+   int rootRank;
+   ncclDataType_t datatype;
 diff --git a/src/include/comm.h b/src/include/comm.h
-index baaa384..59049b4 100644
+index baaa3842..a6e04447 100644
 --- a/src/include/comm.h
 +++ b/src/include/comm.h
-@@ -628,6 +628,7 @@ struct ncclComm {
+@@ -211,6 +211,7 @@ struct ncclCollnetHandleList {
+ 
+ struct ncclTaskColl {
+   struct ncclTaskColl* next;
++  size_t ceMcBytes;
+   ncclFunc_t func;
+   void const* sendbuff;
+   void* recvbuff;
+@@ -628,6 +629,7 @@ struct ncclComm {
    int rank;    // my rank in the communicator
    int nRanks;  // number of GPUs in communicator
    int cudaDev; // my cuda device index
@@ -1528,9 +1743,21 @@ index baaa384..59049b4 100644
    int nvmlDev; // my nvml device index
    int compCap; // compute capability of the GPU
    int minCompCap, maxCompCap; // min/max compute capability in the communicator
+diff --git a/src/include/info.h b/src/include/info.h
+index 559e8173..76a2bc01 100644
+--- a/src/include/info.h
++++ b/src/include/info.h
+@@ -41,6 +41,7 @@ struct ncclInfo {
+   // A config copied from config passed by user so older user config can be safely accessed
+   // during synchronous host scheduling (never at launch/replay).
+   ncclCollConfig_t collConfig;
++  size_t ceMcBytes; // Zero for stock calls. SIZE_MAX means a single multicast copy.
+ };
+ 
+ #endif
 diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
 new file mode 100644
-index 0000000..a3c7861
+index 00000000..a3c78611
 --- /dev/null
 +++ b/src/include/multimem_queue.h
 @@ -0,0 +1,52 @@
@@ -1587,13 +1814,13 @@ index 0000000..a3c7861
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options);
 +bool ncclMultimemHasFp8();
 diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
-index 12cb049..fd77541 100644
+index 12cb0491..d6836e15 100644
 --- a/src/include/nccl_device/host.h
 +++ b/src/include/nccl_device/host.h
-@@ -152,6 +152,81 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
+@@ -152,6 +152,86 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
                                               ncclDevComm_t* outDevComm);
  NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
-
+ 
 +// Experimental, single-producer FIFO. Provide aligned, mapped pinned storage of
 +// ncclMultimemQueueSize(capacity) bytes. Retain it until both the launch stream
 +// and all ticket-waiting streams have retired. One grid owns the communicator's
@@ -1623,6 +1850,11 @@ index 12cb049..fd77541 100644
 +  uint32_t qos; // 0 or 1, uses ncclMultimemQosAddress
 +} ncclMultimemPlanTask_t;
 +// Capture-only alternative for tensors whose addresses are determined during capture.
++// Single LSA team, registered buffers. Set NCCL_CE_MC_SELF_IMPORT=1 before comm init.
++// granularity is in bytes, zero means one copy per rank.
++NCCL_EXTERN_C ncclResult_t ncclMultimemCeAllGather(const void* src, void* dst, size_t bytes,
++    size_t granularity, ncclComm_t comm, cudaStream_t stream);
++
 +// Supply disjoint aligned host/device slices of count * PlanEntrySize() bytes.
 +// Copy encoded host bytes to device after capture, before first replay. Retain
 +// device storage through graph destruction. No plan handle or destroy is needed.
@@ -1671,14 +1903,14 @@ index 12cb049..fd77541 100644
 +
  ////////////////////////////////////////////////////////////////////////////////
  // Window API:
-
+ 
 diff --git a/src/init.cc b/src/init.cc
-index 4a88a75..8637b28 100644
+index 4a88a751..8637b281 100644
 --- a/src/init.cc
 +++ b/src/init.cc
 @@ -6,6 +6,7 @@
   *************************************************************************/
-
+ 
  #include "nccl.h"
 +#include "nccl_device.h"
  #include "channel.h"
@@ -1691,5 +1923,25 @@ index 4a88a75..8637b28 100644
 +  // Never zero this shared counter on a later (possibly lazy) communicator init.
 +  NCCLCHECK(ncclMultimemQosAddress(&comm->multimemQos));
    comm->compCap = ncclCudaCompCap();
-
+ 
    if (parent == NULL || !parent->shareResources) {
+diff --git a/src/transport/multicast.cc b/src/transport/multicast.cc
+index 86762f9c..5aaa13a3 100644
+--- a/src/transport/multicast.cc
++++ b/src/transport/multicast.cc
+@@ -51,7 +51,14 @@ ncclResult_t ncclMcImport(struct ncclComm* comm, char* shareableHandle, int rank
+     TRACE(NCCL_NVLS, "NVLS rank %d Importing shareable handle %p from rank %d", comm->localRank, shareableHandle, rank);
+     TRACE(NCCL_NVLS, "NVLS rank %d request conversion of handle 0x%lx from rank %d", comm->localRank,
+           *(uint64_t*)shareableHandle, rank);
+-    NCCLCHECKGOTO(ncclProxyClientGetFdBlocking(comm, rank, shareableHandle, &fd), ret, fail);
++    if (rank == comm->rank) {
++      // Import a fresh FD locally. The creator must not request its own FD over the proxy socket.
++      CUmemGenericAllocationHandle original;
++      memcpy(&original, shareableHandle, sizeof(original));
++      CUCHECKGOTO(cuMemExportToShareableHandle(&fd, original, type, 0), ret, fail);
++    } else {
++      NCCLCHECKGOTO(ncclProxyClientGetFdBlocking(comm, rank, shareableHandle, &fd), ret, fail);
++    }
+     TRACE(NCCL_NVLS, "NVLS rank %d received converted fd %lld from rank %d", comm->localRank, (long long)fd, rank);
+     CUCHECKGOTO(cuMemImportFromShareableHandle(mcHandle, (void*)(uintptr_t)fd, type), ret, fail);
+     SYSCHECK(ncclIpcFdClose(fd), "close");

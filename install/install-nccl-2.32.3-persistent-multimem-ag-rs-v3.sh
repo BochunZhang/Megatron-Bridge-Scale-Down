@@ -1,0 +1,183 @@
+#!/bin/bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -euo pipefail
+
+tag=v2.32.3-1
+pin=12df1a11afad322be5a204a2db890161cbf8131d
+name=nccl-2.32.3-persistent-multimem-ag-rs-v3
+kernel=ncclSymkDevKernel_Persistent_Multimem_Kernel
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+patch="$script_dir/patches/$name.patch"
+dest="$script_dir/../nccl/$name"
+cuda_home="${CUDA_HOME:-/usr/local/cuda}"
+jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
+arch=sm_100
+mode=build
+test_mode=
+test_args=()
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
+  --arch sm_100|sm_90     Default sm_100 (SM100a queue with FP8 support)
+  --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs-v3
+  --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
+  --jobs N                Number of make jobs
+  --patch-only            Validate the source pin and apply the patch without CUDA
+  --check-only            Verify a previously built checkout, no patch or library rebuild
+  --host-test             Compile the example and test API symbols without a GPU
+  --smoke-test 2|4        Check results on this many visible NVLink GPUs
+  --graph-test 2|4        Capture one HBM plan and verify three replays per case
+
+Optional smoke test filters:
+  --warp-specialization AG RS   Use 16 total warps with --ctas 1|2|4 and rs-ag
+  --order rs-ag|ag-rs|both  Default rs-ag
+  --ctas 1|2|4|6|8        Default all, shared by RS and AG
+  --ag-type TYPE          Default bf16
+  --rs-type TYPE          Default all supported types
+  --op sum|avg|min|max    Default all, min/max require bf16 or f16
+  --trace-csv FILE        Save per-CTA globaltimer intervals and SM IDs (new file)
+TYPE: bf16, f16, f32, f8e4m3, f8e5m2. FP8 reduction requires SM100a.
+EOF
+}
+
+while (( $# )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --check-only|--patch-only)
+            [[ "$mode" == build ]] || die "choose only one build mode"
+            mode=${1#--}
+            ;;
+        --warp-specialization)
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 )); then
+                die "expected positive AG and RS warp counts summing to 16"
+            fi
+            export NCCL_MULTIMEM_SMOKE_SPLIT=1 NCCL_MULTIMEM_SMOKE_AG_WARPS="$2"
+            shift 2
+            ;;
+        --host-test)
+            [[ -z "$test_mode" ]] || die "choose only one test mode"
+            test_mode=--host-only
+            ;;
+        --arch|--dest|--cuda-home|--jobs|--graph-test|--smoke-test|--ctas|--order|--ag-type|--rs-type|--op|--trace-csv)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"
+            case "$1" in
+                --arch) arch=$2 ;;
+                --dest) dest=$2 ;;
+                --cuda-home) cuda_home=$2 ;;
+                --jobs) jobs=$2 ;;
+                --graph-test|--smoke-test)
+                    [[ -z "$test_mode" && "$2" =~ ^(2|4)$ ]] || die "choose one --graph-test or --smoke-test 2 or 4"
+                    test_mode=$2
+                    if [[ "$1" == --graph-test ]]; then export NCCL_MULTIMEM_SMOKE_GRAPH=1; fi
+                    ;;
+                *)
+                    case "$1:$2" in
+                        --ctas:1|--ctas:2|--ctas:4|--ctas:6|--ctas:8|--order:rs-ag|--order:ag-rs|--order:both|--op:sum|--op:avg|--op:min|--op:max|--trace-csv:*) ;;
+                        --ag-type:*|--rs-type:*)
+                            [[ "$2" =~ ^(bf16|f16|f32|f8e4m3|f8e5m2)$ ]] || die "unsupported type $2"
+                            ;;
+                        *) die "invalid $1 value: $2" ;;
+                    esac
+                    test_args+=("$1" "$2")
+                    ;;
+            esac
+            shift
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+case "$arch" in
+    sm_100)
+        build=build
+        pair_arch=sm_100a
+        pair_flags="-gencode=arch=compute_100a,code=sm_100a -DNCCL_PERSISTENT_FP8"
+        ;;
+    sm_90)
+        build=build-sm_90
+        pair_arch=sm_90
+        pair_flags="-gencode=arch=compute_90,code=sm_90"
+        [[ " ${test_args[*]-} " != *" --rs-type f8"* ]] || die "FP8 RS requires SM100a"
+        ;;
+    *) die "--arch must be sm_100 or sm_90" ;;
+esac
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
+[[ "$mode" != patch-only || -z "$test_mode" ]] || die "cannot test with --patch-only"
+[[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test or --graph-test"
+[[ -f "$patch" ]] || die "missing $patch"
+if [[ "$mode" != patch-only ]]; then
+    [[ -x "$cuda_home/bin/cuobjdump" && -x "$cuda_home/bin/nvcc" ]] || die "set --cuda-home to a CUDA toolkit"
+    cuda_home="$(cd -- "$cuda_home" && pwd)"
+fi
+if [[ ! -e "$dest" ]]; then
+    [[ "$mode" != check-only ]] || die "missing checkout $dest"
+    mkdir -p "$(dirname -- "$dest")"
+    git clone --branch "$tag" --depth 1 https://github.com/NVIDIA/nccl.git "$dest"
+fi
+dest="$(cd -- "$dest" && pwd)"
+[[ -e "$dest/.git" ]] || die "expected an NCCL checkout at $dest"
+[[ "$(git -C "$dest" rev-parse --verify HEAD)" == "$pin" ]] || die "expected $tag ($pin)"
+if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "=== Persistent patch already present"
+elif [[ "$mode" == check-only ]]; then
+    die "missing patch in $dest"
+else
+    [[ -z "$(git -C "$dest" status --porcelain -- src makefiles)" ]] || die "use a clean independent --dest"
+    git -C "$dest" apply --check "$patch" || die "patch does not apply to $dest"
+    git -C "$dest" apply "$patch"
+fi
+echo "=== $name at $pin ($dest)"
+if [[ "$mode" == patch-only ]]; then exit 0; fi
+
+build_dir="$dest/$build"
+lib="$build_dir/lib/libnccl.so"
+log="$dest/$build-persistent.log"
+if [[ "$mode" == build ]]; then
+    if ! make -C "$dest" -j"$jobs" src.build CUDA_HOME="$cuda_home" BUILDDIR="$build_dir" \
+        NVCC_GENCODE="-gencode=arch=compute_${arch#sm_},code=$arch" \
+        PERSISTENT_GENCODE="$pair_flags" >"$log" 2>&1; then
+        tail -n 40 "$log" >&2
+        die "NCCL build failed, see $log"
+    fi
+fi
+[[ -f "$lib" ]] || die "missing $lib"
+grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs+cuda' "$lib" || die "incorrect version in $lib"
+exports="$(nm -D --defined-only "$lib")"
+for symbol in ncclMultimem{QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord}; do
+    grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
+done
+resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
+for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan; do
+    info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
+    [[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
+    echo "$kernel $info"
+done
+echo "Library: $lib"
+if [[ -n "$test_mode" ]]; then
+    example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"
+    binary="$build_dir/persistent-ag-rs-smoke"
+    "$cuda_home/bin/nvcc" -std=c++17 $pair_flags -I"$build_dir/include" "$example" \
+        -L"$build_dir/lib" -Xlinker -rpath -Xlinker "$build_dir/lib" -lnccl -o "$binary"
+    LD_LIBRARY_PATH="$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$binary" "$test_mode" ${test_args[@]+"${test_args[@]}"}
+fi
