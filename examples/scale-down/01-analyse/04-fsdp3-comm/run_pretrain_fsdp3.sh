@@ -52,6 +52,8 @@ SYMMETRIC=false
 SYMMETRIC_KERNEL_FLAG=""
 PERSISTENT_RS_AG=false
 FSDP3_AG_RS_OVERLAP=false
+CE_MC=false
+CE_SIZE=0
 AG_WARPS=0
 RS_WARPS=0
 FSDP3_TP_QOS=false
@@ -123,6 +125,10 @@ Options:
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
   --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 16 warps per CTA
+  --fsdp3-enable-copy-engine-multimem-allgather
+                                 Persistent RS then a CE multicast AG (v4)
+  --fsdp3-enable-copy-engine-multimem-allgather-granularity SIZE
+                                 Positive bytes or e.g. 32MiB, default one copy
   --fsdp3-ag-rs-overlap           Use disjoint AG and RS CTA sets, implies --persistent
   --fsdp3-enable-qos-tensor-parallel-awareness
                                  Pause multimem during TE TP communication, implies --persistent
@@ -274,6 +280,17 @@ while [[ $# -gt 0 ]]; do
             FSDP3_AG_RS_OVERLAP=true
             PERSISTENT_RS_AG=true
             shift 3;;
+        --fsdp3-enable-copy-engine-multimem-allgather)
+            CE_MC=true; PERSISTENT_RS_AG=true; shift;;
+        --fsdp3-enable-copy-engine-multimem-allgather-granularity)
+            [[ ${2:-} =~ ^([1-9][0-9]*)(KiB|MiB|GiB)?$ ]] || { echo "Expected positive bytes or e.g. 32MiB" >&2; exit 2; }
+            value=${BASH_REMATCH[1]}
+            case "${BASH_REMATCH[2]:-}" in KiB) factor=1024;; MiB) factor=1048576;; GiB) factor=1073741824;; *) factor=1;; esac
+            limit=$((9223372036854775807 / factor))
+            if (( ${#value} > ${#limit} )) || { (( ${#value} == ${#limit} )) && [[ $value > $limit ]]; }; then
+                echo "CE copy size too large" >&2; exit 2
+            fi
+            CE_SIZE=$((value * factor)); shift 2;;
         --fsdp3-ag-rs-overlap) FSDP3_AG_RS_OVERLAP=true; PERSISTENT_RS_AG=true; shift;;
         --fsdp3-enable-qos-tensor-parallel-awareness) FSDP3_TP_QOS=true; PERSISTENT_RS_AG=true; shift;;
         --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
@@ -397,6 +414,17 @@ if [[ "$NVLINK_ONLY" == true ]]; then
     METRIC_FREQUENCY=20000
     NSYS_REPORT_ONLY=true
     export NSYS_GPU_METRICS_SET="file:$SCRIPT_DIR/07-fsdp3-multimem/nvlink.config"
+fi
+if [[ $CE_MC == true ]]; then
+    if [[ $FSDP3_AG_RS_OVERLAP == true || $FSDP3_TP_QOS == true || $LAUNCH_COMM_FIRST == true ||
+          ${NCCL_SYM_AG_STMC_PAUSE_CYCLES:-0} != 0 ]]; then
+        echo "CE multicast requires serial persistent RS without AG pause or launch events" >&2; exit 2
+    fi
+    SYMMETRIC=true
+    SYMMETRIC_KERNEL_FLAG="${SYMMETRIC_KERNEL_FLAG:---multimem}"
+    export NCCL_CE_MC_SELF_IMPORT=1
+elif [[ $CE_SIZE != 0 ]]; then
+    echo "CE copy size requires --fsdp3-enable-copy-engine-multimem-allgather" >&2; exit 2
 fi
 if [[ "$FSDP3_AG_RS_OVERLAP" == true || "$FSDP3_TP_QOS" == true ]]; then
     SYMMETRIC=true
@@ -687,6 +715,7 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
     [[ "${NCCL_SYM_AG_STMC_PAUSE_CYCLES:-0}" == 0 ]] || CASE_TAG+="-ag$NCCL_SYM_AG_STMC_PAUSE_CYCLES"
     [[ "${NCCL_SYM_RS_LDMC_PAUSE_CYCLES:-0}" == 0 ]] || CASE_TAG+="-rs$NCCL_SYM_RS_LDMC_PAUSE_CYCLES"
 fi
+if [[ $CE_MC == true ]]; then CASE_TAG+="-ce-mc-$CE_SIZE"; fi
 CASE_NAME="model_${MODEL}-${DP_TAG}${OVERLAP_TAG}${DTYPE_TAG}-layers_${LAYERS_TAG}${ATTN_TAG}-mtp_${MTP_TAG}-experts_${EXPERTS_TAG}-cg_${CG_TAG}-mbs_${MICRO_BATCH_SIZE}-seq_${SEQ_LENGTH}${TP_TAG}-cp_${CONTEXT_PARALLEL}-ep_${EXPERT_PARALLEL}-disp_${DISPATCHER}-gbs_${GLOBAL_BATCH_SIZE}-gpus_${GPU_COUNT}-profile_${PROFILE}${CASE_TAG}${OFFLOAD_TAG}${TORCH_THREAD_TAG}${GRAD_COMM_TAG}${METRIC_TAG}"
 RESULT_DIR="${RESULTS_ROOT}/${CASE_NAME}/node${NODE_RANK}"
 if [[ "${PRINT_RESULT_DIR}" == true ]]; then
@@ -743,10 +772,11 @@ fi
 if [[ "${DISPATCHER}" == hybridep ]]; then
     export NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN="${EXPERT_PARALLEL}" NVLINK_DOMAIN_SIZE=72 USE_MNNVL=1
 fi
-# Keep NCCL to warnings even when the shell exports NCCL_DEBUG=INFO; INFO floods train.log
-# with per-communicator channel/topology lines.
-export NCCL_DEBUG=WARN
-unset NCCL_DEBUG_SUBSYS NCCL_DEBUG_FILE || true
+# Retain explicit per-process CE logs for the multicast self-import check.
+if [[ $CE_MC != true || -z ${NCCL_DEBUG_FILE:-} ]]; then
+    export NCCL_DEBUG=WARN
+    unset NCCL_DEBUG_SUBSYS NCCL_DEBUG_FILE || true
+fi
 
 # Nsight Systems records node 0. PyTorch exports one trace for each local worker
 # using its global rank, under that node's result directory.
@@ -933,6 +963,10 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
         exit 2
     fi
     OVERRIDES+=("ddp.fsdp3_persistent_kernel_rs_ag=true")
+    if [[ $CE_MC == true ]]; then
+        OVERRIDES+=("ddp.fsdp3_enable_copy_engine_multimem_allgather=true"
+                    "ddp.fsdp3_enable_copy_engine_multimem_allgather_granularity=$CE_SIZE")
+    fi
     if (( AG_WARPS )); then
         OVERRIDES+=("ddp.fsdp3_ag_warps=$AG_WARPS" "ddp.fsdp3_rs_warps=$RS_WARPS")
     fi
@@ -1152,6 +1186,7 @@ cat >"${RESULT_DIR}/launch.json" <<JSON
 {"torch_thread":${TORCH_THREAD:-null},"model":"${MODEL_ID}","recipe":"${RECIPE}","run_name":"${RUN_NAME}","dtype":"${DTYPE}","fsdp":${FSDP_JSON},"fsdp_cpu_offload":${OFFLOAD_JSON},"fsdp_cpu_grad_accumulation":${CPU_GRAD_ACCUMULATION},"fsdp_cpu_optimizer":${CPU_OPTIMIZER},"fsdp_nvme":$([[ -n ${NVME_PATH} ]] && echo true || echo false),"data_parallel":"${DP_TAG}","create_all_gather_group":${OVERLAP},"create_reduce_scatter_group":${SEPARATE_RS},"nccl_ub":${SYMMETRIC},"num_layers":"${LAYERS_TAG}","attention":"${ATTENTION}","linear_attention_freq":"${LINEAR_ATTENTION_FREQ}","mtp_num_layers":${MTP_TAG},"num_moe_experts":"${EXPERTS_TAG}","force_balance":${FORCE_BALANCE},"cuda_graph":"${CUDA_GRAPH}","cuda_graph_impl":"${GRAPH_IMPL}","cuda_graph_modules":"${GRAPH_MODULES}","cuda_graph_trace":"${GRAPH_TRACE}","seq_length":${SEQ_LENGTH},"tensor_model_parallel_size":${TENSOR_PARALLEL},"sequence_parallel":${SEQUENCE_PARALLEL},"context_parallel_size":${CONTEXT_PARALLEL},"data_parallel_size":${DATA_PARALLEL},"expert_model_parallel_size":${EXPERT_PARALLEL},"dispatcher":"${DISPATCHER}","micro_batch_size":${MICRO_BATCH_SIZE},"global_batch_size":${GLOBAL_BATCH_SIZE},"num_microbatches":${NUM_MICROBATCHES},"gpu_count":${GPU_COUNT},"gpu_clocks":"${GPU_CLOCK_MODE}","nnodes":${NNODES},"node_rank":${NODE_RANK},"numa_mode":"${NUMA_MODE}","pytorch_cuda_alloc_conf":"${PYTORCH_CUDA_ALLOC_CONF:-}","nccl_graph_register":"${NCCL_GRAPH_REGISTER:-}","nccl_nvls_enable":"${NCCL_NVLS_ENABLE:-}","nvte_cutedsl_fused_grouped_mlp":"${NVTE_CUTEDSL_FUSED_GROUPED_MLP:-}","run_date":"${RUN_DATE}",
 "nccl_sym_ctas":"${NCCL_SYM_CTAS:-}","cuda_device_max_connections":"${CUDA_DEVICE_MAX_CONNECTIONS:-}","cuda_device_max_copy_connections":"${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-}",
 "fsdp3_ag_warps":$AG_WARPS,"fsdp3_rs_warps":$RS_WARPS,
+"fsdp3_enable_copy_engine_multimem_allgather":$CE_MC,"fsdp3_enable_copy_engine_multimem_allgather_granularity":$CE_SIZE,
 "fsdp3_ag_rs_overlap":$FSDP3_AG_RS_OVERLAP,"fsdp3_enable_qos_tensor_parallel_awareness":$FSDP3_TP_QOS,
 "nvlink_only":$NVLINK_ONLY,"nsys_postprocess":$NSYS_POSTPROCESS,"metric_frequency":${METRIC_FREQUENCY:-null},
 "fsdp_grad_comm_dtype":${GRAD_COMM_JSON}}

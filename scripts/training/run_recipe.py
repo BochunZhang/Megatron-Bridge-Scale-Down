@@ -165,6 +165,11 @@ def _build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
 
+    parser.add_argument("--fsdp3-enable-copy-engine-multimem-allgather", action="store_true")
+    parser.add_argument(
+        "--fsdp3-enable-copy-engine-multimem-allgather-granularity",
+        help="Maximum bytes per multicast copy, e.g. 32MiB. Omit to copy the full shard.",
+    )
     selection = parser.add_argument_group("Selection")
     recipe_selection = selection.add_mutually_exclusive_group(required=True)
     recipe_selection.add_argument("--model", help="Model recipe stem, for example gpt_oss_20b.")
@@ -446,6 +451,29 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
     parser = _build_parser()
     args, unknown = parser.parse_known_args(argv)
     trailing_overrides = _collect_overrides(parser, unknown)
+    size = args.fsdp3_enable_copy_engine_multimem_allgather_granularity
+    if size is not None and not args.fsdp3_enable_copy_engine_multimem_allgather:
+        parser.error("CE copy size requires --fsdp3-enable-copy-engine-multimem-allgather")
+    if args.fsdp3_enable_copy_engine_multimem_allgather:
+        count = 0
+        if size is not None:
+            factor = 1
+            for suffix, factor_bytes in (("KiB", 1024), ("MiB", 1024**2), ("GiB", 1024**3)):
+                if size.endswith(suffix):
+                    size, factor = size[:-3], factor_bytes
+                    break
+            if not size.isascii() or not size.isdecimal() or not 0 < int(size) * factor < 2**63:
+                parser.error("Expected positive bytes or e.g. 32MiB")
+            count = int(size) * factor
+        trailing_overrides.extend(
+            [
+                "ddp.fsdp3_persistent_kernel_rs_ag=true",
+                "ddp.nccl_ub=true",
+                "ddp.disable_symmetric_registration=false",
+                "ddp.fsdp3_enable_copy_engine_multimem_allgather=true",
+                f"ddp.fsdp3_enable_copy_engine_multimem_allgather_granularity={count}",
+            ]
+        )
     cli_overrides = [*_common_config_overrides(args), *trailing_overrides]
     _infer_mode(args)
     return args, cli_overrides

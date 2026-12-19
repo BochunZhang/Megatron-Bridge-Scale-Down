@@ -58,12 +58,43 @@ if [[ $2 == build ]]; then
     check_reuse reuse
     exit 0
 fi
-[[ $2 == profile ]]
+[[ $2 == profile || $2 == profile-v4 ]]
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 "$NSYS_BIN" --version
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
+if [[ $2 == profile-v4 ]]; then
+    dp=$3
+    [[ $dp == 4 || $dp == 8 ]] || exit 2
+    base=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
+    inventory=$(bash scripts/scale-down/common/nvidia_gpu_info.sh)
+    IFS=$'\t' read -r model visible <<< "$inventory"
+    [[ $model == *H800* && $visible == "$dp" ]] || exit 2
+    unset FSDP3_CE_AG NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
+    export NCCL_SYM_CTAS=$((16 / dp)) NCCL_CE_MC_SELF_IMPORT=1
+    export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING
+    for mode in whole chunk32; do
+        flags=(--fsdp3-enable-copy-engine-multimem-allgather)
+        if [[ $mode == chunk32 ]]; then
+            flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB)
+        fi
+        mkdir "$out/$mode"
+        export NCCL_DEBUG_FILE="$out/$mode/nccl-%p.log"
+        echo "DP=$dp RS_CTAs=$NCCL_SYM_CTAS mode=$mode" | tee -a "$out/settings.txt"
+        check_reuse "$mode"
+        rc=0
+        bash "$base/01_baseline.sh" --model 27b --bf16-rs-only --cuda-graph on --nvlink-only \
+            --output-dir "$out/$mode" "${flags[@]}" || rc=$?
+        sha256sum -c "$job/extensions.sha256"
+        sha256sum -c "$job/sdk.sha256"
+        (( rc == 0 )) || exit "$rc"
+        reports=("$out/$mode/"*/node0/*.nsys-rep)
+        [[ ${#reports[@]} == 1 && -s ${reports[0]} ]]
+        sha256sum "${reports[0]}" >> "$out/reports.sha256"
+    done
+    exit 0
+fi
 export FSDP3_SERIAL_ONLY=1
 for cta in 1 2; do
     export FSDP3_CE_AG=1 RESULTS_ROOT="$out/ce-1"

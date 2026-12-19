@@ -1379,3 +1379,15 @@ def test_config_container_overrides_are_forwarded_directly():
         ["train.train_iters=3", "train.global_batch_size=8", "train.micro_batch_size=1"],
     )
     handles.recipe_runner.apply_runtime_environment.assert_called_once_with(config)
+
+
+@pytest.mark.parametrize("size, expected", [(None, 0), ("32MiB", 33554432), ("1048576", 1048576)])
+def test_multicast_ce_flags(size, expected):
+    module, _ = _load_module()
+    flag = "--fsdp3-enable-copy-engine-multimem-allgather"
+    args = ["--model", "gpt_oss_20b", "--mode", "pretrain", flag]
+    if size:
+        args.extend([flag + "-granularity", size])
+    _, overrides = module.parse_args(args)
+    assert "ddp.fsdp3_enable_copy_engine_multimem_allgather=true" in overrides
+    assert f"ddp.fsdp3_enable_copy_engine_multimem_allgather_granularity={expected}" in overrides

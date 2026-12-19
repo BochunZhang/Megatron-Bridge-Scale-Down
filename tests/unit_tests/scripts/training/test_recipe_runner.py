@@ -617,3 +617,12 @@ def test_run_config_dryrun_uses_logger_save_path(recipe_runner: ModuleType, monk
     recipe_runner.run_config(config=config, mode="pretrain", step_func=object(), dryrun=True)
 
     assert saved_paths == ["resolved.yaml"]
+
+
+def test_multicast_ce_environment(recipe_runner: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = SimpleNamespace(ddp=SimpleNamespace(nccl_ub=True, fsdp3_enable_copy_engine_multimem_allgather=True))
+    for key in ("NCCL_CTA_POLICY", "NCCL_CE_MC_SELF_IMPORT", "NCCL_NVLS_ENABLE"):
+        monkeypatch.delenv(key, raising=False)
+    recipe_runner.apply_runtime_environment(config)
+    assert recipe_runner.os.environ["NCCL_CE_MC_SELF_IMPORT"] == "1"
+    assert "NCCL_CTA_POLICY" not in recipe_runner.os.environ

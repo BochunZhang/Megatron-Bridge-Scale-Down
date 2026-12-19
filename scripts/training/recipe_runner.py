@@ -310,7 +310,10 @@ def apply_runtime_environment(config: ConfigContainer) -> ConfigContainer:
         os.environ.setdefault("NCCL_NVLS_ENABLE", "1")
         # NCCL gives an environment policy precedence over ncclAllGatherConfig.
         # Leave the communicator default alone so only AG requests ZERO.
-        if os.environ.get("FSDP3_CE_AG") == "1":
+        ce_mc = getattr(config.ddp, "fsdp3_enable_copy_engine_multimem_allgather", False)
+        if ce_mc:
+            os.environ["NCCL_CE_MC_SELF_IMPORT"] = "1"
+        if ce_mc or os.environ.get("FSDP3_CE_AG") == "1":
             if os.environ.get("NCCL_CTA_POLICY", "ZERO").upper() not in {"2", "ZERO"}:
                 raise ValueError("FSDP3_CE_AG requires NCCL_CTA_POLICY unset or ZERO")
         else:

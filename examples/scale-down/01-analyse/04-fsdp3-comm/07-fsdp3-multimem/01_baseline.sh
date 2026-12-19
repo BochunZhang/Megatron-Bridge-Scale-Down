@@ -11,6 +11,7 @@ gpu_override=""
 case_filter=""
 persistent=false
 dual=false
+ce_mc=false
 warp=false
 extra=()
 comm_tag=""
@@ -22,6 +23,10 @@ usage() {
 Usage: 01_baseline.sh [--model 27b|2.4t] [--num-experts N] [--gpu N]
                       [--bf16-rs-only|--fp32-rs-only|--fp8-bf16-rs-only] [--output-dir DIR] [--dry-run]
                       [--cuda-graph on|off] [--persistent] [--fsdp3-ag-rs-overlap] [--fsdp3-warp-specialization AG RS] [--nvlink-only] [--fsdp3-ag-pause-cycles N] [--fsdp3-rs-pause-cycles N] [--launch-comm-first]
+
+                      [--fsdp3-enable-copy-engine-multimem-allgather]
+                      [--fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB]
+CE mode with --bf16-rs-only runs only BF16 training on Hopper.
 
 Profiles a single-node Megatron-FSDP3 run with high-priority
 multimem AllGather and ReduceScatter. The default is 27B with eight full-attention
@@ -54,6 +59,11 @@ while (( $# )); do
             case_filter="$1"
             shift
             ;;
+        --fsdp3-enable-copy-engine-multimem-allgather)
+            persistent=true; ce_mc=true; extra+=("$1"); shift;;
+        --fsdp3-enable-copy-engine-multimem-allgather-granularity)
+            [[ $# -ge 2 ]] || die "Expected a copy size, e.g. 32MiB"
+            extra+=("$1" "$2"); shift 2;;
         --fsdp3-warp-specialization)
             (( $# >= 3 )) || { echo "Missing AG and RS warp counts" >&2; exit 2; }
             persistent=true; dual=true; warp=true; extra+=("$1" "$2" "$3"); shift 3;;
@@ -166,6 +176,7 @@ if [[ "${case_filter}" == --fp8-bf16-rs-only ]]; then
 fi
 if [[ "${case_filter}" != --fp32-rs-only ]]; then
     run_case bf16 bf16 bf16
+    if [[ $ce_mc == true && $case_filter == --bf16-rs-only ]]; then exit "$failed"; fi
 fi
 if [[ "${case_filter}" != --bf16-rs-only ]]; then
     run_case bf16 bf16 fp32

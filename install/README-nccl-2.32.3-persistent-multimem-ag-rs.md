@@ -1,5 +1,24 @@
 # NCCL 2.32.3 Persistent Multimem
 
+## V4 CE Multicast AllGather
+
+[归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。
+
+在仓库根目录，用 `CUDA_VISIBLE_DEVICES` 选取 4 或 8 张 H800。以下两次各运行一组 Qwen3.5-27B 8 层 full attention、BF16、4096 tokens、MBS 1、4 个 microbatch 的训练。
+
+```bash
+base=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
+common=(--model 27b --bf16-rs-only --cuda-graph on --nvlink-only --fsdp3-enable-copy-engine-multimem-allgather)
+bash "$base/01_baseline.sh" "${common[@]}" --output-dir results/whole
+bash "$base/01_baseline.sh" "${common[@]}" --output-dir results/chunk32 \
+    --fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB
+```
+
+- 默认关闭。仅启用开关时，每个 rank 每个分片提交一次 multicast 拷贝。粒度参数接受正整数字节或带 KiB、MiB、GiB 的大小，必须与开关一起使用。切换粒度后重新捕获 CUDA Graph。
+- 对称注册后，在同一通信流先发 persistent RS，再发 CE AG。每个 AG 只做一次 ready 和一次 complete 同步。分片内每次递增源和 multicast 目标偏移，最后一次只拷实际余数。所有拷贝结束后才发布整个 bucket 的完成事件。没有逐块消费信号。
+- 所有进程在通信器初始化前设置 `NCCL_CE_MC_SELF_IMPORT=1`。team rank 0 导出后重新导入 FABRIC 或本地 POSIX FD，保留创建引用到映射和绑定结束。V4 入口要求已注册的单个 NVLS 域和 ZERO CTA 策略。不要与 AG/RS overlap、warp 拆分、launch-first、TP QoS 或 AG pause 混用。
+- 测试作业使用独立的 MCore checkout 和 CPU 编译产物。GPU 作业完成后运行同目录的 `audit_ce_h800.sbatch`，用 Nsight Systems 的 DumpTimeline 对照 SQLite 逐卡检查数据拷贝通道、RS 网格和中间层分块。仅在所有数据块的 Channel type 为 Async Memcpy、没有独立 AG kernel 且顺序和大小正确时通过。4 字节同步写单独处理，不计入数据。若缺少通道证据则不能确认 CE。
+
 ## 版本选择
 
 无后缀的 [安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs.sh) 和 [补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs.patch) 始终对应当前实现。下次升级时给这一对文件追加历史版本号。当前库同时导出 HBM Plan 和原有 FIFO 接口。
