@@ -19,6 +19,8 @@ bash install.sh --arch blackwell --deepspeed --ep deep-ep-v2
 
 ## 安装和恢复
 
+安装器和独立 Torch 脚本通过 PATH 为 Git 的 clone、fetch、ls-remote 和 submodule update 增加重试。通过 PATH 调用 Git 的 uv 依赖也适用。每条命令首次失败后最多再试 5 次，依次等待 5、10、20、40、60 秒。红色提示写入标准错误，成功后下一条命令重新计数。连续失败会保留 Git 退出码并停止当前步骤。手动中断不重试。重试范围是单条 Git 命令，不会重新编译 Torch。
+
 1. 只初始化 Megatron-LM，切换至 .gitmodules 声明的 core_v0.19.0_scale_down 分支。已有分支不自动更新。切换后子模块提交可能不同于 Bridge 固定的提交。
 2. 初次运行先更新 apt 索引并安装构建工具。缺少 uv 时使用官方安装器。
 3. 在 .python 安装受管 CPython 3.12.12，以 venv 创建基础环境，再用 virtualenv 创建 .venv 下的目标环境。uv 使用仓库内的 .uv-cache。

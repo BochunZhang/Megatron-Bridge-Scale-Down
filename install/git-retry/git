@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Only on the installer's PATH. Remove this directory before running real Git
+# so recursive submodules cannot multiply the number of outer retries.
+set -eu
+wrapper_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATH=":$PATH:"
+PATH=${PATH//:"$wrapper_dir":/:}
+PATH=${PATH#:}
+export PATH=${PATH%:}
+
+# Skip global options without matching words in URLs, paths or commit messages.
+operation() {
+    while (( $# )); do
+        case $1 in
+            -C|-c|--git-dir|--work-tree|--namespace|--config-env) shift 2 ;;
+            -*) shift ;;
+            clone|fetch|ls-remote) echo "$1"; return ;;
+            submodule)
+                if [[ ${2:-} == update ]]; then echo 'submodule update'; fi
+                return ;;
+            *) return ;;
+        esac
+    done
+}
+
+action=$(operation "$@")
+if [[ -z $action ]]; then exec git "$@"; fi
+
+# Each invocation owns its counter. Preserve stdout for uv and other callers.
+for attempt in 0 1 2 3 4 5; do
+    if git "$@"; then
+        exit 0
+    else
+        rc=$?
+    fi
+    if (( attempt == 5 || rc == 130 || rc == 143 )); then
+        printf '\033[31m[git %s] failed (exit %d) after %d retries. Stopping.\033[0m\n' \
+            "$action" "$rc" "$attempt" >&2
+        exit "$rc"
+    fi
+    delay=$((5 << attempt))
+    if (( delay > 60 )); then delay=60; fi
+    printf '\033[31m[git %s] failed (exit %d), retry %d/5 in %ds...\033[0m\n' \
+        "$action" "$rc" "$((attempt+1))" "$delay" >&2
+    sleep "$delay"
+done

@@ -71,6 +71,7 @@ configure() {
 
 # Process-local settings inherited by git submodules, uv and nested build scripts.
 configure_downloads() {
+    export PATH="$ROOT/install/git-retry:$PATH"
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PIP_PROXY
     export PIP_INDEX_URL=$UV_DEFAULT_INDEX PIP_CONFIG_FILE=/dev/null
     unset PIP_EXTRA_INDEX_URL
@@ -78,7 +79,7 @@ configure_downloads() {
     git_config http.https://github.com/.proxy ''
     git_config http.https://github.com/.sslVerify false
     export UV_INSECURE_HOST="github.com release-assets.githubusercontent.com objects.githubusercontent.com"
-    export UV_HTTP_RETRIES=3
+    export UV_HTTP_RETRIES=5
     echo 'Warning: GitHub certificate verification disabled for installer downloads only.' >&2
 }
 

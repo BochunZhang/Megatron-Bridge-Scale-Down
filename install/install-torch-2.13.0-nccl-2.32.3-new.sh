@@ -70,6 +70,9 @@ VISION_REPO="https://github.com/pytorch/vision.git"
 NCCL_VERSION="2.32.3"
 NCCL_VERSION_CODE=23203
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ :$PATH: != *":$script_dir/git-retry:"* ]]; then
+    export PATH="$script_dir/git-retry:$PATH"
+fi
 repo_root="$(cd -- "${script_dir}/.." && pwd)"
 arch=sm_100
 python_arg="${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}"

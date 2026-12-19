@@ -95,3 +95,49 @@ echo fake > "$SITE/torch/lib/libtorch_cuda.so"
 bash() { [[ $* == *--check-only* ]]; }
 build_torch
 echo 'Installer control-flow checks passed'
+
+# Simulate git failures without network requests or real backoff delays.
+(
+    mkdir -p "$tmp/bin"
+    cat > "$tmp/bin/git" <<'MOCK'
+#!/usr/bin/env bash
+echo "$*" >> "$LOG.calls"
+if (( $(wc -l < "$LOG.calls") <= FAILURES )); then exit "$STATUS"; fi
+echo fetched
+MOCK
+    cat > "$tmp/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+echo "$1" >> "$LOG.delays"
+MOCK
+    chmod +x "$tmp/bin/git" "$tmp/bin/sleep"
+    export PATH="$tmp/bin:$PATH" STATUS=128 FAILURES=5
+    configure_downloads
+    [[ $UV_HTTP_RETRIES == 5 ]]
+    for action in submodule fetch clone; do
+        export LOG=$tmp/$action
+        case $action in
+            submodule) args=(-C "torch source" submodule update --init --recursive) ;;
+            fetch) args=(-c protocol.version=2 fetch --force origin) ;;
+            clone) args=(clone --depth 1 repo dest) ;;
+        esac
+        # Like uv, launch git in a child process via PATH.
+        env git "${args[@]}" > "$LOG.out" 2> "$LOG.err"
+        [[ $(cat "$LOG.out") == fetched && $(wc -l < "$LOG.calls") -eq 6 ]]
+        [[ $(cat "$LOG.delays") == $'5\n10\n20\n40\n60' ]]
+        [[ $(grep -c $'\033\\[31m.*retry' "$LOG.err") == 5 ]]
+        grep -q 'retry 1/5' "$LOG.err"
+        grep -q 'retry 5/5' "$LOG.err"
+    done
+    export LOG=$tmp/exhausted FAILURES=10
+    rc=0
+    git fetch origin 2>"$LOG.err" || rc=$?
+    [[ $rc == 128 && $(wc -l < "$LOG.calls") -eq 6 ]]
+    grep -q 'after 5 retries' "$LOG.err"
+    export LOG=$tmp/query
+    git status -- fetch || [[ $? == 128 ]]
+    [[ $(wc -l < "$LOG.calls") -eq 1 && ! -e $LOG.delays ]]
+    export LOG=$tmp/interrupt-test STATUS=130
+    git fetch origin 2>"$LOG.err" || [[ $? == 130 ]]
+    [[ $(wc -l < "$LOG.calls") -eq 1 && ! -e $LOG.delays ]]
+)
+echo 'Git retry checks passed'
