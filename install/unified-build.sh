@@ -102,7 +102,10 @@ build_apex() (
 build_stack() {
     pip_target 'setuptools<80' 'cmake>=3.21' wheel pip build ninja 'pybind11[global]' packaging numpy cython pyyaml
     local flags=()
-    if [[ -s $NCCL_HOME/lib/libnccl.so && -s $NCCL_HOME/include/nccl.h ]]; then flags+=(--check-only); fi
+    if [[ -s $NCCL_HOME/lib/libnccl.so && -s $NCCL_HOME/include/nccl.h &&
+          -s $NCCL_HOME/include/nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h ]]; then
+        flags+=(--check-only)
+    fi
     bash install/install-nccl-2.32.3.sh --arch "$SM" --jobs "$MAX_JOBS" "${flags[@]}"
     build_torch
     export CPATH="$CUDA_HOME/include/cccl:$CUDA_HOME/include:$NCCL_HOME/include${CPATH:+:$CPATH}"
