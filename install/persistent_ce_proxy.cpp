@@ -176,6 +176,10 @@ int main() {
         } else if (m.op == Replay) {
             REQUIRE(graphs.count(m.src));
             CUDA(cudaGraphLaunch(graphs.at(m.src), s.stream));
+            // Diagnostic only. Drain the child graph before blocking on its
+            // socket so CUPTI can collect completed work before capture stops.
+            // The parent launches independently and never waits for this call.
+            if (std::getenv("FSDP3_CE_TRACE_FLUSH")) CUDA(cudaStreamSynchronize(s.stream));
         } else {
             REQUIRE(m.op == Gather);
             auto src = s.lookup(m.src, m.bytes, false);

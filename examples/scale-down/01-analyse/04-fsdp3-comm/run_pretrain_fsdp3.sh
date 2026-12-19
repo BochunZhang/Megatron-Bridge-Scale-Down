@@ -1038,6 +1038,9 @@ if [[ "${PROFILE}" == nsys ]] && (( NODE_RANK == 0 )); then
     # ranks of the node share one timeline. Every rank of the node calls
     # cudaProfilerStart / Stop, bounding the capture to the profiled steps.
     COMMAND=("${NSYS_BIN}" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true --output="${RESULT_DIR}/${NSYS_NAME}")
+    if [[ -n ${FSDP3_CE_TRACE_FLUSH:-} ]]; then
+        COMMAND+=(--cuda-flush-interval=500)
+    fi
     if [[ -n "${METRIC_FREQUENCY}" ]]; then
         METRIC_DEVICES=all
         [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]] && METRIC_DEVICES=cuda-visible
