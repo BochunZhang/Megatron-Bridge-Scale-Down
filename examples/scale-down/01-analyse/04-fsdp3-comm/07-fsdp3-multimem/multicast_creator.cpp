@@ -75,10 +75,60 @@ static CUdeviceptr mapBuffer(Handle handle, size_t size, int rank) {
     return ptr;
 }
 
+static std::string gpuUuid(int ordinal) {
+    CUuuid id{};
+    CUDA(cuDeviceGetUuid(&id, ordinal));
+    const char digits[] = "0123456789abcdef";
+    std::string uuid = "GPU-";
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) uuid += '-';
+        unsigned char value = id.bytes[i];
+        uuid += digits[value >> 4];
+        uuid += digits[value & 15];
+    }
+    return uuid;
+}
+
+// The parent never initializes CUDA. Each worker receives the same allocated
+// devices, permuted before exec. Rank, creator, buffer offsets and GPU UUID stay fixed.
+static int ordinalFor(const std::string& mode, int rank, int n) {
+    if (mode == "G") return 1;
+    if (mode == "R") return (rank + 1) % n;
+    return rank;
+}
+
+static void configureWorker(const std::string& mode, int rank, int n) {
+    const char* raw = std::getenv("CREATOR_UUIDS");
+    if (!raw) {
+        REQUIRE(mode != "G" && mode != "R");
+        return;
+    }
+    std::string list(raw), order;
+    std::vector<std::string> ids;
+    for (int i = 0; i < n; ++i) {
+        auto end = list.find(',');
+        REQUIRE((end == std::string::npos) == (i == n - 1));
+        ids.push_back(list.substr(0, end));
+        REQUIRE(ids.back().size() == 40 && ids.back().find("GPU-") == 0);
+        if (i + 1 < n) list.erase(0, end + 1);
+    }
+    int first = (rank + n - ordinalFor(mode, rank, n)) % n;
+    for (int i = 0; i < n; ++i) {
+        if (i) order += ',';
+        order += ids[(first + i) % n];
+    }
+    REQUIRE(setenv("CUDA_VISIBLE_DEVICES", order.c_str(), 1) == 0);
+    REQUIRE(setenv("CREATOR_EXPECTED_UUID", ids[rank].c_str(), 1) == 0);
+}
+
 // All ranks join each object. Rank 0 relays the FD when rank 1 created it.
 template<class Sync>
 static void crossGather(int rank, int n, const std::vector<int>& peers, const std::string& mode, Sync syncRanks) {
-    CUDA(cudaSetDevice(rank));
+    const int device = ordinalFor(mode, rank, n);
+    CUDA(cudaSetDevice(device));
+    const auto uuid = gpuUuid(device);
+    if (const char* expected = std::getenv("CREATOR_EXPECTED_UUID")) REQUIRE(uuid == expected);
+    std::printf("mapping pid=%d rank=%d device=%d uuid=%s\n", getpid(), rank, device, uuid.c_str());
     const bool split = mode == "H2";
     const bool dual = split || mode == "H1";
     CUmulticastObjectProp prop{};
@@ -91,14 +141,14 @@ static void crossGather(int rank, int n, const std::vector<int>& peers, const st
     CUmemAllocationProp alloc{};
     alloc.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     alloc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    alloc.location.id = rank;
+    alloc.location.id = device;
     alloc.requestedHandleTypes = fdType;
     const size_t bytes = n * shard;
     Handle data, flags;
     CUDA(cuMemCreate(&data, bytes, &alloc, 0));
     CUDA(cuMemCreate(&flags, gran, &alloc, 0));
-    auto receive = mapBuffer(data, bytes, rank);
-    auto localFlags = mapBuffer(flags, gran, rank);
+    auto receive = mapBuffer(data, bytes, device);
+    auto localFlags = mapBuffer(flags, gran, device);
     struct Window { Handle handle; CUdeviceptr base; size_t length; };
     std::vector<Window> windows;
     auto bind = [&](int owner, Handle backing, size_t offset, size_t length) {
@@ -117,11 +167,11 @@ static void crossGather(int rank, int n, const std::vector<int>& peers, const st
             for (int r = 1; r < n; ++r) if (r != owner) passFd(peers.at(r - 1), fd);
         }
         close(fd);
-        CUDA(cuMulticastAddDevice(handle, rank));
+        CUDA(cuMulticastAddDevice(handle, device));
         syncRanks();
         CUDA(cuMulticastBindMem(handle, 0, backing, offset, length, 0));
         syncRanks();
-        auto base = mapBuffer(handle, length, rank);
+        auto base = mapBuffer(handle, length, device);
         windows.push_back({handle, base, length});
         return base;
     };
@@ -201,7 +251,7 @@ static void crossGather(int rank, int n, const std::vector<int>& peers, const st
     };
     for (auto w : windows) {
         unmap(w.base, w.length);
-        CUDA(cuMulticastUnbind(w.handle, rank, 0, w.length));
+        CUDA(cuMulticastUnbind(w.handle, device, 0, w.length));
         CUDA(cuMemRelease(w.handle));
     }
     unmap(receive, bytes);
@@ -312,6 +362,15 @@ static void run(int rank, int n, const std::vector<int>& peers, int helper, cons
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 3 && !std::strcmp(argv[1], "--uuids")) {
+        CUDA(cuInit(0));
+        int count = 0;
+        CUDA(cuDeviceGetCount(&count));
+        int n = std::atoi(argv[2]);
+        REQUIRE((n == 2 || n == 4) && count == n);
+        for (int i = 0; i < n; ++i) std::printf("%s%s", i ? "," : "", gpuUuid(i).c_str());
+        return 0;
+    }
     if (argc >= 5 && !std::strcmp(argv[1], "worker")) {
         int rank = std::atoi(argv[2]), n = std::atoi(argv[3]);
         REQUIRE((n == 2 || n == 4) && rank >= 0 && rank < n && argc == 6 + (rank ? 1 : n - 1));
@@ -322,7 +381,7 @@ int main(int argc, char** argv) {
     }
     REQUIRE(argc == 2 || argc == 3);
     const std::string mode = argv[1];
-    REQUIRE(mode == "A" || mode == "D" || mode == "A0" || mode == "E" || mode == "H1" || mode == "H2");
+    REQUIRE(mode == "A" || mode == "D" || mode == "A0" || mode == "E" || mode == "H1" || mode == "H2" || mode == "G" || mode == "R");
     const int n = argc == 3 ? std::atoi(argv[2]) : 2;
     REQUIRE(n == 2 || n == 4);
     bool separate = !std::strcmp(argv[1], "D");
@@ -349,6 +408,7 @@ int main(int argc, char** argv) {
                 close(helper[1]);
                 if (rank != 0) close(helper[0]);
             }
+            configureWorker(mode, rank, n);
             execv(argv[0], command.data());
             _exit(127);
         }

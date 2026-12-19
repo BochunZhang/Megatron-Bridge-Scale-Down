@@ -23,6 +23,12 @@ case "$2" in
         rc=0
         modes=(D A)
         if [[ ${4:-} == cross ]]; then modes=(H2 E A0 H1); fi
+        if [[ ${4:-} == ordinal ]]; then
+            modes=(A0 R G)
+            CREATOR_UUIDS=$(./creator --uuids "$n")
+            export CREATOR_UUIDS
+            echo "Allocated devices: $CREATOR_UUIDS"
+        fi
         for mode in "${modes[@]}"; do
             "$NSYS_BIN" profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
                 --output="$PWD/$mode" ./creator "$mode" "$n" 2>&1 | tee "$mode.log" || rc=1
