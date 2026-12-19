@@ -54,12 +54,14 @@ configure() {
     MCORE=$ROOT/3rdparty/Megatron-LM
     WORK=$ROOT/.install/$SM-$(uname -m)
     export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-    export NCCL_HOME=$ROOT/nccl/nccl-2.32.3/$build
-    export NCCL_EP_HOME=$WORK/te/3rdparty/nccl-extensions/build
+    nccl_dir=$ROOT/nccl/nccl-2.32.3/$build
+    ep_dir=$WORK/te/3rdparty/nccl-extensions/build
+    # A retry may start in a shell that has already activated this environment.
+    remove_build_paths "${NCCL_HOME:-$nccl_dir}" "${NCCL_EP_HOME:-$ep_dir}"
+    unset NCCL_HOME NCCL_EP_HOME
     export PATH="$CUDA_HOME/bin:$PATH"
     export NVTE_BUILD_NUM_PHILOX_ROUNDS=3 NVCC_THREADS=16 MAX_JOBS=${JOBS:-8}
     export MAMBA_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE FAST_HADAMARD_TRANSFORM_FORCE_BUILD=TRUE
-    export CFLAGS="-I$CUDA_HOME/include/cccl -DNDEBUG" CXXFLAGS="-I$CUDA_HOME/include/cccl -DNDEBUG"
     export UV_HTTP_TIMEOUT=120 UV_LINK_MODE=copy UV_CACHE_DIR=$ROOT/.uv-cache
     export UV_PYTHON_BIN_DIR=$ROOT/.install/bin UV_TOOL_DIR=$ROOT/.install/uv-tools
     export UV_PYTHON_INSTALL_DIR=$ROOT/.python UV_PROJECT_ENVIRONMENT=$TARGET
@@ -146,16 +148,16 @@ environment() {
             echo '# Scale-Down environment'
             echo 'export VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" UV_NO_SYNC=1'
             printf 'export UV_CACHE_DIR=%q UV_PYTHON_INSTALL_DIR=%q UV_DEFAULT_INDEX=%q\n' "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR" "$UV_DEFAULT_INDEX"
-            printf 'export NCCL_HOME=%q NCCL_EP_HOME=%q CUDA_HOME=%q\n' "$NCCL_HOME" "$NCCL_EP_HOME" "$CUDA_HOME"
+            printf 'export NCCL_HOME=%q NCCL_EP_HOME=%q CUDA_HOME=%q\n' "$nccl_dir" "$ep_dir" "$CUDA_HOME"
             echo 'export CPLUS_INCLUDE_PATH="$NCCL_HOME/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"'
             echo 'export LD_LIBRARY_PATH="$NCCL_HOME/lib:$NCCL_EP_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
         } > "$TARGET/bin/scale-down.env"
         cat "$activate" "$TARGET/bin/scale-down.env" > "$activate.new"
         mv "$activate.new" "$activate"
     fi
-    source "$activate"
-    unset UV_NO_SYNC
-    [[ $VIRTUAL_ENV == "$TARGET" && $UV_PROJECT_ENVIRONMENT == "$TARGET" ]] || fail 'Wrong activated environment'
+    # The runtime activation script (including older copies) exports NCCL paths.
+    # Select only the Python environment here, before the libraries exist.
+    export VIRTUAL_ENV="$TARGET" UV_PROJECT_ENVIRONMENT="$TARGET" PATH="$TARGET/bin:$PATH"
     SITE=$("$PY" -c 'import sysconfig,sys; sys.stdout.write(sysconfig.get_path("purelib"))')
 }
 

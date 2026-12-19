@@ -66,7 +66,29 @@ wheel pkg "$tmp/upstream"
 wheel pkg "$tmp/upstream"
 [[ $(grep -c build "$tmp/log") == 2 ]]
 
+# Retrying from an activated environment must not expose NCCL to its own build.
+for arch in hopper blackwell; do
+    (
+        ROOT=$tmp
+        configure --arch "$arch"
+        export NCCL_HOME=$nccl_dir NCCL_EP_HOME=$ep_dir
+        export CPLUS_INCLUDE_PATH="$nccl_dir/include:/keep/include"
+        export LD_LIBRARY_PATH="$nccl_dir/lib:$ep_dir/lib:/keep/lib"
+        configure --arch "$arch"
+        pip_target() { :; }
+        bash() {
+            [[ $1 == install/install-nccl-2.32.3.sh && -z ${NCCL_HOME:-} && -z ${NCCL_EP_HOME:-} ]]
+            [[ $CPLUS_INCLUDE_PATH == /keep/include && $LD_LIBRARY_PATH == /keep/lib ]]
+        }
+        build_torch() { [[ $NCCL_HOME == "$nccl_dir" && -z ${NCCL_EP_HOME:-} ]]; }
+        build_te() { [[ $NCCL_HOME == "$nccl_dir" && -z ${NCCL_EP_HOME:-} ]]; }
+        build_apex() { [[ $NCCL_EP_HOME == "$ep_dir" && $LD_LIBRARY_PATH == "$ep_dir/lib:$nccl_dir/lib:/keep/lib" ]]; }
+        build_stack
+    )
+done
+
 # A completed Torch must only be checked. Never call the installation path.
+export NCCL_HOME=$nccl_dir
 SITE=$tmp/site
 mkdir -p "$SITE/torch/lib" "$SITE/torchvision"
 echo fake > "$SITE/torch/lib/libtorch_cuda.so"

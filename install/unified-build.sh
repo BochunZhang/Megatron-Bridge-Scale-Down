@@ -3,6 +3,23 @@
 # Sourced by install.sh. Cache sources and wheels separately from each target venv.
 fail() { echo "ERROR: $*" >&2; exit 2; }
 
+remove_build_paths() {
+    local var dir kept
+    local -a paths
+    for var in CPATH CPLUS_INCLUDE_PATH LIBRARY_PATH LD_LIBRARY_PATH; do
+        [[ -n ${!var:-} ]] || continue
+        kept=
+        IFS=: read -ra paths <<< "${!var}"
+        for dir in "${paths[@]}"; do
+            case $dir in
+                "$1/include"|"$1/lib"|"$2/include"|"$2/lib"|"$1/include/nccl_device/gin/gdaki") continue ;;
+            esac
+            kept="${kept:+$kept:}$dir"
+        done
+        if [[ -n $kept ]]; then export "$var=$kept"; else unset "$var"; fi
+    done
+}
+
 pip_target() {
     UV_NO_CONFIG=1 uv pip install --python "$PY" --default-index "$UV_DEFAULT_INDEX" "$@"
 }
@@ -79,15 +96,15 @@ build_te() {
         export NVTE_WITH_CUTEDSL=0
     fi
     pip_target 'nvidia-cudnn-frontend==1.29.0' einops importlib-metadata onnx onnxscript pydantic nvdlfw-inspect
-    if [[ ! -s $NCCL_EP_HOME/lib/libnccl_ep.so ]] || ! compgen -G "$WORK/wheels/te/*.whl" >/dev/null; then
+    if [[ ! -s $ep_dir/lib/libnccl_ep.so ]] || ! compgen -G "$WORK/wheels/te/*.whl" >/dev/null; then
         checkout "$src" https://github.com/NVIDIA/TransformerEngine.git 7457e47d26d9d02dfb783007335dfbe75e1b90a8
         git -C "$src" submodule update --init --recursive --depth 1
-        if [[ ! -s $NCCL_EP_HOME/lib/libnccl_ep.so && -d $WORK/wheels/te ]]; then
+        if [[ ! -s $ep_dir/lib/libnccl_ep.so && -d $WORK/wheels/te ]]; then
             mv "$WORK/wheels/te" "$WORK/wheels/te.incomplete.$(date +%s)"
         fi
     fi
     wheel te "$src" --no-build-isolation
-    [[ -s $NCCL_EP_HOME/lib/libnccl_ep.so ]] || fail "Missing TE NCCL-EP library at $NCCL_EP_HOME"
+    [[ -s $ep_dir/lib/libnccl_ep.so ]] || fail "Missing TE NCCL-EP library at $ep_dir"
 }
 
 build_apex() (
@@ -101,17 +118,22 @@ build_apex() (
 
 build_stack() {
     pip_target 'setuptools<80' 'cmake>=3.21' wheel pip build ninja 'pybind11[global]' packaging numpy cython pyyaml
-    local flags=()
-    if [[ -s $NCCL_HOME/lib/libnccl.so && -s $NCCL_HOME/include/nccl.h &&
-          -s $NCCL_HOME/include/nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h ]]; then
+    local flags=(--arch "$SM" --jobs "$MAX_JOBS")
+    if [[ -s $nccl_dir/lib/libnccl.so && -s $nccl_dir/include/nccl.h ]]; then
         flags+=(--check-only)
     fi
-    bash install/install-nccl-2.32.3.sh --arch "$SM" --jobs "$MAX_JOBS" "${flags[@]}"
+    bash install/install-nccl-2.32.3.sh "${flags[@]}"
+    export NCCL_HOME="$nccl_dir"
+    export CPLUS_INCLUDE_PATH="$NCCL_HOME/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+    export LD_LIBRARY_PATH="$NCCL_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export CFLAGS="-I$CUDA_HOME/include/cccl -DNDEBUG" CXXFLAGS="-I$CUDA_HOME/include/cccl -DNDEBUG"
     build_torch
     export CPATH="$CUDA_HOME/include/cccl:$CUDA_HOME/include:$NCCL_HOME/include${CPATH:+:$CPATH}"
     export LIBRARY_PATH="$NCCL_HOME/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
     export CUDA_PATH=$CUDA_HOME FORCE_CUDA=1
     build_te
+    export NCCL_EP_HOME="$ep_dir"
+    export LD_LIBRARY_PATH="$NCCL_EP_HOME/lib:$LD_LIBRARY_PATH"
     build_apex
 }
 

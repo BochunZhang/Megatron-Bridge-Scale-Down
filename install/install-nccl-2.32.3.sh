@@ -115,37 +115,12 @@ if git -C "$dest" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 
 ################################################################################
-# 2. Export the device headers before compiling any library or device objects.
-# gin_gdaki.h includes doca_gpunetio/... relative to the exported gdaki directory.
-doca_path=src/transport/net_ib/gdaki/doca-gpunetio
-doca_src="$dest/$doca_path"
-gdaki="$build_dir/include/nccl_device/gin/gdaki"
-doca_header="$gdaki/doca_gpunetio/doca_gpunetio_device.h"
-if ! $check_only && [[ ! -e $doca_src/include/doca_gpunetio_device.h && -e $dest/.git ]]; then
-    # Recover missing tracked headers from the local index without overwriting edits.
-    git -C "$dest" ls-files --deleted -z -- "$doca_path/include" |
-        git -C "$dest" checkout-index -z --stdin
-fi
-[[ -s "$doca_src/include/doca_gpunetio_device.h" ]] ||
-    die "Incomplete NCCL checkout: missing $doca_src/include/doca_gpunetio_device.h (bundled in $NCCL_TAG)"
-
-if ! $check_only; then
-    # Older GNU Make can choose a more general copy rule that only creates
-    # the parent include directory. Keep source and exported trees separate.
-    mkdir -p "$gdaki"/doca_gpunetio/{common,device} \
-        "$build_dir/include/nccl_device"/{impl,gin/{efa_gda,gpi,proxy},transport/net_efa_gda/efa-dp-direct/include/{common,device}}
-    make_args=(-C "$dest" CUDA_HOME="$cuda_home" BUILDDIR="$build_dir"
-               DOCA_HOME="$doca_src" NVCC_GENCODE="$gencode")
-    if ! make "${make_args[@]}" src.headers >"$build_log" 2>&1; then
-        tail -n 40 "$build_log" >&2
-        die "NCCL header export failed (full log in $build_log)"
-    fi
-fi
-[[ -s "$doca_header" ]] || die "Missing $doca_header; rerun without --check-only"
+# 2. Build (src.build only: the library and headers, no packaging)
 
 if ! $check_only; then
     echo "=== Building libnccl.so for ${arch} (make -j${jobs})"
-    if ! CPATH="$gdaki${CPATH:+:$CPATH}" make "${make_args[@]}" -j"$jobs" src.build >>"$build_log" 2>&1; then
+    if ! make -C "$dest" -j"$jobs" src.build \
+        CUDA_HOME="$cuda_home" BUILDDIR="$build_dir" NVCC_GENCODE="$gencode" >"$build_log" 2>&1; then
         tail -n 40 "$build_log" >&2
         die "build failed (full log in ${build_log})"
     fi
