@@ -142,8 +142,16 @@ echo 'Installer control-flow checks passed'
     cat > "$tmp/bin/git" <<'MOCK'
 #!/usr/bin/env bash
 if [[ $1 != status ]]; then
-    [[ -z ${HTTPS_PROXY:-}${http_proxy:-} && $GIT_CONFIG_COUNT == 3 ]] || exit 91
+    [[ -z ${HTTPS_PROXY:-}${http_proxy:-} ]] || exit 91
     [[ -z $GIT_CONFIG_VALUE_0 && -z $GIT_CONFIG_VALUE_1 && $GIT_CONFIG_VALUE_2 == false ]] || exit 92
+    if [[ ! -s $LOG.calls ]]; then
+        [[ $GIT_CONFIG_COUNT == 3 && $GIT_HTTP_LOW_SPEED_LIMIT == 0 && $GIT_HTTP_LOW_SPEED_TIME == 999999 ]] || exit 93
+    else
+        [[ $GIT_CONFIG_COUNT == 6 && -z ${GIT_HTTP_LOW_SPEED_LIMIT+x}${GIT_HTTP_LOW_SPEED_TIME+x} ]] || exit 94
+        [[ $GIT_CONFIG_KEY_3 == http.version && $GIT_CONFIG_VALUE_3 == HTTP/1.1 ]] || exit 95
+        [[ $GIT_CONFIG_KEY_4 == http.lowSpeedLimit && $GIT_CONFIG_VALUE_4 == 1024 ]] || exit 96
+        [[ $GIT_CONFIG_KEY_5 == http.lowSpeedTime && $GIT_CONFIG_VALUE_5 == 120 ]] || exit 97
+    fi
 fi
 echo "$*" >> "$LOG.calls"
 if (( $(wc -l < "$LOG.calls") <= FAILURES )); then exit "$STATUS"; fi
@@ -159,6 +167,7 @@ MOCK
     [[ $UV_HTTP_RETRIES == 5 ]]
     # Simulate a third-party child process replacing the installer's network settings.
     export HTTPS_PROXY=dummy http_proxy=dummy GIT_CONFIG_COUNT=0
+    export GIT_HTTP_LOW_SPEED_LIMIT=0 GIT_HTTP_LOW_SPEED_TIME=999999
     for action in submodule fetch clone; do
         export LOG=$tmp/$action
         case $action in

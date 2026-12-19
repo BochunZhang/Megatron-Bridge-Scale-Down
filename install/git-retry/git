@@ -32,6 +32,13 @@ source "$wrapper_dir/../network.sh"
 # Each invocation owns its counter. Preserve stdout for uv and other callers.
 for attempt in 0 1 2 3 4 5; do
     reset_download_network
+    if (( attempt > 0 )); then
+        # Git's low-speed environment variables override the config below.
+        unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+        set_download_git_config http.version HTTP/1.1
+        set_download_git_config http.lowSpeedLimit 1024
+        set_download_git_config http.lowSpeedTime 120
+    fi
     if git "$@"; then
         exit 0
     else
