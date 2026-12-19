@@ -87,6 +87,9 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
     if [[ $2 == profile-fair ]]; then
         export CE_PROFILE_MICROBATCHES=2
         modes=(serial-whole parallel-whole serial-small parallel-small)
+        if [[ ${CE_PAIR_TIMING:-0} == 1 ]]; then
+            modes+=(parallel-256KiB parallel-512KiB)
+        fi
         echo "microbatches=$CE_PROFILE_MICROBATCHES chunk=${CE_CHUNK:-32KiB}" | tee "$out/settings.txt"
     fi
     for mode in "${modes[@]}"; do
@@ -105,7 +108,11 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
         if [[ $mode == *chunk32 ]]; then
             flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB)
         fi
+        if [[ $mode == parallel-*KiB ]]; then
+            flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity "${mode#parallel-}")
+        fi
         mkdir "$out/$mode"
+        if [[ ${CE_PAIR_TIMING:-0} == 1 ]]; then export FSDP3_CE_TIMING_DIR="$out/$mode"; fi
         export NCCL_DEBUG_FILE="$out/$mode/nccl-%p.log"
         echo "DP=$dp RS_CTAs=$NCCL_SYM_CTAS mode=$mode backend=$FSDP3_CE_BACKEND" | tee -a "$out/settings.txt"
         check_reuse "$mode"
@@ -125,6 +132,13 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
         elif [[ $mode == direct-* ]] && grep -q CE_PROXY "${train_logs[0]}"; then
             echo "Unexpected proxy in direct control" >&2
             exit 1
+        fi
+        if [[ ${CE_PAIR_TIMING:-0} == 1 ]]; then
+            for ((rank=0; rank<dp; rank++)); do
+                for step in 4 5 6; do
+                    test "$(wc -l < "$out/$mode/pairs-$rank-$step.csv")" -gt 1
+                done
+            done
         fi
         reports=("$out/$mode/"*/node0/*.nsys-rep)
         [[ ${#reports[@]} == 1 && -s ${reports[0]} ]]

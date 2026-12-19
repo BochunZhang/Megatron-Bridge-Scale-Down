@@ -15,6 +15,7 @@
 """Profiling utilities for training loop."""
 
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -168,6 +169,9 @@ def start_nsys_profiler(config: ProfilingConfig) -> TNvtxContext:
         torch.cuda.synchronize()
         start_multimem_trace()
     torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStart())
+    if os.getenv("FSDP3_CE_TIMING_DIR"):
+        # Give the out-of-process proxy time to enter the profiling range.
+        time.sleep(2)
     if config.record_shapes:
         nvtx_context = torch.autograd.profiler.emit_nvtx(record_shapes=True)
     else:
@@ -184,6 +188,9 @@ def stop_nsys_profiler(nvtx_context: Optional[TNvtxContext]) -> None:
     """
     if os.getenv("FSDP3_MULTIMEM_TRACE_DIR"):
         torch.cuda.synchronize()
+    if os.getenv("FSDP3_CE_TIMING_DIR"):
+        torch.cuda.synchronize()
+        time.sleep(2)
     torch.cuda.check_error(torch.cuda.cudart().cudaProfilerStop())
     if nvtx_context is not None:
         nvtx_context.__exit__(None, None, None)
