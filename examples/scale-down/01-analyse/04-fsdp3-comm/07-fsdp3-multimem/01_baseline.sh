@@ -147,7 +147,7 @@ common=(
     ${extra[@]+"${extra[@]}"}
     --model "${model}" "${model_args[@]}" --full --seq 4096
     --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "${gpus}" --nproc-per-node "${gpus}" --nnodes 1 --node-rank 0
-    --mbs 1 --gbs "$((4 * gpus))" --keep-gpu-clocks
+    --mbs 1 --gbs "$((${CE_PROFILE_MICROBATCHES:-4} * gpus))" --keep-gpu-clocks
     --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]'
     # Dense LDMC uses AVG directly. Do not request a separate PREMUL_SUM op.
     --override ddp.gradient_reduce_div_fusion=false

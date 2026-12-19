@@ -62,13 +62,13 @@ if [[ $2 == build || $2 == build-proxy ]]; then
     check_reuse reuse
     exit 0
 fi
-[[ $2 == profile || $2 == profile-v4 || $2 == profile-proxy ]]
+[[ $2 == profile-fair || $2 == profile || $2 == profile-v4 || $2 == profile-proxy ]]
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 "$NSYS_BIN" --version
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
-if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
+if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
     dp=$3
     [[ $dp == 4 || $dp == 8 ]] || exit 2
     base=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
@@ -84,7 +84,14 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
         cp "$job/proxy.sha256" "$out/"
         modes=(whole chunk32 direct-whole direct-chunk32)
     fi
+    if [[ $2 == profile-fair ]]; then
+        export CE_PROFILE_MICROBATCHES=2
+        modes=(direct-serial-whole direct-parallel-whole direct-serial-small direct-parallel-small)
+        echo "microbatches=$CE_PROFILE_MICROBATCHES chunk=${CE_CHUNK:-32KiB}" | tee "$out/settings.txt"
+    fi
     for mode in "${modes[@]}"; do
+        export FSDP3_DIRECT_CE_OVERLAP=0
+        if [[ $mode == *-parallel-* ]]; then export FSDP3_DIRECT_CE_OVERLAP=1; fi
         unset FSDP3_CE_PROXY_DIR
         export FSDP3_CE_BACKEND=auto
         if [[ $mode == direct-* ]]; then export FSDP3_CE_BACKEND=direct; fi
@@ -92,6 +99,9 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
             export FSDP3_CE_PROXY_DIR="$job/proxy"
         fi
         flags=(--fsdp3-enable-copy-engine-multimem-allgather)
+        if [[ $mode == *-small ]]; then
+            flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity "${CE_CHUNK:-32KiB}")
+        fi
         if [[ $mode == *chunk32 ]]; then
             flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB)
         fi
