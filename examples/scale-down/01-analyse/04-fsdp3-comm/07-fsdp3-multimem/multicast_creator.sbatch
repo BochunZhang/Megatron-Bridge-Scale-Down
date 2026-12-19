@@ -18,11 +18,13 @@ case "$2" in
         sha256sum -c creator.sha256
         nvidia-smi --query-gpu=index,name,driver_version --format=csv
         "$NSYS_BIN" --version
+        n=${3:-2}
+        [[ $n == 2 || $n == 4 ]] || exit 2
         rc=0
         for mode in D A; do
             "$NSYS_BIN" profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
-                --output="$PWD/$mode" ./creator "$mode" 2>&1 | tee "$mode.log" || rc=1
-            test "$(grep -c 'verified eager=5 graph=5' "$mode.log")" -eq 2 || rc=1
+                --output="$PWD/$mode" ./creator "$mode" "$n" 2>&1 | tee "$mode.log" || rc=1
+            test "$(grep -c 'verified eager=5 graph=5' "$mode.log")" -eq "$n" || rc=1
         done
         exit "$rc" ;;
     *) exit 2 ;;

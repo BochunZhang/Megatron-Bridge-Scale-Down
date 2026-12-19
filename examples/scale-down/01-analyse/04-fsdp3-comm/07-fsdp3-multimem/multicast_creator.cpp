@@ -1,6 +1,6 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Two ranks on one NVSwitch node. Only the creator of the multicast object changes.
+// Two or four ranks on one NVSwitch node. Only the creator of the multicast object changes.
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <sys/socket.h>
@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <string>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,13 +75,23 @@ static CUdeviceptr mapBuffer(Handle handle, size_t size, int rank) {
     return ptr;
 }
 
-static void run(int rank, int peer, int helper) {
+static void run(int rank, int n, const std::vector<int>& peers, int helper) {
+    // Star barrier. Only rank zero talks to the other ranks, outside GPU capture.
+    auto syncRanks = [&]() {
+        char token = 'B';
+        if (rank == 0) {
+            for (int peer : peers) REQUIRE(read(peer, &token, 1) == 1 && token == 'B');
+            for (int peer : peers) REQUIRE(write(peer, &token, 1) == 1);
+        } else {
+            barrier(peers.front());
+        }
+    };
     // The helper creates on device 0 but never joins the team or copies data.
     CUDA(cudaSetDevice(std::max(0, rank)));
     CUmulticastObjectProp prop{};
-    prop.numDevices = 2;
+    prop.numDevices = n;
     prop.handleTypes = fdType;
-    prop.size = 2 * shard;
+    prop.size = n * shard;
     size_t gran;
     CUDA(cuMulticastGetGranularity(&gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM));
     const size_t size = prop.size = (prop.size + gran - 1) / gran * gran;
@@ -91,19 +102,20 @@ static void run(int rank, int peer, int helper) {
         CUDA(cuMulticastCreate(&mc, &prop));
         CUDA(cuMemExportToShareableHandle(&fd, mc, fdType, 0));
     } else {
-        fd = passFd(rank == 0 ? helper : peer);
+        fd = passFd(rank == 0 ? helper : peers.front());
         CUDA(cuMemImportFromShareableHandle(&mc, reinterpret_cast<void*>(uintptr_t(fd)), fdType));
     }
     std::printf("pid=%d rank=%d %s\n", getpid(), rank, creator ? "creator" : "importer");
-    if (rank <= 0) passFd(rank < 0 ? helper : peer, fd);
+    if (rank < 0) passFd(helper, fd);
+    if (rank == 0) for (int peer : peers) passFd(peer, fd);
     close(fd);
     if (rank < 0) {
-        barrier(helper);  // retain creator reference until both ranks finish
+        barrier(helper);  // retain creator reference until all ranks finish
         CUDA(cuMemRelease(mc));
         return;
     }
     CUDA(cuMulticastAddDevice(mc, rank));
-    barrier(peer);
+    syncRanks();
     CUmemAllocationProp alloc{};
     alloc.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     alloc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -112,7 +124,7 @@ static void run(int rank, int peer, int helper) {
     Handle local;
     CUDA(cuMemCreate(&local, size, &alloc, 0));
     CUDA(cuMulticastBindMem(mc, 0, local, 0, size, 0));
-    barrier(peer);
+    syncRanks();
     auto uc = mapBuffer(local, size, rank);
     auto multicast = mapBuffer(mc, size, rank);
     cudaStream_t stream;
@@ -120,7 +132,7 @@ static void run(int rank, int peer, int helper) {
     void* src = nullptr;
     CUDA(cudaMalloc(&src, shard));
     void* dst = reinterpret_cast<void*>(multicast + rank * shard);
-    std::vector<unsigned char> host(2 * shard);
+    std::vector<unsigned char> host(n * shard);
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -128,20 +140,20 @@ static void run(int rank, int peer, int helper) {
     CUDA(cudaStreamEndCapture(stream, &graph));
     CUDA(cudaGraphInstantiate(&exec, graph, 0));
     for (int i = 0; i < 10; ++i) {
-        CUDA(cudaMemsetAsync(src, 1 + 2 * i + rank, shard, stream));
-        CUDA(cudaMemsetAsync(reinterpret_cast<void*>(uc), 0, 2 * shard, stream));
+        CUDA(cudaMemsetAsync(src, 1 + n * i + rank, shard, stream));
+        CUDA(cudaMemsetAsync(reinterpret_cast<void*>(uc), 0, n * shard, stream));
         CUDA(cudaStreamSynchronize(stream));
-        barrier(peer);
+        syncRanks();
         if (i < 5) CUDA(cudaMemcpyAsync(dst, src, shard, cudaMemcpyDeviceToDevice, stream));
         else CUDA(cudaGraphLaunch(exec, stream));
         CUDA(cudaStreamSynchronize(stream));
-        barrier(peer);
-        CUDA(cudaMemcpy(host.data(), reinterpret_cast<void*>(uc), 2 * shard, cudaMemcpyDeviceToHost));
-        for (int r = 0; r < 2; ++r) {
+        syncRanks();
+        CUDA(cudaMemcpy(host.data(), reinterpret_cast<void*>(uc), n * shard, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < n; ++r) {
             REQUIRE(std::all_of(host.begin() + r * shard, host.begin() + (r + 1) * shard,
-                                [=](unsigned char c) { return c == 1 + 2 * i + r; }));
+                                [=](unsigned char c) { return c == 1 + n * i + r; }));
         }
-        barrier(peer);
+        syncRanks();
     }
     std::printf("rank=%d verified eager=5 graph=5 bytes_per_copy=%zu\n", rank, shard);
     CUDA(cudaGraphExecDestroy(exec));
@@ -155,43 +167,60 @@ static void run(int rank, int peer, int helper) {
     CUDA(cuMulticastUnbind(mc, rank, 0, size));
     CUDA(cuMemRelease(local));
     CUDA(cuMemRelease(mc));
-    barrier(peer);
+    syncRanks();
     if (rank == 0 && helper >= 0) barrier(helper);
 }
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc == 4) {
-        run(std::atoi(argv[1]), std::atoi(argv[2]), std::atoi(argv[3]));
+    if (argc >= 5 && !std::strcmp(argv[1], "worker")) {
+        int rank = std::atoi(argv[2]), n = std::atoi(argv[3]);
+        REQUIRE((n == 2 || n == 4) && rank >= 0 && rank < n && argc == 5 + (rank ? 1 : n - 1));
+        std::vector<int> peers;
+        for (int i = 5; i < argc; ++i) peers.push_back(std::atoi(argv[i]));
+        run(rank, n, peers, std::atoi(argv[4]));
         return 0;
     }
-    REQUIRE(argc == 2 && (!std::strcmp(argv[1], "A") || !std::strcmp(argv[1], "D")));
+    REQUIRE((argc == 2 || argc == 3) && (!std::strcmp(argv[1], "A") || !std::strcmp(argv[1], "D")));
+    const int n = argc == 3 ? std::atoi(argv[2]) : 2;
+    REQUIRE(n == 2 || n == 4);
     bool separate = !std::strcmp(argv[1], "D");
-    int peer[2], helper[2] = {-1, -1};
-    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, peer) == 0);
+    int peer[4][2], helper[2] = {-1, -1};
+    for (int r = 1; r < n; ++r) REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, peer[r]) == 0);
     if (separate) REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, helper) == 0);
-    for (int rank = 0; rank < 2; ++rank) {
+    for (int rank = 0; rank < n; ++rank) {
+        std::vector<std::string> args{argv[0], "worker", std::to_string(rank), std::to_string(n),
+                                      std::to_string(rank == 0 ? helper[0] : -1)};
+        for (int r = 1; r < n; ++r) {
+            if (!rank || rank == r) args.push_back(std::to_string(peer[r][rank != 0]));
+        }
+        std::vector<char*> command;
+        for (auto& a : args) command.push_back(a.data());
+        command.push_back(nullptr);
         pid_t pid = fork();
         REQUIRE(pid >= 0);
         if (!pid) {
-            close(peer[1 - rank]);
+            for (int r = 1; r < n; ++r) {
+                if (rank != 0) close(peer[r][0]);
+                if (rank != r) close(peer[r][1]);
+            }
             if (separate) {
                 close(helper[1]);
-                if (rank == 1) close(helper[0]);
+                if (rank != 0) close(helper[0]);
             }
-            char p[32], h[32];
-            std::snprintf(p, sizeof(p), "%d", peer[rank]);
-            std::snprintf(h, sizeof(h), "%d", rank == 0 ? helper[0] : -1);
-            execl(argv[0], argv[0], rank ? "1" : "0", p, h, nullptr);
+            execv(argv[0], command.data());
             _exit(127);
         }
     }
-    close(peer[0]); close(peer[1]);
+    for (int r = 1; r < n; ++r) {
+        close(peer[r][0]);
+        close(peer[r][1]);
+    }
     if (separate) {
         close(helper[0]);
-        run(-1, -1, helper[1]);
+        run(-1, n, {}, helper[1]);
     }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < n; ++i) {
         int status;
         REQUIRE(wait(&status) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
