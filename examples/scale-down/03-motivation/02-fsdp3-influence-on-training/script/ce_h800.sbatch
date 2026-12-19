@@ -51,20 +51,24 @@ check_reuse() {
     sha256sum -c "$job/extensions.sha256"
     sha256sum -c "$job/sdk.sha256"
 }
-if [[ $2 == build ]]; then
+if [[ $2 == build-proxy ]]; then
+    bash install/build-persistent-ce-proxy.sh "$job/proxy"
+    sha256sum "$job/proxy/"{libnccl_ce_proxy.so,nccl-ce-worker} > "$job/proxy.sha256"
+fi
+if [[ $2 == build || $2 == build-proxy ]]; then
     make -C "$core/datasets" LIBEXT="$(uv run --no-sync python -c 'import sys,sysconfig;sys.stdout.write(sysconfig.get_config_var("EXT_SUFFIX"))')"
     initialize build
     sha256sum "$core/build/nccl_allocator.so" "$core"/datasets/helpers_cpp*.so > "$job/extensions.sha256"
     check_reuse reuse
     exit 0
 fi
-[[ $2 == profile || $2 == profile-v4 ]]
+[[ $2 == profile || $2 == profile-v4 || $2 == profile-proxy ]]
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 "$NSYS_BIN" --version
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
-if [[ $2 == profile-v4 ]]; then
+if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
     dp=$3
     [[ $dp == 4 || $dp == 8 ]] || exit 2
     base=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
@@ -74,9 +78,19 @@ if [[ $2 == profile-v4 ]]; then
     unset FSDP3_CE_AG NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
     export NCCL_SYM_CTAS=$((16 / dp)) NCCL_CE_MC_SELF_IMPORT=1
     export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING
-    for mode in whole chunk32; do
+    modes=(whole chunk32)
+    if [[ $2 == profile-proxy ]]; then
+        sha256sum -c "$job/proxy.sha256"
+        cp "$job/proxy.sha256" "$out/"
+        modes=(whole chunk32 direct-whole direct-chunk32)
+    fi
+    for mode in "${modes[@]}"; do
+        unset FSDP3_CE_PROXY_DIR
+        if [[ $2 == profile-proxy && $mode != direct-* ]]; then
+            export FSDP3_CE_PROXY_DIR="$job/proxy"
+        fi
         flags=(--fsdp3-enable-copy-engine-multimem-allgather)
-        if [[ $mode == chunk32 ]]; then
+        if [[ $mode == *chunk32 ]]; then
             flags+=(--fsdp3-enable-copy-engine-multimem-allgather-granularity 32MiB)
         fi
         mkdir "$out/$mode"
@@ -88,6 +102,7 @@ if [[ $2 == profile-v4 ]]; then
             --output-dir "$out/$mode" "${flags[@]}" || rc=$?
         sha256sum -c "$job/extensions.sha256"
         sha256sum -c "$job/sdk.sha256"
+        if [[ $2 == profile-proxy ]]; then sha256sum -c "$job/proxy.sha256"; fi
         (( rc == 0 )) || exit "$rc"
         reports=("$out/$mode/"*/node0/*.nsys-rep)
         [[ ${#reports[@]} == 1 && -s ${reports[0]} ]]

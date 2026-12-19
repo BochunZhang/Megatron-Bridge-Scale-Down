@@ -27,6 +27,7 @@ jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)
 arch=sm_100
 mode=build
 test_mode=
+proxy_dir=
 test_args=()
 
 die() {
@@ -41,6 +42,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
+  --ce-proxy-dir DIR      Also build the single-node rank-zero FSDP CE companion
   --patch-only            Validate the source pin and apply the patch without CUDA
   --check-only            Verify a previously built checkout, no patch or library rebuild
   --host-test             Compile the example and test API symbols without a GPU
@@ -62,6 +64,7 @@ EOF
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --ce-proxy-dir) proxy_dir="${2:?Expected proxy directory}"; shift ;;
         --check-only|--patch-only)
             [[ "$mode" == build ]] || die "choose only one build mode"
             mode=${1#--}
@@ -173,6 +176,9 @@ for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persis
     echo "$kernel $info"
 done
 echo "Library: $lib"
+if [[ -n $proxy_dir ]]; then
+    CUDA_HOME="$cuda_home" NCCL_PREFIX="$build_dir" bash "$script_dir/build-persistent-ce-proxy.sh" "$proxy_dir"
+fi
 if [[ -n "$test_mode" ]]; then
     example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"
     binary="$build_dir/persistent-ag-rs-smoke"
