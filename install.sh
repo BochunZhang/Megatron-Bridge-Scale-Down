@@ -5,6 +5,7 @@ set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 ROOT=$(pwd -P)
 cd "$ROOT"
+source install/network.sh
 source install/unified-build.sh
 
 usage() {
@@ -71,21 +72,19 @@ configure() {
 
 # Process-local settings inherited by git submodules, uv and nested build scripts.
 configure_downloads() {
-    export PATH="$ROOT/install/git-retry:$PATH"
-    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy PIP_PROXY
+    if [[ :$PATH: != *":$ROOT/install/git-retry:"* ]]; then
+        export PATH="$ROOT/install/git-retry:$PATH"
+    fi
+    reset_download_network
     export PIP_INDEX_URL=$UV_DEFAULT_INDEX PIP_CONFIG_FILE=/dev/null
     unset PIP_EXTRA_INDEX_URL
-    git_config http.proxy ''
-    git_config http.https://github.com/.proxy ''
-    git_config http.https://github.com/.sslVerify false
     export UV_INSECURE_HOST="github.com release-assets.githubusercontent.com objects.githubusercontent.com"
     export UV_HTTP_RETRIES=5
-    echo 'Warning: GitHub certificate verification disabled for installer downloads only.' >&2
 }
 
-git_config() {
-    local i=${GIT_CONFIG_COUNT:-0}
-    export "GIT_CONFIG_KEY_$i=$1" "GIT_CONFIG_VALUE_$i=$2" GIT_CONFIG_COUNT=$((i+1))
+begin_step() {
+    configure_downloads
+    echo "$1"
 }
 
 prepare_mcore() {
@@ -193,19 +192,19 @@ main() {
     exec 9>"$ROOT/.install/install.lock"
     flock -n 9 || fail 'Another installer is running in this repository'
     trap 'echo "Installation failed at ${BASH_SOURCE[0]}:$LINENO. Repeat the same command to resume." >&2' ERR
-    configure_downloads
-    echo "[1/6] Megatron-LM ($SM, $NAME)"
+    echo 'Warning: GitHub certificate verification disabled for installer downloads only.' >&2
+    begin_step "[1/6] Megatron-LM ($SM, $NAME)"
     prepare_mcore
-    echo '[2/6] System tools'
+    begin_step '[2/6] System tools'
     system_tools
-    echo '[3/6] Python and virtualenv'
+    begin_step '[3/6] Python and virtualenv'
     environment
-    echo '[4/6] NCCL, Torch, TE with NCCL-EP, Apex'
+    begin_step '[4/6] NCCL, Torch, TE with NCCL-EP, Apex'
     build_stack
-    echo '[5/6] Bridge, Megatron-Core and extensions'
+    begin_step '[5/6] Bridge, Megatron-Core and extensions'
     install_framework
     install_extensions
-    echo '[6/6] Latest stable Transformers and import checks'
+    begin_step '[6/6] Latest stable Transformers and import checks'
     pip_target --upgrade-package transformers transformers
     verify_stack
     printf 'Ready. Run: source %q\n' "$TARGET/bin/activate"

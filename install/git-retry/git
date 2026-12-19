@@ -27,9 +27,11 @@ operation() {
 
 action=$(operation "$@")
 if [[ -z $action ]]; then exec git "$@"; fi
+source "$wrapper_dir/../network.sh"
 
 # Each invocation owns its counter. Preserve stdout for uv and other callers.
 for attempt in 0 1 2 3 4 5; do
+    reset_download_network
     if git "$@"; then
         exit 0
     else

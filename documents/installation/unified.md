@@ -35,4 +35,6 @@ source .venv/python3.12-torch2.13-nccl2.32.3-engine2.21/bin/activate
 uv run --no-sync python -c 'import megatron.bridge, megatron.core, transformer_engine.pytorch'
 ```
 
-安装进程会清除常用代理环境变量，关闭 GitHub HTTPS 拉取和 uv 访问指定 GitHub 下载主机时的证书校验。这会增加下载内容被替换的风险。仅在可信网络使用。设置不写入全局 Git 配置。uv pip 使用阿里云镜像，uv sync 仍按锁文件访问对应源。
+六个安装阶段开始时都会清除常用代理环境变量，重设 Git 代理和 GitHub 证书校验选项。Git 包装脚本在首次拉取和每次重试前也会执行同样的网络设置，包括独立 Torch 脚本通过它发起的拉取。设置不写入全局 Git 配置。
+
+Git 访问 GitHub 和 uv 访问指定 GitHub 下载主机时会跳过证书校验，增加下载内容被替换的风险。仅在可信网络使用。uv pip 使用阿里云镜像，uv sync 仍按锁文件访问对应源。

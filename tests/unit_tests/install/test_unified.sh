@@ -55,11 +55,19 @@ for ep in deep-ep-v1 deep-ep-v2 hybrid-ep; do
     [[ $NAME == python3.12-torch2.13-nccl2.32.3-engine2.21-deepspeed-"$ep" ]]
 done
 (
-    export HTTPS_PROXY=dummy http_proxy=dummy GIT_CONFIG_GLOBAL=/dev/null
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=test.keep GIT_CONFIG_VALUE_0=yes
     configure_downloads
-    [[ -z ${HTTPS_PROXY:-} && -z ${http_proxy:-} ]]
-    [[ $(git config --get-urlmatch http.sslVerify https://github.com/org/repo) == false ]]
-    git config --get-urlmatch http.proxy https://github.com/org/repo >/dev/null
+    initial_path=$PATH
+    for step in {1..6}; do
+        export HTTPS_PROXY=dummy http_proxy=dummy ALL_PROXY=dummy PIP_PROXY=dummy
+        export GIT_CONFIG_VALUE_1=dummy GIT_CONFIG_VALUE_2=dummy GIT_CONFIG_VALUE_3=true
+        begin_step "$step" >/dev/null
+        [[ -z ${HTTPS_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${PIP_PROXY:-} ]]
+        [[ $PATH == "$initial_path" && $GIT_CONFIG_COUNT == 4 ]]
+        [[ $(git config test.keep) == yes ]]
+        [[ $(git config --get-urlmatch http.sslVerify https://github.com/org/repo) == false ]]
+        [[ -z $GIT_CONFIG_VALUE_1 && -z $GIT_CONFIG_VALUE_2 ]]
+    done
 )
 
 # Check out a tag, then verify that reuse needs no reachable remote.
@@ -133,6 +141,10 @@ echo 'Installer control-flow checks passed'
     mkdir -p "$tmp/bin"
     cat > "$tmp/bin/git" <<'MOCK'
 #!/usr/bin/env bash
+if [[ $1 != status ]]; then
+    [[ -z ${HTTPS_PROXY:-}${http_proxy:-} && $GIT_CONFIG_COUNT == 3 ]] || exit 91
+    [[ -z $GIT_CONFIG_VALUE_0 && -z $GIT_CONFIG_VALUE_1 && $GIT_CONFIG_VALUE_2 == false ]] || exit 92
+fi
 echo "$*" >> "$LOG.calls"
 if (( $(wc -l < "$LOG.calls") <= FAILURES )); then exit "$STATUS"; fi
 echo fetched
@@ -145,6 +157,8 @@ MOCK
     export PATH="$tmp/bin:$PATH" STATUS=128 FAILURES=5
     configure_downloads
     [[ $UV_HTTP_RETRIES == 5 ]]
+    # Simulate a third-party child process replacing the installer's network settings.
+    export HTTPS_PROXY=dummy http_proxy=dummy GIT_CONFIG_COUNT=0
     for action in submodule fetch clone; do
         export LOG=$tmp/$action
         case $action in
