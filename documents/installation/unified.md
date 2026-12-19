@@ -1,0 +1,36 @@
+# Blackwell 与 Hopper 统一安装
+
+在 Linux aarch64 或 x86_64 机器上拉取 Bridge，进入仓库根目录。先准备 Git、flock、驱动和 CUDA Toolkit 13.0 或 13.2。首次运行使用 root 和 apt，默认 CUDA 路径为 `/usr/local/cuda`。本入口面向可使用 apt 的设备，SuperPOD 的 CPU 构建和 Slurm 作业仍见 [H800 指南](installation-hopper-slurm.md)。
+
+```bash
+bash install.sh
+bash install.sh --help
+```
+
+默认按 nvidia-smi 的计算能力识别 GB200（10.0）和 Hopper（9.0），也可显式指定目标。以下命令各自创建一个环境，按需选择一条。
+
+```bash
+bash install.sh --arch hopper --deepspeed
+bash install.sh --arch blackwell --ep hybrid-ep
+bash install.sh --arch blackwell --deepspeed --ep deep-ep-v2
+```
+
+`--ep` 只能指定一次，可选 `hybrid-ep`、`deep-ep-v1` 和 `deep-ep-v2`。默认不安装这些扩展或 DeepSpeed。NCCL-EP 始终通过 TE 2.21.0 的子模块编译。可用 `JOBS=4 bash install.sh` 降低并行度。
+
+## 安装和恢复
+
+1. 只初始化 Megatron-LM，切换至 .gitmodules 声明的 core_v0.19.0_scale_down 分支。已有分支不自动更新。切换后子模块提交可能不同于 Bridge 固定的提交。
+2. 初次运行先更新 apt 索引并安装构建工具。缺少 uv 时使用官方安装器。
+3. 在 .python 安装受管 CPython 3.12.12，以 venv 创建基础环境，再用 virtualenv 创建 .venv 下的目标环境。uv 使用仓库内的 .uv-cache。
+4. NCCL 2.32.3 位于 nccl/。Torch 2.13.0、torchvision 0.28.0、TE 2.21.0 和 Apex 25.09 的源码和构建产物位于 .install/。Blackwell 另装 CUTLASS DSL 4.8.0。两种架构使用独立 checkout，避免同名环境冲突。
+5. 使用冻结的锁文件同步依赖和 editable MCore，再以 editable 方式安装 Bridge。保留已编译的 TE、cuDNN frontend 和 NVRx。按参数安装扩展。DeepEP v2 的安装副本按库文件名识别 NCCL，避免环境名造成误报。
+6. 每次运行最后从阿里云镜像升级 Transformers，随后检查导入、源码路径和 NCCL。最新版本可能超出项目声明上限 5.12.1，导入通过也不能证明训练兼容。启动时用 `uv run --no-sync` 保留定制版本。
+
+中断后用同一命令重跑。脚本复用已有 checkout、有效的 Torch 和已发布的 wheel。未完成的编译可能重新执行。保留原目录，移动目录可能破坏绝对链接路径。安装锁防止同一仓库并发构建。默认环境的激活方式如下，选装时按顺序附加 -deepspeed 和所选 EP 后缀。
+
+```bash
+source .venv/python3.12-torch2.13-nccl2.32.3-engine2.21/bin/activate
+uv run --no-sync python -c 'import megatron.bridge, megatron.core, transformer_engine.pytorch'
+```
+
+安装进程会清除常用代理环境变量，关闭 GitHub HTTPS 拉取和 uv 访问指定 GitHub 下载主机时的证书校验。这会增加下载内容被替换的风险。仅在可信网络使用。设置不写入全局 Git 配置。uv pip 使用阿里云镜像，uv sync 仍按锁文件访问对应源。

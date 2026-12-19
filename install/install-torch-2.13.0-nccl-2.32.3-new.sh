@@ -580,8 +580,24 @@ PY
         "$target_py" -c 'import importlib.metadata as m; print(m.version("nvidia-nvshmem-cu13"))' 2>/dev/null || echo none
     }
     nvshmem_before="$(nvshmem_version)"
-    uv pip uninstall --python "$target_py" torch torchvision nvidia-nccl-cu13 || true  # any may be absent
-    "${uv_install[@]}" --python "$target_py" "$torch_whl"
+    if $skip_torch_build && "$target_py" - "$torch_whl" <<'PY'
+import json
+import sys
+from importlib.metadata import distribution, PackageNotFoundError
+from pathlib import Path
+
+try:
+    url = json.loads(distribution("torch").read_text("direct_url.json") or "{}").get("url")
+except PackageNotFoundError:
+    sys.exit(1)
+sys.exit(0 if url == Path(sys.argv[1]).resolve().as_uri() else 1)
+PY
+    then
+        echo "=== Reusing installed Torch from $torch_whl"
+    else
+        uv pip uninstall --python "$target_py" torch torchvision nvidia-nccl-cu13 || true  # any may be absent
+        "${uv_install[@]}" --python "$target_py" "$torch_whl"
+    fi
     nvshmem_after="$(nvshmem_version)"
     if [[ "$nvshmem_before" != none && "$nvshmem_before" != "$nvshmem_after" ]]; then
         note "nvidia-nvshmem-cu13 ${nvshmem_before} -> ${nvshmem_after} (torch pins it); reinstall ${nvshmem_before} if DeepEP needs it"

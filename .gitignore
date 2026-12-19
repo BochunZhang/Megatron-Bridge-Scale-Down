@@ -196,3 +196,8 @@ slurm*.out
 
 # Local NCCL source trees (install/install-nccl-2.32.3.sh)
 /nccl/
+
+# Unified GPU installer
+/.install/
+/.python/
+/.uv-cache/
