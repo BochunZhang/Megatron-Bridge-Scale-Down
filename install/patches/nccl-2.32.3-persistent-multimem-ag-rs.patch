@@ -540,18 +540,24 @@ index 337aca50..83802bf9 100644
                                                    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream,
                                                    const ncclCollConfig_t* config) {
 diff --git a/src/dev_runtime.cc b/src/dev_runtime.cc
-index 2bad06e7..deea31d5 100644
+index 2bad06e7..a7a0b052 100644
 --- a/src/dev_runtime.cc
 +++ b/src/dev_runtime.cc
-@@ -34,6 +34,7 @@ NCCL_PARAM(EnableVersionCheck, "ENABLE_VERSION_CHECK", 1);
+@@ -34,6 +34,13 @@ NCCL_PARAM(EnableVersionCheck, "ENABLE_VERSION_CHECK", 1);
  NCCL_PARAM(ElasticBufferRegister, "ELASTIC_BUFFER_REGISTER", 1);
  NCCL_PARAM(SymReuseSysmemHandles, "SYM_REUSE_SYSMEM_HANDLES", 0);
  NCCL_PARAM(DevApiJit, "DEV_API_JIT", 0);
-+NCCL_PARAM(CeMcSelfImport, "CE_MC_SELF_IMPORT", 0);
++NCCL_PARAM(CeMcSelfImport, "CE_MC_SELF_IMPORT", -1);
++
++// FABRIC defaults to self-import. Preserve the stock POSIX path unless explicitly requested.
++bool ncclCeMcSelfImportEnabled() {
++  int64_t policy = ncclParamCeMcSelfImport();
++  return policy == 1 || (policy == -1 && ncclCuMemHandleType == CU_MEM_HANDLE_TYPE_FABRIC);
++}
  
  extern struct ncclDevCommCompat ncclDevCommCompat_v22902, ncclDevCommCompat_v22907, ncclDevCommCompat_v23000,
    ncclDevCommCompat_v23100;
-@@ -491,6 +492,7 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+@@ -491,6 +498,7 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
      } else {
  #if CUDART_VERSION >= 12010
        CUmemGenericAllocationHandle mcHandle = 0;
@@ -559,12 +565,12 @@ index 2bad06e7..deea31d5 100644
        CUdeviceptr mcAddr = 0;
        CUmulticastObjectProp mcProp = {};
        char shareableHandle[NVLS_HANDLE_SIZE] = {};
-@@ -499,23 +501,44 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+@@ -499,23 +507,44 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
        mcProp.handleTypes = ncclCuMemHandleType;
        mcProp.flags = 0;
        mcProp.size = devr->bigSize;
 +      // All ranks must agree on this opt-in because it adds a bootstrap exchange.
-+      const bool selfImport = ncclParamCeMcSelfImport() == 1;
++      const bool selfImport = ncclCeMcSelfImportEnabled();
        if (team.rank == 0) {
 -        NCCLCHECKGOTO(ncclMcCreate(comm, &mcProp, team.rank, team.nRanks, &mcHandle, shareableHandle), ret, fail);
 -        NCCLCHECKGOTO(bootstrapIntraNodeBroadcast(comm->bootstrap, t->worldRankList, team.rank, team.nRanks, 0,
@@ -616,7 +622,7 @@ index 2bad06e7..deea31d5 100644
        CUCHECKGOTO(cuMemMap(mcAddr, devr->bigSize, 0, mcHandle, 0), ret, fail_mcHandle_mcAddr);
        {
          CUmemAccessDesc accessDesc = {};
-@@ -531,6 +554,12 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+@@ -531,6 +560,12 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
        for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
          NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mcHandle_mcAddr_unmap_mems);
        }
@@ -629,7 +635,7 @@ index 2bad06e7..deea31d5 100644
        if (needBarrier != nullptr) *needBarrier = true;
  
        if (false) {
-@@ -539,6 +568,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+@@ -539,6 +574,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
          for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
            symUnbindTeamMemory(comm, t, mem);
          }
@@ -638,7 +644,7 @@ index 2bad06e7..deea31d5 100644
        fail_mcHandle_mcAddr_unmap:
          CUCHECKIGNORE(cuMemUnmap(mcAddr, devr->bigSize));
          goto fail_mcHandle_mcAddr; // silence unused label warning
-@@ -546,7 +577,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
+@@ -546,7 +583,8 @@ ncclResult_t symTeamObtain(struct ncclComm* comm, struct ncclTeam team, bool mul
          CUCHECKIGNORE(cuMemAddressFree(mcAddr, devr->bigSize));
          goto fail_mcHandle; // silence unused label warning
        fail_mcHandle:
@@ -1316,7 +1322,7 @@ index 091805e4..3d36aa9d 100644
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b..8643ae7b 100644
+index 1392971b..0af08e27 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1340,7 +1346,7 @@ index 1392971b..8643ae7b 100644
  NCCL_PARAM(P2pPerChannelRegNetBw, "P2P_PER_CHANNEL_REG_NET_BW", /*GB/s*/ -1); // -1 = full network bw
  
  // NCCL params accessed in per-call config values resolving.
-+int64_t ncclParamCeMcSelfImport();
++bool ncclCeMcSelfImportEnabled();
  int64_t ncclParamMinCTAs();
  int64_t ncclParamMaxCTAs();
  int64_t ncclParamNvlsChannels();
@@ -1704,7 +1710,7 @@ index 1392971b..8643ae7b 100644
        bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
        info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
 +      if (info->ceMcBytes && (!ceAvailable || !comm->symkState.hasLsaMultimem ||
-+          !(info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) || ncclParamCeMcSelfImport() != 1)) {
++          !(info->collConfig.CTAPolicy & NCCL_CTA_POLICY_ZERO) || !ncclCeMcSelfImportEnabled())) {
 +        WARN("CE multicast AG requires ZERO policy, a registered NVLS team and self-import");
 +        return ncclInvalidUsage;
 +      }
@@ -1814,7 +1820,7 @@ index 00000000..a3c78611
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options);
 +bool ncclMultimemHasFp8();
 diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
-index 12cb0491..d6836e15 100644
+index 12cb0491..c634f6d7 100644
 --- a/src/include/nccl_device/host.h
 +++ b/src/include/nccl_device/host.h
 @@ -152,6 +152,86 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
@@ -1850,7 +1856,7 @@ index 12cb0491..d6836e15 100644
 +  uint32_t qos; // 0 or 1, uses ncclMultimemQosAddress
 +} ncclMultimemPlanTask_t;
 +// Capture-only alternative for tensors whose addresses are determined during capture.
-+// Single LSA team, registered buffers. Set NCCL_CE_MC_SELF_IMPORT=1 before comm init.
++// Single LSA team, registered buffers. FABRIC self-imports by default. POSIX needs NCCL_CE_MC_SELF_IMPORT=1.
 +// granularity is in bytes, zero means one copy per rank.
 +NCCL_EXTERN_C ncclResult_t ncclMultimemCeAllGather(const void* src, void* dst, size_t bytes,
 +    size_t granularity, ncclComm_t comm, cudaStream_t stream);

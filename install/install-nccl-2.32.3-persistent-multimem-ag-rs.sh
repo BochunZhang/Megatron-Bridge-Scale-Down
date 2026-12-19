@@ -42,7 +42,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
-  --ce-proxy-dir DIR      Also build the single-node rank-zero FSDP CE companion
+  --ce-proxy-dir DIR      CE companion output (sm_90 default: BUILD/ce-proxy)
   --patch-only            Validate the source pin and apply the patch without CUDA
   --check-only            Verify a previously built checkout, no patch or library rebuild
   --host-test             Compile the example and test API symbols without a GPU
@@ -176,6 +176,7 @@ for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persis
     echo "$kernel $info"
 done
 echo "Library: $lib"
+if [[ "$mode" == build && "$arch" == sm_90 && -z "$proxy_dir" ]]; then proxy_dir="$build_dir/ce-proxy"; fi
 if [[ -n $proxy_dir ]]; then
     CUDA_HOME="$cuda_home" NCCL_PREFIX="$build_dir" bash "$script_dir/build-persistent-ce-proxy.sh" "$proxy_dir"
 fi

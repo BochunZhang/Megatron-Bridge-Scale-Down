@@ -5,18 +5,16 @@
 #include "multicast_ipc.h"
 #include <nccl.h>
 #include <spawn.h>
-#include <fcntl.h>
 #include <sys/prctl.h>
 #include <signal.h>
 #include <map>
 
 extern "C" ncclResult_t ncclMultimemCeAllGather(const void*, void*, size_t, size_t, ncclComm_t, cudaStream_t);
-extern "C" ncclResult_t ncclMultimemSetImportedFd(ncclComm_t, void*, int);
 #define NCCL(call) do { auto rc = (call); if (rc != ncclSuccess) { \
     std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #call, ncclGetErrorString(rc)); std::abort(); } } while (0)
 
 namespace {
-enum Op { Init, Map, Gather, Begin, End, Replay, Close };
+enum Op { Init, MapInput, Allocate, Gather, Begin, End, Replay, Close };
 struct Message {
     Op op;
     uintptr_t src = 0, dst = 0;
@@ -30,12 +28,16 @@ template<class T> T receiveValue(int sock) {
     REQUIRE(recv(sock, &value, sizeof(value), MSG_WAITALL) == sizeof(value));
     return value;
 }
+// Source: training-owned VMM allocation, read by P0, never
+// registered in B. Destination: allocated and registered by its B participant.
+// T0 maps P0's FD into its own VA and gives Megatron a non-owning tensor view.
 struct Segment {
-    uintptr_t key;
+    uintptr_t key;  // training VA
     size_t bytes;
-    CUdeviceptr ptr;
+    CUdeviceptr ptr;  // local VA
     Handle handle;
     ncclWindow_t window;
+    bool output;
 };
 struct Session {
     int n, rank, socket = -1;
@@ -45,19 +47,22 @@ struct Session {
     cudaStream_t stream = nullptr;
     std::vector<Segment> segments;
 
-    Segment* lookup(uintptr_t key, size_t length) {
+    Segment* lookup(uintptr_t key, size_t length, bool output) {
         for (auto& s : segments)
-            if (key >= s.key && length <= s.bytes && key - s.key <= s.bytes - length) return &s;
+            if (s.output == output && key >= s.key && length <= s.bytes && key - s.key <= s.bytes - length)
+                return &s;
         return nullptr;
     }
-    void registerSegment(Segment s) {
-        if (comm) NCCL(ncclCommWindowRegister(comm, (void*)s.ptr, s.bytes, &s.window, NCCL_WIN_COLL_SYMMETRIC));
-        segments.push_back(s);
+    Segment makeOutput(size_t bytes) {
+        void* ptr;
+        NCCL(ncclMemAlloc(&ptr, bytes));
+        ncclWindow_t window = nullptr;
+        NCCL(ncclCommWindowRegister(comm, ptr, bytes, &window, NCCL_WIN_COLL_SYMMETRIC));
+        REQUIRE(window != nullptr);
+        return {(uintptr_t)ptr, bytes, (CUdeviceptr)ptr, 0, window, true};
     }
-    // Discover stable preallocated VMM segments in collective first-use order.
-    // No export, mapping or window registration inside graph capture.
-    void ensure(uintptr_t key, size_t length, bool capturing) {
-        if (lookup(key, length)) return;
+    void ensureInput(uintptr_t key, size_t length, bool capturing) {
+        if (rank || lookup(key, length, false)) return;
         REQUIRE(!capturing);
         CUdeviceptr base;
         size_t bytes;
@@ -65,24 +70,26 @@ struct Session {
         REQUIRE(key >= base && length <= bytes && key - base <= bytes - length);
         Handle handle;
         CUDA(cuMemRetainAllocationHandle(&handle, (void*)base));
-        if (!rank) {
-            int fd;
-            CUDA(cuMemExportToShareableHandle(&fd, handle, fdType, 0));
-            sendValue(socket, Message{Map, base, 0, bytes});
-            passFd(socket, fd);
-            close(fd);
-        }
-        registerSegment({base, bytes, base, handle, nullptr});
+        int fd;
+        CUDA(cuMemExportToShareableHandle(&fd, handle, fdType, 0));
+        sendValue(socket, Message{MapInput, base, 0, bytes});
+        passFd(socket, fd);
+        close(fd);
+        segments.push_back({base, bytes, base, handle, nullptr, false});
     }
-    void release(bool mapped) {
+    void release() {
         for (auto& s : segments) {
-            if (s.window) NCCL(ncclCommWindowDeregister(comm, s.window));
-            if (mapped) {
-                NCCL(ncclMultimemSetImportedFd(comm, (void*)s.ptr, -1));
-                CUDA(cuMemUnmap(s.ptr, s.bytes));
-                CUDA(cuMemAddressFree(s.ptr, s.bytes));
+            if (s.window) {
+                NCCL(ncclCommWindowDeregister(comm, s.window));
+                NCCL(ncclMemFree((void*)s.ptr));
+            } else {
+                // T0 imports outputs, P0 imports inputs. T0 only retains the original input.
+                if (s.output || comm) {
+                    CUDA(cuMemUnmap(s.ptr, s.bytes));
+                    CUDA(cuMemAddressFree(s.ptr, s.bytes));
+                }
+                CUDA(cuMemRelease(s.handle));
             }
-            CUDA(cuMemRelease(s.handle));
         }
         if (comm) NCCL(ncclCommDestroy(comm));
     }
@@ -107,12 +114,8 @@ void consume(cudaStream_t stream, CUdeviceptr addr) {
     ops[1].writeValue.value = 0;
     CUDA(cuStreamBatchMemOp(stream, 2, ops, 0));
 }
-Handle importFd(int socket, int* owner = nullptr) {
+Handle importFd(int socket) {
     int fd = passFd(socket);
-    if (owner) {
-        *owner = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-        REQUIRE(*owner >= 0);
-    }
     Handle handle;
     CUDA(cuMemImportFromShareableHandle(&handle, reinterpret_cast<void*>(uintptr_t(fd)), fdType));
     close(fd);
@@ -139,15 +142,26 @@ int main() {
     while (true) {
         auto m = receiveValue<Message>(0);
         if (m.op == Close) break;
-        if (m.op == Map) {
-            int owner;
-            Handle h = importFd(0, &owner);
-            auto ptr = mapBuffer(h, m.bytes, 1);
-            // Publish before registration: peers request this FD inside registration.
-            NCCL(ncclMultimemSetImportedFd(s.comm, (void*)ptr, owner));
-            close(owner);
-            s.registerSegment({m.src, m.bytes, ptr, h, nullptr});
-            std::fprintf(stderr, "CE_PROXY registered segment=%zu bytes=%zu\n", s.segments.size(), m.bytes);
+        if (m.op == MapInput) {
+            Handle h = importFd(0);
+            s.segments.push_back({m.src, m.bytes, mapBuffer(h, m.bytes, 1), h, nullptr, false});
+        } else if (m.op == Allocate) {
+            auto output = s.makeOutput(m.bytes);
+            CUdeviceptr base;
+            size_t mapped;
+            CUDA(cuMemGetAddressRange(&base, &mapped, output.ptr));
+            REQUIRE(base == output.ptr && mapped >= output.bytes);
+            Handle h;
+            CUDA(cuMemRetainAllocationHandle(&h, (void*)base));
+            int fd;
+            CUDA(cuMemExportToShareableHandle(&fd, h, fdType, 0));
+            sendValue(0, mapped);
+            passFd(0, fd);
+            close(fd);
+            CUDA(cuMemRelease(h));
+            output.key = receiveValue<uintptr_t>(0);
+            s.segments.push_back(output);
+            std::fprintf(stderr, "CE_PROXY owned output bytes=%zu mapped=%zu\n", output.bytes, mapped);
         } else if (m.op == Begin) {
             CUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal));
         } else if (m.op == End) {
@@ -164,8 +178,8 @@ int main() {
             CUDA(cudaGraphLaunch(graphs.at(m.src), s.stream));
         } else {
             REQUIRE(m.op == Gather);
-            auto src = s.lookup(m.src, m.bytes);
-            auto dst = s.lookup(m.dst, m.bytes * s.n);
+            auto src = s.lookup(m.src, m.bytes, false);
+            auto dst = s.lookup(m.dst, m.bytes * s.n, true);
             REQUIRE(src && dst);
             consume(s.stream, s.flags);
             NCCL(ncclMultimemCeAllGather((void*)(src->ptr + (m.src - src->key)),
@@ -176,7 +190,7 @@ int main() {
     CUDA(cudaStreamSynchronize(s.stream));
     for (auto& g : graphs) CUDA(cudaGraphExecDestroy(g.second));
     CUDA(cudaStreamDestroy(s.stream));
-    s.release(true);
+    s.release();
     CUDA(cuMemUnmap(s.flags, controlBytes));
     CUDA(cuMemAddressFree(s.flags, controlBytes));
     CUDA(cuMemRelease(control));
@@ -230,12 +244,30 @@ extern "C" void* ncclCeProxyCreate(int n, int rank, const ncclUniqueId* id, cons
     return s;
 }
 
+// Collective on B during warm-up. The returned address is valid for the session lifetime.
+extern "C" void* ncclCeProxyAllocate(Session* s, size_t bytes) {
+    REQUIRE(bytes > 0);
+    if (s->rank) {
+        auto output = s->makeOutput(bytes);
+        s->segments.push_back(output);
+        return (void*)output.ptr;
+    }
+    sendValue(s->socket, Message{Allocate, 0, 0, bytes});
+    auto mapped = receiveValue<size_t>(s->socket);
+    REQUIRE(mapped >= bytes);
+    Handle h = importFd(s->socket);
+    auto ptr = mapBuffer(h, mapped, 0);
+    s->segments.push_back({ptr, mapped, ptr, h, nullptr, true});
+    sendValue(s->socket, (uintptr_t)ptr);
+    return (void*)ptr;
+}
+
 extern "C" void ncclCeProxyGather(Session* s, uintptr_t src, uintptr_t dst, size_t bytes, size_t chunk,
                                   cudaStream_t stream, bool capturing) {
     REQUIRE(!s->stream || s->stream == stream);
     s->stream = stream;
-    s->ensure(src, bytes, capturing);
-    s->ensure(dst, bytes * s->n, capturing);
+    REQUIRE(s->lookup(dst, bytes * s->n, true));
+    s->ensureInput(src, bytes, capturing);
     if (s->rank) {
         NCCL(ncclMultimemCeAllGather((void*)src, (void*)dst, bytes, chunk, s->comm, stream));
     } else {
@@ -259,7 +291,7 @@ extern "C" void ncclCeProxyDestroy(Session* s) {
         REQUIRE(waitpid(s->child, &status, 0) == s->child && WIFEXITED(status) && !WEXITSTATUS(status));
         NCCL(ncclMemFree((void*)s->flags));
     }
-    s->release(false);
+    s->release();
     delete s;
 }
 #endif
