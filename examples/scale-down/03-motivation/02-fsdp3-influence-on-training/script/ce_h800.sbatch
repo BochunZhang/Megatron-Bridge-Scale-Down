@@ -79,23 +79,23 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
     export NCCL_SYM_CTAS=$((16 / dp)) NCCL_CE_MC_SELF_IMPORT=1
     export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING
     modes=(whole chunk32)
-    if [[ $2 == profile-proxy ]]; then
+    if [[ $2 == profile-proxy || $2 == profile-fair ]]; then
         sha256sum -c "$job/proxy.sha256"
         cp "$job/proxy.sha256" "$out/"
         modes=(whole chunk32 direct-whole direct-chunk32)
     fi
     if [[ $2 == profile-fair ]]; then
         export CE_PROFILE_MICROBATCHES=2
-        modes=(direct-serial-whole direct-parallel-whole direct-serial-small direct-parallel-small)
+        modes=(serial-whole parallel-whole serial-small parallel-small)
         echo "microbatches=$CE_PROFILE_MICROBATCHES chunk=${CE_CHUNK:-32KiB}" | tee "$out/settings.txt"
     fi
     for mode in "${modes[@]}"; do
-        export FSDP3_DIRECT_CE_OVERLAP=0
-        if [[ $mode == *-parallel-* ]]; then export FSDP3_DIRECT_CE_OVERLAP=1; fi
+        export FSDP3_CE_STREAM_OVERLAP=0
+        if [[ $mode == parallel-* ]]; then export FSDP3_CE_STREAM_OVERLAP=1; fi
         unset FSDP3_CE_PROXY_DIR
         export FSDP3_CE_BACKEND=auto
         if [[ $mode == direct-* ]]; then export FSDP3_CE_BACKEND=direct; fi
-        if [[ $2 == profile-proxy && $mode != direct-* ]]; then
+        if [[ ( $2 == profile-proxy || $2 == profile-fair ) && $mode != direct-* ]]; then
             export FSDP3_CE_PROXY_DIR="$job/proxy"
         fi
         flags=(--fsdp3-enable-copy-engine-multimem-allgather)
@@ -114,12 +114,12 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
             --output-dir "$out/$mode" "${flags[@]}" || rc=$?
         sha256sum -c "$job/extensions.sha256"
         sha256sum -c "$job/sdk.sha256"
-        if [[ $2 == profile-proxy ]]; then sha256sum -c "$job/proxy.sha256"; fi
+        if [[ $2 == profile-proxy || $2 == profile-fair ]]; then sha256sum -c "$job/proxy.sha256"; fi
         (( rc == 0 )) || exit "$rc"
         train_logs=("$out/$mode/"*/node0/train.log)
         [[ ${#train_logs[@]} == 1 ]]
         grep -Eq 'iteration +10/ +10 .*number of skipped iterations: +0 .*number of nan iterations: +0' "${train_logs[0]}"
-        if [[ $2 == profile-proxy && $mode != direct-* ]]; then
+        if [[ ( $2 == profile-proxy || $2 == profile-fair ) && $mode != direct-* ]]; then
             grep -F 'CE_PROXY owned output' "${train_logs[0]}"
             grep -F 'CE_PROXY graph=' "${train_logs[0]}"
         elif [[ $mode == direct-* ]] && grep -q CE_PROXY "${train_logs[0]}"; then
