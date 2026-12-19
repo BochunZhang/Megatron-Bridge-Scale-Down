@@ -1925,6 +1925,85 @@ index 4a88a751..8637b281 100644
    comm->compCap = ncclCudaCompCap();
  
    if (parent == NULL || !parent->shareResources) {
+diff --git a/src/proxy.cc b/src/proxy.cc
+index e9fbca88..f4e1412b 100644
+--- a/src/proxy.cc
++++ b/src/proxy.cc
+@@ -20,6 +20,11 @@
+
+ #include <algorithm>
+ #include <mutex>
++#if !defined(NCCL_OS_WINDOWS)
++#include <fcntl.h>
++#include <map>
++#include <unistd.h>
++#endif
+ #include <chrono>
+ #include <cinttypes>
+ #include <thread>
+@@ -1597,6 +1602,39 @@ exit:
+ #endif
+ }
+
++#if !defined(NCCL_OS_WINDOWS) && CUDART_VERSION >= 11030
++// Only explicitly registered, imported VMM segments may use this path. The
++// original owner exported the FD; CUDA cannot export the imported handle again.
++namespace {
++std::mutex importedFdLock;
++using ImportedKey = std::pair<ncclProxyState*, uint64_t>;
++std::map<ImportedKey, int> importedFds;
++}
++
++NCCL_API(ncclResult_t, ncclMultimemSetImportedFd, ncclComm_t, void*, int);
++ncclResult_t ncclMultimemSetImportedFd(ncclComm_t comm, void* base, int fd) {
++  if (!comm || !comm->proxyState || !base || fd < -1) return ncclInvalidArgument;
++  CUmemGenericAllocationHandle handle;
++  CUCHECK(cuMemRetainAllocationHandle(&handle, base));
++  ImportedKey key{comm->proxyState, (uint64_t)handle};
++  CUCHECK(cuMemRelease(handle)); // the caller holds the mapping until removal
++  std::lock_guard<std::mutex> lock(importedFdLock);
++  auto it = importedFds.find(key);
++  if (fd == -1) {
++    if (it == importedFds.end()) return ncclInvalidUsage;
++    int retained = it->second;
++    importedFds.erase(it);
++    SYSCHECK(close(retained), "close");
++  } else {
++    if (it != importedFds.end()) return ncclInvalidUsage;
++    int retained = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++    if (retained < 0) return ncclSystemError;
++    importedFds.emplace(key, retained);
++  }
++  return ncclSuccess;
++}
++#endif
++
+ // cuMem API support
+ static ncclResult_t proxyGetFd(struct ncclProxyState* proxyState, int rank, void* opId, uint64_t handle) {
+ #if CUDART_VERSION >= 11030
+@@ -1609,7 +1647,21 @@ static ncclResult_t proxyGetFd(struct ncclProxyState* proxyState, int rank, void
+   CUmemAllocationHandleType type = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+   ncclIpcFd fd = NCCL_INVALID_IPC_FD;
+
+-  CUCHECK(cuMemExportToShareableHandle(&fd, handle, type, 0));
++#if !defined(NCCL_OS_WINDOWS)
++  {
++    std::lock_guard<std::mutex> lock(importedFdLock);
++    auto it = importedFds.find({proxyState, handle});
++    if (it != importedFds.end()) {
++      // The UDS sender closes its descriptor after every request.
++      fd = fcntl(it->second, F_DUPFD_CLOEXEC, 0);
++      if (fd < 0) return ncclSystemError;
++      INFO(NCCL_INIT, "CE proxy forwarded owner FD to peer %d", rank);
++    }
++  }
++#endif
++  if (fd == NCCL_INVALID_IPC_FD) {
++    CUCHECK(cuMemExportToShareableHandle(&fd, handle, type, 0));
++  }
+   // Send back the converted fd using UDS
+   NCCLCHECKGOTO(ncclIpcSocketInit(&ipcSock, proxyState->tpRank, hash ^ 1, proxyState->abortFlag), ret, error);
+   NCCLCHECKGOTO(ncclIpcSocketSendFd(&ipcSock, fd, rank, hash), ret, error);
 diff --git a/src/transport/multicast.cc b/src/transport/multicast.cc
 index 86762f9c..5aaa13a3 100644
 --- a/src/transport/multicast.cc

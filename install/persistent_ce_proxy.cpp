@@ -5,11 +5,13 @@
 #include "multicast_ipc.h"
 #include <nccl.h>
 #include <spawn.h>
+#include <fcntl.h>
 #include <sys/prctl.h>
 #include <signal.h>
 #include <map>
 
 extern "C" ncclResult_t ncclMultimemCeAllGather(const void*, void*, size_t, size_t, ncclComm_t, cudaStream_t);
+extern "C" ncclResult_t ncclMultimemSetImportedFd(ncclComm_t, void*, int);
 #define NCCL(call) do { auto rc = (call); if (rc != ncclSuccess) { \
     std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #call, ncclGetErrorString(rc)); std::abort(); } } while (0)
 
@@ -76,6 +78,7 @@ struct Session {
         for (auto& s : segments) {
             if (s.window) NCCL(ncclCommWindowDeregister(comm, s.window));
             if (mapped) {
+                NCCL(ncclMultimemSetImportedFd(comm, (void*)s.ptr, -1));
                 CUDA(cuMemUnmap(s.ptr, s.bytes));
                 CUDA(cuMemAddressFree(s.ptr, s.bytes));
             }
@@ -104,8 +107,12 @@ void consume(cudaStream_t stream, CUdeviceptr addr) {
     ops[1].writeValue.value = 0;
     CUDA(cuStreamBatchMemOp(stream, 2, ops, 0));
 }
-Handle importFd(int socket) {
+Handle importFd(int socket, int* owner = nullptr) {
     int fd = passFd(socket);
+    if (owner) {
+        *owner = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        REQUIRE(*owner >= 0);
+    }
     Handle handle;
     CUDA(cuMemImportFromShareableHandle(&handle, reinterpret_cast<void*>(uintptr_t(fd)), fdType));
     close(fd);
@@ -133,8 +140,14 @@ int main() {
         auto m = receiveValue<Message>(0);
         if (m.op == Close) break;
         if (m.op == Map) {
-            Handle h = importFd(0);
-            s.registerSegment({m.src, m.bytes, mapBuffer(h, m.bytes, 1), h, nullptr});
+            int owner;
+            Handle h = importFd(0, &owner);
+            auto ptr = mapBuffer(h, m.bytes, 1);
+            // Publish before registration: peers request this FD inside registration.
+            NCCL(ncclMultimemSetImportedFd(s.comm, (void*)ptr, owner));
+            close(owner);
+            s.registerSegment({m.src, m.bytes, ptr, h, nullptr});
+            std::fprintf(stderr, "CE_PROXY registered segment=%zu bytes=%zu\n", s.segments.size(), m.bytes);
         } else if (m.op == Begin) {
             CUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal));
         } else if (m.op == End) {
