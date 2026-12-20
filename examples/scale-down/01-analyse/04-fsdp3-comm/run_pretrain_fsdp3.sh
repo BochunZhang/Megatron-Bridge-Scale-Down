@@ -23,6 +23,7 @@ PROFILE="${PROFILE:-none}"
 NSYS_BIN="${NSYS_BIN:-nsys}"
 METRIC_FREQUENCY=""
 NSYS_REPORT_ONLY=false
+NSYS_BASENAME=""
 NSYS_POSTPROCESS=""
 TENSOR_PARALLEL="1"
 CONTEXT_PARALLEL="1"
@@ -204,6 +205,7 @@ Options:
                                  into one report. pytorch exports per-rank Chrome traces
                                  under each node's torch_profile directory.
   --nsys                         Alias for --profile nsys
+  --nsys-name NAME               Report basename without .nsys-rep (letters, digits, _ and -)
   --nsys-report-only             Skip the SM Active export
   --postprocess                  Enable NVLink and multimem exports for Qwen-Image (off by default)
   NSYS_BIN                       Nsight Systems executable (default: nsys on PATH)
@@ -324,6 +326,11 @@ while [[ $# -gt 0 ]]; do
         --master-port) need_value "$@"; MASTER_PORT="$2"; shift 2;;
         --profile) need_value "$@"; PROFILE="$2"; shift 2;;
         --nsys) PROFILE=nsys; shift;;
+        --nsys-name)
+            need_value "$@"
+            [[ $2 =~ ^[a-zA-Z0-9_-]{1,210}$ ]] || { echo "Invalid --nsys-name" >&2; exit 2; }
+            NSYS_BASENAME=$2
+            shift 2 ;;
         --nsys-report-only) NSYS_REPORT_ONLY=true; shift;;
         --postprocess) NSYS_POSTPROCESS=true; shift;;
         --metric|--metric=*)
@@ -728,6 +735,7 @@ NSYS_NAME="${MODEL_TAG}-${DP_TAG}${OVERLAP_TAG}${DTYPE_TAG}${ATTN_TAG}-experts_$
 if [[ "${LABEL_DTYPE_AND_DP}" == true ]]; then
     NSYS_NAME+="-dp_${DATA_PARALLEL}"
 fi
+NSYS_NAME=${NSYS_BASENAME:-$NSYS_NAME}
 NSYS_REPORT="${RESULT_DIR}/${NSYS_NAME}.nsys-rep"
 EXPORT_NVLINK=false
 TRACE_MULTIMEM=false

@@ -1,0 +1,75 @@
+# Qwen3.5-27B 八层 FSDP3 通信实验
+
+在本目录执行。按仓库 [安装文档](../../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md) 准备匹配 GPU 架构的 persistent NCCL 和 Megatron-LM。需要 nsys 和 GPU metrics 权限。整个 DP 组须处于支持 multimem 的同一个 NVLink/LSA 域。
+
+## 启动
+
+`--gpu` 为全局 GPU 数，`--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
+
+单节点按可见 GPU 数选择一条执行。
+
+```bash
+bash run_h20.sh --gpu 4 --cta 1
+bash run_h20.sh --gpu 8 --cta 2
+bash run_gb200.sh --gpu 4 --cta 1
+```
+
+GB200 每节点 4 卡时，8/16/32 卡分别用 2/4/8 节点。各节点设置相同的 MASTER_ADDR（节点 0 的可达地址），NODE_RANK 从 0 开始且每节点不同。必要时指定可跨节点通信的 GLOO_SOCKET_IFNAME。每轮使用新的共享结果目录。
+
+```bash
+dp=16
+export NNODES=$((dp / 4))
+bash run_gb200.sh --gpu "$dp" --cta 1
+```
+
+## 固定实验
+
+默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32 卡支持 1 CTA。
+
+固定 8 层 full attention、BF16 训练与梯度通信、CUDA Graph、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
+
+| Case | 调度 | AG cycles | RS cycles |
+| --- | --- | ---: | ---: |
+| 1 | serial | 0 | 0 |
+| 2 | overlap | 0 | 0 |
+| 3 | overlap + AG pause | A | 0 |
+| 4 | serial + AG/RS pause | A | R |
+| 5 | overlap + AG/RS pause | A | R |
+
+以整个 FSDP 通信组的 GPU 数为准，当前等于 `--gpu`。更改 CTA 数保持周期不变。
+
+| GPU | A | R |
+| --- | ---: | ---: |
+| 4 | 3328 | 1664 |
+| 8 | 6144 | 3072 |
+| 16 | 3072 | 1536 |
+| 32 | 7168 | 3584 |
+
+4/8 卡参考以往 H800 单 CTA 参数，16/32 卡参考 [GB200 微基准](../../../../gb200/nvls-collective-gemm-background/README.md)。16 卡历史配置是 1+2 CTA，本实验为 1+1。RS 暂取 AG 的一半，作为首轮实验起点。
+
+在 V4 persistent 主循环里，AG 每个 warp 每发完一组 8 次 STMC store、RS 每完成 8 次 LDMC load，分别通过 clock64 忙等指定周期。0 关闭该方向的等待。周期随 SM 时钟换算，不能将其当成整个 collective 的固定延时。
+
+## 自定义扫描
+
+```bash
+bash run_gb200.sh --gpu 16 --cta 1 \
+    --ag-pause-cycles 1024,3072,5120 \
+    --both-pause-cycles 3072:512,3072:1536,5120:1536 \
+    --results-root "$PWD/../../../../../results/qwen27b/GB200/trial02"
+```
+
+双向列表逐对指定 AG:RS。提供任一列表即替换全部预设扫描，省略的列表或 none 表示跳过该类，保留两组基线。可用 0:512 加入仅 RS 暂停的对照。重复组合会在训练前报错。自定义列表不能与单个固定 case 混用。旧位置参数入口保留 Slurm 单点行为和 AG_PAUSE_CYCLES、RS_PAUSE_CYCLES 环境变量。固定组请使用具名参数并清除 FSDP3_SERIAL_ONLY。
+
+## 日志与比较
+
+默认在仓库根目录下生成 `results/qwen27b/<设备>/<时间戳>/dp<卡数>-cta<数量>/<编号和模式>-ag<A>-rs<R>/<训练参数>/node<N>/`。多节点实跑由节点 0 同步时间戳，各节点应挂载同一共享结果目录。预览使用本地时钟。可用 `--results-root` 或 RESULTS_ROOT 替换到时间戳为止的路径，每轮指定新目录。
+
+各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步并导出 nvlink-intervals.csv。启动前打印日志和报告路径。默认报告名示例：
+
+```text
+qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-20261220-203456.nsys-rep
+```
+
+1. 对比 2 和 3 的通信共同完成时间与计算等待时间，观察限制 AG 能否缩短通信。
+2. 对比 3 和 5，在 AG 周期相同时观察增加 RS pause 的影响。对比 4 和 5，在两方向周期相同时观察 overlap 收益。结合 1 和 4 判断串行限速的代价。
+3. 比较同期计算 kernel、通信暴露时间和稳定训练步耗时。混合 persistent kernel 总时长无法直接拆成独立 AG、RS 时长。验证 HBM 争用还需另采 DRAM 读写吞吐。

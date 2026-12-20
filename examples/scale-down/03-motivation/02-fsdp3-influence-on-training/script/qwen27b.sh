@@ -1,25 +1,109 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Use the H800 pause measurements as starting points on other GPUs.
 set -euo pipefail
 device=${1:?Expected H20, H800 or GB200}
 shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-case "${1-}/${2-}" in
-    4/1) pause=3328 ;;
-    4/2) pause=7168 ;;
-    4/4) pause=15616 ;;
-    8/1) pause=6144 ;;
-    8/2) pause=14336 ;;
-    *) echo "Expected GPU/CTA pair 4/1, 4/2, 4/4, 8/1 or 8/2" >&2; exit 2 ;;
+usage() {
+    cat <<HELP
+Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [options]
+  --gpu N                    Total GPUs (4, 8; GB200 also 16, 32)
+  --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2)
+  --case all|1|2|3|4|5       Fixed cases (default all)
+  --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
+  --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
+  --results-root DIR         Override results/qwen27b/<device>/<timestamp>
+  --dry-run                  Print commands and log paths without training
+1 serial, 2 overlap, 3 overlap + AG pause, 4 serial + AG/RS pause,
+5 overlap + AG/RS pause. Custom lists run baselines and the specified overlap sweep.
+Multi-node: set NNODES, NODE_RANK, MASTER_ADDR.
+HELP
+}
+fail() { echo "$*" >&2; exit 2; }
+gpu= cta=1 ag_list= pairs= legacy=false selected=all
+extra=()
+# Existing Slurm jobs pass two positional arguments and expect a single AG value.
+if [[ ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
+    gpu=$1 cta=$2 legacy=true
+    shift 2
+fi
+while (( $# )); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) extra+=(--dry-run); shift; continue ;;
+        --gpu|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
+            [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1" ;;
+        *) fail "Unknown option $1 (see --help)" ;;
+    esac
+    case $1 in
+        --gpu) gpu=$2 ;;
+        --case) selected=$2 ;;
+        --cta) cta=$2 ;;
+        --ag-pause-cycles) ag_list=$2 ;;
+        --both-pause-cycles) pairs=$2 ;;
+        --results-root) RESULTS_ROOT=$2 ;;
+    esac
+    shift 2
+done
+case "$gpu/$cta" in
+    4/1|4/2|4/4) ag=3328 ;;
+    8/1|8/2) ag=6144 ;;
+    16/1|32/1)
+        [[ $device == GB200 ]] || fail "16/32 GPUs require GB200"
+        if [[ $gpu == 16 ]]; then ag=3072; else ag=7168; fi ;;
+    *) fail "Expected --gpu/--cta 4/1, 4/2, 4/4, 8/1, 8/2 or GB200 16/1, 32/1" ;;
 esac
-[[ $# == 2 || ( $# == 3 && $3 == --dry-run ) ]] || exit 2
+
+# Reuse the AG period across cases 3-5 and both periods across cases 4-5.
+# The RS half-period is an initial experiment setting, not a measured optimum.
+if [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
+    rs=$((ag / 2))
+    schedule=(serial 0:0 "$ag:0" "serial:$ag:$rs" "$ag:$rs")
+    case $selected in
+        all) ;;
+        [1-5]) schedule=("${schedule[selected-1]}") ;;
+        *) fail "--case must be all or 1 through 5" ;;
+    esac
+else
+    [[ $selected == all ]] || fail "Use --case separately from custom sweeps or positional arguments"
+    schedule=(serial 0:0)
+    if [[ -z $ag_list && -z $pairs ]]; then
+        case "$gpu/$cta" in
+            4/2) ag=7168 ;;
+            4/4) ag=15616 ;;
+            8/2) ag=14336 ;;
+        esac
+        ag_list=${AG_PAUSE_CYCLES:-$ag}
+        if [[ ${RS_PAUSE_CYCLES:-0} != 0 ]]; then
+            pairs="0:$RS_PAUSE_CYCLES,$ag_list:$RS_PAUSE_CYCLES"
+        fi
+    fi
+    for list in "${ag_list:-none}" "${pairs:-none}"; do
+        [[ $list != ,* && $list != *, && $list != *,,* ]] || fail "Empty pause entry in $list"
+    done
+    if [[ ${ag_list:-none} != none ]]; then
+        IFS=, read -ra values <<< "$ag_list"
+        for value in "${values[@]}"; do schedule+=("$value:0"); done
+    fi
+    if [[ ${pairs:-none} != none ]]; then
+        IFS=, read -ra values <<< "$pairs"
+        schedule+=("${values[@]}")
+    fi
+    seen=" "
+    for pair in "${schedule[@]:1}"; do
+        [[ $pair =~ ^(0|[1-9][0-9]{0,9}):(0|[1-9][0-9]{0,9})$ ]] &&
+            (( ${pair%:*} <= 4294967295 && ${pair#*:} <= 4294967295 )) || fail "Invalid AG:RS cycles $pair"
+        [[ $seen != *" $pair "* ]] || fail "Duplicate AG:RS cycles $pair"
+        seen+="$pair "
+    done
+fi
+if [[ ${FSDP3_SERIAL_ONLY:-0} == 1 ]]; then schedule=(serial); fi
 source "$dir/profile_fsdp3.sh"
 hardware=()
 if [[ $device != GB200 ]]; then
     hardware+=(--override model.kv_channels=128)
 fi
-profile_fsdp3 "$device" "$1" "$2" "${AG_PAUSE_CYCLES:-$pause}" --model 27b --num-layers 8 --full \
-    --seq 4096 --mbs 1 --gbs "$((4 * $1))" --precision bf16 --grad-comm-dtype bf16 \
-    ${hardware[@]+"${hardware[@]}"} "${@:3}"
+profile_fsdp3 "$device" "$gpu" "$cta" --model 27b --num-layers 8 --full \
+    --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 --grad-comm-dtype bf16 \
+    ${hardware[@]+"${hardware[@]}"} ${extra[@]+"${extra[@]}"}
