@@ -32,6 +32,7 @@ from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import TokenizerConfig
 from megatron.bridge.training.losses import create_masked_next_token_loss_function
+from megatron.bridge.training.mixed_precision import bf16_mixed
 
 
 class _Unit(TransformerLayer):
@@ -121,6 +122,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     size, layers, mbs = map(int, sys.argv[1:4])
     cfg = _pretrain_common()
+    # Resolve the recipe name before OmegaConf applies nested FP8 overrides.
+    cfg.mixed_precision = bf16_mixed()
     cfg.model = provider_from_config(
         dict(
             num_attention_heads=32,
