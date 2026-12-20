@@ -16,17 +16,18 @@ bash run_h20.sh --gpu 8 --cta 2
 bash run_gb200.sh --gpu 4 --cta 1
 ```
 
-GB200 每节点 4 卡时，8/16/32 卡分别用 2/4/8 节点。各节点设置相同的 `MASTER_ADDR`（也可用 `DLC_MASTER_ADDR`，指向节点 0），`NODE_RANK`（也可用节点编号 `RANK`）从 0 开始且每节点不同。必要时指定可跨节点通信的 GLOO_SOCKET_IFNAME。每轮使用新的共享结果目录。
+GB200 每节点 4 卡时，8/16/32/64 卡分别用 2/4/8/16 节点。各节点设置相同的 `MASTER_ADDR`（也可用 `DLC_MASTER_ADDR`，指向节点 0），`NODE_RANK`（也可用节点编号 `RANK`）从 0 开始且每节点不同。必要时指定可跨节点通信的 GLOO_SOCKET_IFNAME。每轮使用新的共享结果目录。
 
 ```bash
 bash run_gb200.sh --gpu 8 --nnode 2
 bash run_gb200.sh --gpu 16 --nnode 4
 bash run_gb200.sh --gpus 32 --nnodes 8
+bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 ```
 
 ## 固定实验
 
-默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32 卡支持 1 CTA。
+默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32/64 卡支持 1 CTA。
 
 固定 8 层 full attention、BF16 训练与梯度通信、CUDA Graph、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
@@ -49,8 +50,9 @@ bash run_gb200.sh --gpus 32 --nnodes 8
 | 8 | 2 | 14336 | 7168 |
 | 16 | 1 | 3072 | 1536 |
 | 32 | 1 | 7168 | 3584 |
+| 64 | 1 | 16384 | 8192 |
 
-4/8 卡参考以往 H800 对应 CTA 数的参数，16/32 卡参考 [GB200 微基准](../../../../gb200/nvls-collective-gemm-background/README.md)。16 卡历史配置是 1+2 CTA，本实验为 1+1。RS 暂取 AG 的一半，作为首轮实验起点。
+4/8 卡参考以往 H800 对应 CTA 数的参数，16/32/64 卡参考 [GB200 微基准](../../../../gb200/nvls-collective-gemm-background/README.md)。16 卡历史配置是 1+2 CTA，本实验为 1+1。RS 暂取 AG 的一半，作为首轮实验起点。
 
 在 V4 persistent 主循环里，AG 每个 warp 每发完一组 8 次 STMC store、RS 每完成 8 次 LDMC load，分别通过 clock64 忙等指定周期。0 关闭该方向的等待。周期随 SM 时钟换算，不能将其当成整个 collective 的固定延时。
 

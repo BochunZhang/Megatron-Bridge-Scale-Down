@@ -8,9 +8,9 @@ dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
     cat <<HELP
 Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [--nnode N] [options]
-  --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32)
+  --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32, 64)
   --nnode, --nnodes N        Nodes (default NNODES or 1). GPUs per node = total GPUs / nodes
-  --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2, DP16/32: 1)
+  --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2, DP16/32/64: 1)
   --case all|1|2|3|4|5       Fixed cases (default all)
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
   --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
@@ -51,8 +51,8 @@ while (( $# )); do
 done
 # SM cycles per direction, keyed by FSDP group size and CTAs per direction.
 # RS starts at half the AG period pending calibration.
-if [[ $device != GB200 && ( $gpu == 16 || $gpu == 32 ) ]]; then
-    fail "16/32 GPUs require GB200"
+if [[ $device != GB200 && ( $gpu == 16 || $gpu == 32 || $gpu == 64 ) ]]; then
+    fail "16/32/64 GPUs require GB200"
 fi
 case "$gpu/$cta" in
     4/1)  ag=3328;  rs=1664 ;;
@@ -62,7 +62,8 @@ case "$gpu/$cta" in
     8/2)  ag=14336; rs=7168 ;;
     16/1) ag=3072;  rs=1536 ;;
     32/1) ag=7168;  rs=3584 ;;
-    *) fail "Expected --gpu/--cta 4/1, 4/2, 4/4, 8/1, 8/2 or GB200 16/1, 32/1" ;;
+    64/1) ag=16384; rs=8192 ;;
+    *) fail "Expected --gpu/--cta 4/1, 4/2, 4/4, 8/1, 8/2 or GB200 16/1, 32/1, 64/1" ;;
 esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
