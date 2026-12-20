@@ -4,7 +4,9 @@
 
 ## 启动
 
-`--gpu` 为全局 GPU 数，`--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
+`--gpu` 和 `--gpus` 都指定总 GPU 数。`--nnode` 和 `--nnodes` 都指定节点数，优先于环境变量 `NNODES`，均未设置时默认 1。总 GPU 数必须能被节点数整除。脚本将商作为每节点进程数，并检查本机可见 GPU 数与其一致。只用部分卡时先设置 `CUDA_VISIBLE_DEVICES`。
+
+`--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
 
 单节点按可见 GPU 数选择一条执行。
 
@@ -14,17 +16,17 @@ bash run_h20.sh --gpu 8 --cta 2
 bash run_gb200.sh --gpu 4 --cta 1
 ```
 
-GB200 每节点 4 卡时，8/16/32 卡分别用 2/4/8 节点。各节点设置相同的 MASTER_ADDR（节点 0 的可达地址），NODE_RANK 从 0 开始且每节点不同。必要时指定可跨节点通信的 GLOO_SOCKET_IFNAME。每轮使用新的共享结果目录。
+GB200 每节点 4 卡时，8/16/32 卡分别用 2/4/8 节点。各节点设置相同的 `MASTER_ADDR`（也可用 `DLC_MASTER_ADDR`，指向节点 0），`NODE_RANK`（也可用节点编号 `RANK`）从 0 开始且每节点不同。必要时指定可跨节点通信的 GLOO_SOCKET_IFNAME。每轮使用新的共享结果目录。
 
 ```bash
-dp=16
-export NNODES=$((dp / 4))
-bash run_gb200.sh --gpu "$dp" --cta 1
+bash run_gb200.sh --gpu 8 --nnode 2
+bash run_gb200.sh --gpu 16 --nnode 4
+bash run_gb200.sh --gpus 32 --nnodes 8
 ```
 
 ## 固定实验
 
-默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32 卡支持 1 CTA。
+默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32 卡支持 1 CTA。
 
 固定 8 层 full attention、BF16 训练与梯度通信、CUDA Graph、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
@@ -52,7 +54,7 @@ bash run_gb200.sh --gpu "$dp" --cta 1
 ## 自定义扫描
 
 ```bash
-bash run_gb200.sh --gpu 16 --cta 1 \
+bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 \
     --ag-pause-cycles 1024,3072,5120 \
     --both-pause-cycles 3072:512,3072:1536,5120:1536 \
     --results-root "$PWD/../../../../../results/qwen27b/GB200/trial02"

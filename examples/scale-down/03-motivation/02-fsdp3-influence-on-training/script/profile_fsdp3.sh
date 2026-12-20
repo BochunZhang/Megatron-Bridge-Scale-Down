@@ -4,14 +4,17 @@ profile_fsdp3() {
     local device=$1 dp=$2 ctas=$3 pair root inventory gpu visible mode cycles failed=0
     shift 3
     root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)
+    local nodes=${NNODES:-1} rank=0 rs=0 per_node
+    [[ $nodes =~ ^[1-9][0-9]*$ && ${#nodes} -le ${#dp} ]] && (( dp % nodes == 0 )) || {
+        echo "--nnode must be a positive divisor of --gpu ($dp), got $nodes" >&2
+        return 2
+    }
+    per_node=$((dp / nodes))
     inventory=$(bash "$root/scripts/scale-down/common/nvidia_gpu_info.sh")
     IFS=$'\t' read -r gpu visible <<< "$inventory"
-    local nodes=1 rank=0 rs=0
-    if [[ $device == GB200 ]]; then
-        nodes=${NNODES:-1}
-    fi
-    [[ $nodes =~ ^[1-9][0-9]*$ && $gpu == *"$device"* ]] && (( visible * nodes == dp )) || {
-        echo "Expected $dp $device GPUs, found $visible $gpu per node, NNODES=$nodes" >&2; return 2
+    [[ $gpu == *"$device"* && $visible == "$per_node" ]] || {
+        echo "Expected $per_node visible $device GPUs per node ($dp GPUs / $nodes nodes), found $visible $gpu" >&2
+        return 2
     }
     if (( nodes > 1 )); then
         rank=${NODE_RANK:-${RANK:-}}
@@ -48,7 +51,7 @@ profile_fsdp3() {
     local dual
     local -a command
     local result report label
-    echo "Results: $out (node $rank, ${#schedule[@]} cases)"
+    echo "Results: $out (node $rank of $nodes, $per_node GPUs per node, ${#schedule[@]} cases)"
     for pair in "${schedule[@]}"; do
         case $pair in
             serial) mode=01-serial; pair=0:0 ;;
@@ -75,7 +78,7 @@ profile_fsdp3() {
         if [[ $legacy == true && $mode == 01-serial ]]; then label=serial; fi
         echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
         command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --fsdp3-ag-pause-cycles "$cycles" \
-            --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$visible" --nnodes "$nodes" --node-rank "$rank" \
+            --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
             --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
             --keep-gpu-clocks --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 \

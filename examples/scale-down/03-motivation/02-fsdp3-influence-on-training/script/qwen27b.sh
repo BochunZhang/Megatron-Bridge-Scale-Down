@@ -7,8 +7,9 @@ shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 usage() {
     cat <<HELP
-Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [options]
-  --gpu N                    Total GPUs (4, 8; GB200 also 16, 32)
+Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [--nnode N] [options]
+  --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32)
+  --nnode, --nnodes N        Nodes (default NNODES or 1). GPUs per node = total GPUs / nodes
   --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2)
   --case all|1|2|3|4|5       Fixed cases (default all)
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
@@ -17,7 +18,7 @@ Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [optio
   --dry-run                  Print commands and log paths without training
 1 serial, 2 overlap, 3 overlap + AG pause, 4 serial + AG/RS pause,
 5 overlap + AG/RS pause. Custom lists run baselines and the specified overlap sweep.
-Multi-node: set NNODES, NODE_RANK, MASTER_ADDR.
+Multi-node: run once per node with NODE_RANK (or RANK) and MASTER_ADDR (or DLC_MASTER_ADDR).
 HELP
 }
 fail() { echo "$*" >&2; exit 2; }
@@ -32,12 +33,13 @@ while (( $# )); do
     case $1 in
         -h|--help) usage; exit 0 ;;
         --dry-run) extra+=(--dry-run); shift; continue ;;
-        --gpu|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
+        --gpu|--gpus|--nnode|--nnodes|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
             [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1" ;;
         *) fail "Unknown option $1 (see --help)" ;;
     esac
     case $1 in
-        --gpu) gpu=$2 ;;
+        --gpu|--gpus) gpu=$2 ;;
+        --nnode|--nnodes) NNODES=$2 ;;
         --case) selected=$2 ;;
         --cta) cta=$2 ;;
         --ag-pause-cycles) ag_list=$2 ;;
