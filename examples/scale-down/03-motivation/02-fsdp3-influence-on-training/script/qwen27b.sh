@@ -10,14 +10,15 @@ usage() {
 Usage: bash run_$(echo "$device" | tr '[:upper:]' '[:lower:]').sh --gpu N [--nnode N] [options]
   --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32)
   --nnode, --nnodes N        Nodes (default NNODES or 1). GPUs per node = total GPUs / nodes
-  --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2)
+  --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2, DP16/32: 1)
   --case all|1|2|3|4|5       Fixed cases (default all)
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
   --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
   --results-root DIR         Override results/qwen27b/<device>/<timestamp>
   --dry-run                  Print commands and log paths without training
 1 serial, 2 overlap, 3 overlap + AG pause, 4 serial + AG/RS pause,
-5 overlap + AG/RS pause. Custom lists run baselines and the specified overlap sweep.
+5 overlap + AG/RS pause. Fixed pause cycles depend on total GPUs and CTAs per direction.
+Custom lists run baselines and the specified overlap sweep.
 Multi-node: run once per node with NODE_RANK (or RANK) and MASTER_ADDR (or DLC_MASTER_ADDR).
 HELP
 }
@@ -48,19 +49,24 @@ while (( $# )); do
     esac
     shift 2
 done
+# SM cycles per direction, keyed by FSDP group size and CTAs per direction.
+# RS starts at half the AG period pending calibration.
+if [[ $device != GB200 && ( $gpu == 16 || $gpu == 32 ) ]]; then
+    fail "16/32 GPUs require GB200"
+fi
 case "$gpu/$cta" in
-    4/1|4/2|4/4) ag=3328 ;;
-    8/1|8/2) ag=6144 ;;
-    16/1|32/1)
-        [[ $device == GB200 ]] || fail "16/32 GPUs require GB200"
-        if [[ $gpu == 16 ]]; then ag=3072; else ag=7168; fi ;;
+    4/1)  ag=3328;  rs=1664 ;;
+    4/2)  ag=7168;  rs=3584 ;;
+    4/4)  ag=15616; rs=7808 ;;
+    8/1)  ag=6144;  rs=3072 ;;
+    8/2)  ag=14336; rs=7168 ;;
+    16/1) ag=3072;  rs=1536 ;;
+    32/1) ag=7168;  rs=3584 ;;
     *) fail "Expected --gpu/--cta 4/1, 4/2, 4/4, 8/1, 8/2 or GB200 16/1, 32/1" ;;
 esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
-# The RS half-period is an initial experiment setting, not a measured optimum.
 if [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
-    rs=$((ag / 2))
     schedule=(serial 0:0 "$ag:0" "serial:$ag:$rs" "$ag:$rs")
     case $selected in
         all) ;;
@@ -71,11 +77,6 @@ else
     [[ $selected == all ]] || fail "Use --case separately from custom sweeps or positional arguments"
     schedule=(serial 0:0)
     if [[ -z $ag_list && -z $pairs ]]; then
-        case "$gpu/$cta" in
-            4/2) ag=7168 ;;
-            4/4) ag=15616 ;;
-            8/2) ag=14336 ;;
-        esac
         ag_list=${AG_PAUSE_CYCLES:-$ag}
         if [[ ${RS_PAUSE_CYCLES:-0} != 0 ]]; then
             pairs="0:$RS_PAUSE_CYCLES,$ag_list:$RS_PAUSE_CYCLES"
