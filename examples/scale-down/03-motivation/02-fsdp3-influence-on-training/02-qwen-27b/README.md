@@ -62,14 +62,14 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 \
     --ag-pause-cycles 1024,3072,5120 \
     --both-pause-cycles 3072:512,3072:1536,5120:1536 \
-    --results-root "$PWD/../../../../../results/qwen27b/GB200/trial02"
+    --results-root "$PWD/../../../../../results/scale-down/03-motivation/02-fsdp3-influence-on-training/gb200/trial02"
 ```
 
 双向列表逐对指定 AG:RS。提供任一列表即替换全部预设扫描，省略的列表或 none 表示跳过该类，保留两组基线。可用 0:512 加入仅 RS 暂停的对照。重复组合会在训练前报错。自定义列表不能与单个固定 case 混用。旧位置参数入口保留 Slurm 单点行为和 AG_PAUSE_CYCLES、RS_PAUSE_CYCLES 环境变量。固定组请使用具名参数并清除 FSDP3_SERIAL_ONLY。
 
 ## 日志与比较
 
-默认在仓库根目录下生成 `results/qwen27b/<设备>/<时间戳>/dp<卡数>-cta<数量>/<编号和模式>-ag<A>-rs<R>/<训练参数>/node<N>/`。多节点实跑由节点 0 同步时间戳，各节点应挂载同一共享结果目录。预览使用本地时钟。可用 `--results-root` 或 RESULTS_ROOT 替换到时间戳为止的路径，每轮指定新目录。
+GB200 默认在仓库根目录下生成 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/gb200/<时间戳>/dp<卡数>-cta<数量>/<编号和模式>-ag<A>-rs<R>/<训练参数>/node<N>/`。H20 和 H800 对应的设备目录为 `h20` 和 `h800`。多节点实跑由节点 0 同步时间戳，各节点应挂载同一共享结果目录。预览使用本地时钟。可用 `--results-root` 或 RESULTS_ROOT 替换到时间戳为止的路径，每轮指定新目录。
 
 各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步并导出 nvlink-intervals.csv。启动前打印日志和报告路径。默认报告名示例：
 

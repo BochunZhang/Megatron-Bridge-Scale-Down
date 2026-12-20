@@ -39,7 +39,7 @@ profile_fsdp3() {
         fi
         resolve_run_time "$dry" >/dev/null
         stamp="-$RUN_TIME"
-        RESULTS_ROOT="$root/results/qwen27b/$device/$RUN_TIME"
+        RESULTS_ROOT="$root/$default_results_dir/$RUN_TIME"
     fi
     local out="$RESULTS_ROOT/dp$dp-cta$ctas"
     unset NCCL_SYM_KERNEL NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS
