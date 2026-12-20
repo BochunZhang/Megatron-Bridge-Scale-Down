@@ -20,7 +20,15 @@ SEQ_LENGTH=""
 DTYPE="${DTYPE:-bf16}"
 GRAD_COMM_DTYPE=""
 PROFILE="${PROFILE:-none}"
-NSYS_BIN="${NSYS_BIN:-nsys}"
+if [[ -z ${NSYS_BIN:-} ]]; then
+    NSYS_BIN=nsys
+    for candidate in NsightSystems-2026.6.1/bin/nsys "$REPO_ROOT/NsightSystems-2026.6.1/bin/nsys"; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            NSYS_BIN="$candidate"
+            break
+        fi
+    done
+fi
 METRIC_FREQUENCY=""
 NSYS_REPORT_ONLY=false
 NSYS_BASENAME=""
@@ -208,7 +216,9 @@ Options:
   --nsys-name NAME               Report basename without .nsys-rep (letters, digits, _ and -)
   --nsys-report-only             Skip the SM Active export
   --postprocess                  Enable NVLink and multimem exports for Qwen-Image (off by default)
-  NSYS_BIN                       Nsight Systems executable (default: nsys on PATH)
+  NSYS_BIN                       Override Nsight Systems executable. Defaults to
+                                 NsightSystems-2026.6.1/bin/nsys in the working directory
+                                 or repository root, then nsys on PATH.
   --metric [HZ]                  Enable nsys GPU metrics on all GPUs on node 0
                                  (default frequency: 20000 Hz)
   --merge                        With nsys and --cuda-graph on, draw each graph launch
@@ -366,7 +376,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$MODEL" == qwen-image-2.1 ]]; then
-    [[ "$NSYS_BIN" != nsys ]] || NSYS_BIN="NsightSystems-2026.6.1/bin/nsys"
     [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" == bf16 && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$FSDP_LEVEL" == 3 ]] ||
         { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 FSDP3 TP=CP=1" >&2; exit 2; }
     joint=$((256 + (RESOLUTION / 16)**2))
