@@ -1,5 +1,34 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
+# Publish only the current run's node0 reports and small analysis inputs.
+collect_fsdp3_results() {
+    local dest=$1 stage label source report target file
+    shift
+    if [[ -e $dest || -L $dest ]]; then
+        echo "Refusing to overwrite $dest" >&2
+        return 1
+    fi
+    stage=$(mktemp -d "$dest.tmp.XXXXXX") || return 1
+    while (( $# )); do
+        label=$1 source=$2 report=$3
+        shift 3
+        target="$stage/$label/node0"
+        if [[ ! -s $source/$report.nsys-rep || ! -s $source/train.log ]]; then
+            echo "Missing report or training log in $source" >&2
+            return 1
+        fi
+        mkdir -p "$target" || return 1
+        for file in "$report.nsys-rep" train.log run_info.txt command.txt launch.json config.yaml nvlink-intervals.csv nvlink.config; do
+            if [[ -f $source/$file ]]; then
+                cp "$source/$file" "$target/" || return 1
+            fi
+        done
+    done
+    mv "$stage" "$dest" || return 1
+    echo "Download: $dest"
+}
+
 profile_fsdp3() {
     local device=$1 dp=$2 ctas=$3 pair root inventory gpu visible mode cycles failed=0
     shift 3
@@ -41,7 +70,8 @@ profile_fsdp3() {
     for arg in "$@"; do
         if [[ $arg == --dry-run ]]; then dry=true; fi
     done
-    if [[ -z ${RESULTS_ROOT:-} ]]; then
+    # Positional Slurm jobs count reports under their own fixed output root.
+    if [[ $legacy == false || -z ${RESULTS_ROOT:-} ]]; then
         local NNODES=$nodes NODE_RANK=$rank MASTER_ADDR=${MASTER_ADDR:-${DLC_MASTER_ADDR:-}} MASTER_PORT=${MASTER_PORT:-29501}
         source "$root/scripts/scale-down/common/run_timestamp_and_logs.sh"
         if (( nodes > 1 )) && [[ $dry == false && -z ${RUN_TIME:-} ]]; then
@@ -49,10 +79,17 @@ profile_fsdp3() {
             resolve_gloo_socket_ifname "$nodes" >&2
         fi
         resolve_run_time "$dry" >/dev/null
-        stamp="-$RUN_TIME"
-        RESULTS_ROOT="$root/$default_results_dir/$RUN_TIME"
+        if [[ $RUN_TIME =~ ^[0-9]{8}-[0-9]{6}$ ]]; then
+            stamp="-${RUN_TIME:2}"
+        elif [[ $RUN_TIME =~ ^[0-9]{6}-[0-9]{6}$ ]]; then
+            stamp="-$RUN_TIME"
+        else
+            echo "Expected RUN_TIME in YYYYMMDD-HHMMSS or YYMMDD-HHMMSS format" >&2
+            return 2
+        fi
     fi
-    local out="$RESULTS_ROOT/dp$dp-cta$ctas"
+    local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas$stamp"
+    local -a artifacts=()
     unset NCCL_SYM_KERNEL NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS
     export NCCL_SYM_CTAS=$ctas
     source "$baseline/07-fsdp3-multimem/persistent_margin.sh"
@@ -68,7 +105,7 @@ profile_fsdp3() {
             serial) mode=01-serial; pair=0:0 ;;
             serial:*) mode=04-serial-ag-rs-pause; pair=${pair#serial:} ;;
             0:0) mode=02-overlap ;;
-            0:*) mode=overlap-rs-pause ;;
+            0:*) mode=06-overlap-rs-pause ;;
             *:0) mode=03-overlap-ag-pause ;;
             *) mode=05-overlap-ag-rs-pause ;;
         esac
@@ -97,7 +134,18 @@ profile_fsdp3() {
         result=$("${command[@]}" --print-result-dir) || return 2
         echo "Training log: $result/train.log"
         if (( rank == 0 )); then echo "Nsys: $result/$report.nsys-rep"; fi
-        "${command[@]}" || failed=1
+        if "${command[@]}"; then
+            artifacts+=("$label" "$result" "$report")
+        else
+            failed=1
+        fi
     done
+    if [[ $rank == 0 && $legacy == false && $failed == 0 ]]; then
+        if [[ $dry == true ]]; then
+            echo "Planned download: $out-simplify"
+        else
+            collect_fsdp3_results "$out-simplify" "${artifacts[@]}" || return 1
+        fi
+    fi
     return "$failed"
 }

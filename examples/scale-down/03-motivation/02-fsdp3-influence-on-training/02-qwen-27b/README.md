@@ -73,12 +73,32 @@ bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 \
 
 ## 日志与比较
 
-GB200 默认在仓库根目录下生成 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/gb200/<时间戳>/dp<卡数>-cta<数量>/<编号和模式>-ag<A>-rs<R>/<训练参数>/node<N>/`。H20 和 H800 对应的设备目录为 `h20` 和 `h800`。多节点实跑由节点 0 同步时间戳，各节点应挂载同一共享结果目录。预览使用本地时钟。可用 `--results-root` 或 RESULTS_ROOT 替换到时间戳为止的路径，每轮指定新目录。
+具名参数入口默认在仓库根目录的 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/<device>/` 下保存结果。设备目录为 `gb200`、`h20` 或 `h800`。`--results-root` 或 `RESULTS_ROOT` 可替换该父目录。多节点实跑由节点 0 同步时间戳（YYMMDD-HHMMSS），各节点应挂载同一共享目录。预览使用本地时钟，不创建文件。
+
+以 GB200 16 卡为例，下载时只需选择 `-simplify` 目录。
+
+```text
+gb200/
+├── dp16-cta1-261220-203456/
+│   └── 04-serial-ag-rs-pause-ag3072-rs1536/<训练参数>/node<N>/
+└── dp16-cta1-261220-203456-simplify/
+    └── 04-serial-ag-rs-pause-ag3072-rs1536/node0/
+        ├── *.nsys-rep
+        ├── train.log
+        ├── nvlink-intervals.csv
+        ├── nvlink.config
+        ├── run_info.txt
+        ├── command.txt
+        ├── launch.json
+        └── config.yaml
+```
+
+节点 0 完成本次全部所选 case 后，脚本按上面的文件清单收集已有文件并打印下载路径。精简目录保留原始 Nsys 报告用于本地分析，排除 SQLite、其他节点和 TensorBoard 等目录。完整目录保留各节点原始产物。若训练失败、报告或训练日志缺失，则不发布精简目录。旧位置参数 Slurm 作业沿用原有归档流程。
 
 各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步并导出 nvlink-intervals.csv。启动前打印日志和报告路径。默认报告名示例：
 
 ```text
-qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-20261220-203456.nsys-rep
+qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-261220-203456.nsys-rep
 ```
 
 1. 对比 2 和 3 的通信共同完成时间与计算等待时间，观察限制 AG 能否缩短通信。

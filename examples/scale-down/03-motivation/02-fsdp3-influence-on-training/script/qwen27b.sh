@@ -16,7 +16,7 @@ Usage: bash run_${device_tag}.sh --gpu N [--nnode N] [options]
   --case all|1|2|3|4|5       Fixed cases (default all)
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
   --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
-  --results-root DIR         Override $default_results_dir/<timestamp>
+  --results-root DIR         Parent of dpN-ctaC-YYMMDD-HHMMSS (default: $default_results_dir)
   --dry-run                  Print commands and log paths without training
 1 serial, 2 overlap, 3 overlap + AG pause, 4 serial + AG/RS pause,
 5 overlap + AG/RS pause. Fixed pause cycles depend on total GPUs and CTAs per direction.
