@@ -12,10 +12,21 @@ profile_fsdp3() {
     per_node=$((dp / nodes))
     inventory=$(bash "$root/scripts/scale-down/common/nvidia_gpu_info.sh")
     IFS=$'\t' read -r gpu visible <<< "$inventory"
+    if [[ $device == H20 && $gpu == *H20* && $per_node == 4 && $visible == 8 ]]; then
+        # Narrow the allocation in its original order for both training and Nsys.
+        local -a ids
+        IFS=, read -ra ids <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+        export CUDA_VISIBLE_DEVICES="${ids[0]},${ids[1]},${ids[2]},${ids[3]}"
+        inventory=$(bash "$root/scripts/scale-down/common/nvidia_gpu_info.sh")
+        IFS=$'\t' read -r gpu visible <<< "$inventory"
+    fi
     [[ $gpu == *"$device"* && $visible == "$per_node" ]] || {
         echo "Expected $per_node visible $device GPUs per node ($dp GPUs / $nodes nodes), found $visible $gpu" >&2
         return 2
     }
+    if [[ $device == H20 ]]; then
+        echo "H20: $visible GPUs per node, CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}"
+    fi
     if (( nodes > 1 )); then
         rank=${NODE_RANK:-${RANK:-}}
         [[ $rank =~ ^(0|[1-9][0-9]*)$ && $rank -lt $nodes && -n ${MASTER_ADDR:-${DLC_MASTER_ADDR:-}} ]] || {

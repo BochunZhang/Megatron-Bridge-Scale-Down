@@ -6,7 +6,9 @@
 
 可通过 `NSYS_BIN` 指定 Nsight Systems。未设置时，脚本先在当前工作目录、再在仓库根目录查找可执行的 `NsightSystems-2026.6.1/bin/nsys`，两处都不可用时使用 `PATH` 中的 `nsys`。采集和导出使用同一个程序。
 
-`--gpu` 和 `--gpus` 都指定总 GPU 数。`--nnode` 和 `--nnodes` 都指定节点数，优先于环境变量 `NNODES`，均未设置时默认 1。总 GPU 数必须能被节点数整除。脚本将商作为每节点进程数，并检查本机可见 GPU 数与其一致。只用部分卡时先设置 `CUDA_VISIBLE_DEVICES`。
+`--gpu` 和 `--gpus` 都指定总 GPU 数。`--nnode` 和 `--nnodes` 都指定节点数，优先于环境变量 `NNODES`，均未设置时默认 1。总 GPU 数必须能被节点数整除。脚本将商作为每节点进程数，并检查本机可见 GPU 数与其一致。
+
+H20 每节点用 4 卡时，如果有 8 卡可见，脚本按 `CUDA_VISIBLE_DEVICES` 的顺序选前 4 张，未设置时选 `0,1,2,3`。若已限定 4 张卡（例如 `4,5,6,7`），则原样保留。训练和 Nsys 只使用选中的卡。其他需要指定子集的情况请先设置 `CUDA_VISIBLE_DEVICES`。
 
 `--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
 
