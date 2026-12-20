@@ -21,6 +21,7 @@ case "$mode" in
         ;;
     *) echo "Unknown experiment: $mode" >&2; exit 2;;
 esac
+precision=${QI21_PRECISION:-bf16}
 layers=8
 resolutions=(512 768 1024)
 gpu=""
@@ -108,17 +109,18 @@ run_size() {
     local size=$1 pause=$2 root="$output_dir/dp$gpu"
     if [[ $mode == pause ]]; then root+="/ag-$pause"; fi
     [[ "$size" =~ ^(512|768|1024)$ ]] || die "Unsupported --resolution: $size"
+    export FSDP3_PLAN_LOG="$root/${size}x$size/plan.jsonl"
     echo "Qwen-Image-2.1 $model DP=$gpu layers=$layers ${size}x$size $mode persistent AG/RS mixed_CTAs=$total ag_pause=$pause graph=$graph" >&2
     env -u NCCL_ALGO -u NCCL_PROTO NCCL_COMM_SPLIT_SHARE_RESOURCES=0 \
         bash "$script_dir/../run_pretrain_fsdp3.sh" --model qwen-image-2.1 --layer "$layers" \
         --resolution "$size" --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$gpu" --nproc-per-node "$gpu" \
         --nnodes 1 --node-rank 0 --mbs 1 --gbs "$((4*gpu))" --cuda-graph "$graph" --keep-gpu-clocks \
-        --precision bf16 --grad-comm-dtype bf16 --persistent --symmetric --multimem \
+        --precision "$precision" --grad-comm-dtype bf16 --persistent --symmetric --multimem \
         --override "model.gradient_accumulation_fusion=$fuse_wgrad" \
         --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' --override ddp.gradient_reduce_div_fusion=false \
         --fsdp3-ag-pause-cycles "$pause" --fsdp3-rs-pause-cycles 0 --profile nsys --nvlink-only --train-iters 10 \
         --profile-start 7 --profile-end 8 --results-root "$root/${size}x$size" \
-        --stable-result-dir --run-name "dit${layers}-bf16-$mode" "${options[@]+"${options[@]}"}"
+        --stable-result-dir --run-name "dit${layers}-$precision-$mode" "${options[@]+"${options[@]}"}"
 }
 for pause in "${pauses[@]}"; do
     for size in "${resolutions[@]}"; do

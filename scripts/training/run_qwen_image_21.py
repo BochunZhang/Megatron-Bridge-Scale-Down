@@ -50,6 +50,12 @@ def _wrap_layers(models):
     for model in models:
         blocks = model.transformer.transformer_blocks
         for i, (key, layer) in enumerate(list(blocks.named_children()), 1):
+            if model.config.fp8:
+                from megatron.core.fp8_utils import is_float8tensor
+
+                weights = [p for p in layer.parameters() if p.ndim == 2]
+                if not weights or not all(is_float8tensor(p) for p in weights):
+                    raise RuntimeError(f"Expected FP8 linear weights for FSDP All-Gather in DiT layer {i}")
             blocks.add_module(key, _Unit(model.config, i, layer))
         if len(list(blocks.children())) != model.config.num_layers:
             raise RuntimeError("Unexpected FSDP layer count")

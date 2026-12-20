@@ -29,26 +29,39 @@ export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID MAX_JOBS=8
 cd "$job/bridge"
 core="$MEGATRON_LM_DIR/megatron/core"
-if [[ $2 == build ]]; then
-    make -C "$core/datasets" LIBEXT="$(uv run --no-sync python -c 'import sys, sysconfig; sys.stdout.write(sysconfig.get_config_var("EXT_SUFFIX"))')"
-    for phase in build reuse; do
-        LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - <<'PY' 2>&1 | tee "$job/$phase-allocator.log"
+check_allocator() {
+    LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - <<'PYTHON' 2>&1 | tee "$job/$1-allocator.log"
 import os
 from pathlib import Path
 from megatron.core import nccl_allocator
 
-assert Path(nccl_allocator.__file__).resolve().is_relative_to(Path(os.environ["MEGATRON_LM_DIR"]))
+root = Path(os.environ["MEGATRON_LM_DIR"])
+assert Path(nccl_allocator.__file__).resolve() == root / "megatron/core/nccl_allocator.py"
 nccl_allocator.init()
-PY
-    done
-    grep -F 'ninja: no work to do.' "$job/reuse-allocator.log"
+libs = {Path(row.split()[-1]).resolve() for row in Path("/proc/self/maps").read_text().splitlines() if "/libnccl.so" in row}
+assert libs == {Path(os.environ["FSDP3_PERSISTENT_NCCL_LIB"]).resolve()}, libs
+PYTHON
+}
+if [[ $2 == build ]]; then
+    make -C "$core/datasets" LIBEXT="$(uv run --no-sync python -c 'import sys, sysconfig; sys.stdout.write(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    check_allocator build
     sha256sum "$core/build/nccl_allocator.so" "$core"/datasets/helpers_cpp*.so > "$job/extensions.sha256"
+    check_allocator reuse
+    grep -F 'ninja: no work to do.' "$job/reuse-allocator.log"
+    sha256sum -c "$job/extensions.sha256"
     exit 0
 fi
 [[ $2 == profile ]] || exit 2
 dp=$3
 export NCCL_SYM_CTAS=$4
 sha256sum -c "$job/extensions.sha256"
+check_allocator gpu
+grep -F 'ninja: no work to do.' "$job/gpu-allocator.log"
+verify() {
+    sha256sum -c "$job/sdk.sha256" && sha256sum -c "$job/extensions.sha256"
+}
+verify
+trap 'verify || exit 1' EXIT
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
@@ -74,10 +87,21 @@ if (( $# > 4 )); then
     echo "ag_pause_cycles=$QI21_AG_PAUSES" | tee -a "$out/settings.txt"
     expected=$((3 * $#))
 fi
+sizes=("")
+if [[ ${QI21_PRECISION:-bf16} == fp8-linear* ]]; then
+    sizes=(512 768)
+    export QI21_AG_PAUSES="${QI21_AG_PAUSES:-512 1024 2048 3072 4096 6144 8192 12288 16384}"
+    read -ra points <<< "$QI21_AG_PAUSES"
+    expected=$((2 * (${#modes[@]} - 1 + ${#points[@]})))
+fi
+for size in "${sizes[@]}"; do
 for mode in "${modes[@]}"; do
+    verify
     echo "BEGIN $mode $(date -Is)"
     bash examples/scale-down/01-analyse/04-fsdp3-comm/08-qwen-image-2.1/"$mode".sh \
-        --gpu "$dp" --output-dir "$out/$mode" 2>&1 | tee "$out/$mode.log"
+        --gpu "$dp" ${size:+--resolution "$size"} --output-dir "$out/$mode" 2>&1 | tee "$out/$mode-$size.log"
+    verify
+done
 done
 find "$out" -name "*.nsys-rep" -size +0c > "$out/reports.txt"
 test "$(wc -l < "$out/reports.txt")" -eq "$expected"

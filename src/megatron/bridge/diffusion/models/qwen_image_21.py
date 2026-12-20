@@ -15,6 +15,7 @@
 """Qwen-Image 2.1 joint-sequence DiT. All attention inputs are sequence-major."""
 
 import math
+from contextlib import nullcontext
 from itertools import groupby
 from typing import NamedTuple
 
@@ -227,8 +228,11 @@ class QwenImage21DiT(_Composite):
         self.time_out = ops.linear(d, d)
         self.modulation = ops.linear(d, 4 * d)
         self.transformer_blocks = _Composite()
+        # Keep the small timestep projections outside quantized initialization and compute.
+        self._layer_context = getattr(ops, "layer_context", None)
         for i in range(cfg["num_layers"]):
-            self.transformer_blocks.add_module(str(i), QwenImage21TransformerLayer(ops, i + 1, d, cfg))
+            with self._layer_context(i, is_init=True) if self._layer_context else nullcontext():
+                self.transformer_blocks.add_module(str(i), QwenImage21TransformerLayer(ops, i + 1, d, cfg))
         self.final_scale = ops.linear(d, d)
         self.proj_out = ops.linear(d, cfg["out_channels"])
 
@@ -264,7 +268,8 @@ class QwenImage21DiT(_Composite):
 
         scale, gate, mlp_scale, mlp_gate = self.modulation(emb)[0].chunk(4, dim=-1)
         modulation = tuple(expand(row) for row in (scale, gate.tanh(), mlp_scale, mlp_gate.tanh()))
-        for layer in self.transformer_blocks.children():
-            x = layer(x, modulation, freqs, plans)
+        for i, layer in enumerate(self.transformer_blocks.children()):
+            with self._layer_context(i, is_init=False) if self._layer_context else nullcontext():
+                x = layer(x, modulation, freqs, plans)
         x = F.layer_norm(x, (x.size(-1),), eps=self.cfg["eps"]) * (1 + expand(self.final_scale(emb)[0]))
         return self.proj_out(x)[0].transpose(0, 1)
