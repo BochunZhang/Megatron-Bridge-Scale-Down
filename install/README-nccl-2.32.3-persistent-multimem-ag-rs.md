@@ -1,5 +1,22 @@
 # NCCL 2.32.3 Persistent Multimem
 
+## 自动选择编译架构
+
+在 GPU 节点上直接运行无版本后缀的 V4 安装脚本。
+
+```bash
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+```
+
+默认 `--arch auto` 通过 `nvidia-smi` 查询计算能力。设置了 `CUDA_VISIBLE_DEVICES` 时只查询指定的设备编号或 GPU UUID。`--check-only` 使用相同的选择逻辑。
+
+| 计算能力 | 设备示例 | NCCL / persistent kernel | 构建目录 |
+| --- | --- | --- | --- |
+| 9.0 | H20、H800、H100 | sm_90 / sm_90 | `build-sm_90/` |
+| 10.0 | GB200、B200 | sm_100 / sm_100a | `build/` |
+
+无 GPU 的编译节点或混合架构环境可显式传入 `--arch sm_90` 或 `--arch sm_100` 跳过检测。自动检测失败时脚本停止。`--patch-only` 无需 GPU 或 CUDA。两种架构可复用同一份已打补丁的源码。
+
 ## V4 CE Multicast AllGather
 
 [归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。

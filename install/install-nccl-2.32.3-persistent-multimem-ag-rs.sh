@@ -24,7 +24,7 @@ patch="$script_dir/patches/$name.patch"
 dest="$script_dir/../nccl/$name"
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
-arch=sm_100
+arch=auto
 mode=build
 test_mode=
 proxy_dir=
@@ -38,7 +38,8 @@ die() {
 usage() {
     cat <<'EOF'
 Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
-  --arch sm_100|sm_90     Default sm_100 (SM100a queue with FP8 support)
+  --arch auto|sm_100|sm_90  Default auto: 9.0 -> sm_90, 10.0 -> sm_100 (SM100a queue)
+                            Set explicitly on CPU build nodes or mixed GPU hosts.
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
@@ -110,7 +111,38 @@ while (( $# )); do
     shift
 done
 
+detect_arch() {
+    local caps cap selected="" id
+    local -a ids
+    local hint="Specify --arch sm_90 or --arch sm_100."
+    command -v nvidia-smi >/dev/null || die "nvidia-smi not found. $hint"
+    # nvidia-smi does not apply CUDA_VISIBLE_DEVICES itself.
+    if [[ -n ${CUDA_VISIBLE_DEVICES+x} ]]; then
+        [[ $CUDA_VISIBLE_DEVICES =~ ^[^,]+(,[^,]+)*$ ]] || die "No valid visible GPU list. $hint"
+        IFS=, read -ra ids <<< "$CUDA_VISIBLE_DEVICES"
+        caps=$(for id in "${ids[@]}"; do
+            nvidia-smi --id="$id" --query-gpu=compute_cap --format=csv,noheader || exit 1
+        done) || die "Cannot query CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES. $hint"
+    else
+        caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader) || die "Cannot query GPUs. $hint"
+    fi
+    while read -r cap; do
+        [[ -n $cap ]] || die "No visible GPU. $hint"
+        [[ -z $selected || $selected == "$cap" ]] || die "Mixed compute capabilities ($selected, $cap). $hint"
+        selected=$cap
+    done <<< "$caps"
+    case "$selected" in
+        9.0) echo sm_90 ;;
+        10.0) echo sm_100 ;;
+        *) die "Unsupported compute capability: $selected (expected 9.0 or 10.0)" ;;
+    esac
+}
+
+if [[ $arch == auto && $mode != patch-only ]]; then
+    arch=$(detect_arch)
+fi
 case "$arch" in
+    auto) ;; # Patch-only does not require a GPU or a CUDA toolkit.
     sm_100)
         build=build
         pair_arch=sm_100a
@@ -122,13 +154,14 @@ case "$arch" in
         pair_flags="-gencode=arch=compute_90,code=sm_90"
         [[ " ${test_args[*]-} " != *" --rs-type f8"* ]] || die "FP8 RS requires SM100a"
         ;;
-    *) die "--arch must be sm_100 or sm_90" ;;
+    *) die "--arch must be auto, sm_100 or sm_90" ;;
 esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
 [[ "$mode" != patch-only || -z "$test_mode" ]] || die "cannot test with --patch-only"
 [[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test or --graph-test"
 [[ -f "$patch" ]] || die "missing $patch"
 if [[ "$mode" != patch-only ]]; then
+    echo "=== NCCL arch=$arch persistent=$pair_arch build=$build"
     [[ -x "$cuda_home/bin/cuobjdump" && -x "$cuda_home/bin/nvcc" ]] || die "set --cuda-home to a CUDA toolkit"
     cuda_home="$(cd -- "$cuda_home" && pwd)"
 fi
