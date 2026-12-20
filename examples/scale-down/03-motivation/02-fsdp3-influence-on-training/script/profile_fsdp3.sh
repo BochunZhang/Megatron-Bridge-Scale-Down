@@ -29,6 +29,63 @@ collect_fsdp3_results() {
     echo "Download: $dest"
 }
 
+# Publish complete records by rename. A hard link selects exactly one immutable
+# decision, even when a peer times out just as node 0 releases the group.
+fsdp3_barrier() {
+    local dir=$1 rank=$2 nodes=$3 status=$4 timeout=$5 plan=$6
+    local deadline=$((SECONDS + timeout)) peer record decision=ready
+    local mine="$dir/node$rank"
+    if (( rank == 0 )); then
+        mkdir -p "${dir%/*}" || return 1
+        mkdir "$dir" || { echo "Refusing to reuse $dir" >&2; return 1; }
+    else
+        while [[ ! -d $dir ]]; do
+            if (( SECONDS >= deadline )); then
+                echo "Timed out waiting for node0 to create $dir" >&2
+                return 1
+            fi
+            sleep 1
+        done
+    fi
+    mkdir "$mine" || { echo "Duplicate or stale node$rank in $dir" >&2; return 1; }
+    printf '%s %s\n' "$status" "$plan" > "$mine/tmp" || return 1
+    mv "$mine/tmp" "$mine/status" || return 1
+    echo "FSDP3 sync: node$rank status=$status waiting in $dir"
+    if (( rank == 0 )); then
+        for ((peer=0; peer<nodes; peer++)); do
+            while [[ ! -f $dir/node$peer/status ]]; do
+                [[ ! -f $dir/decision ]] || break 2
+                if (( SECONDS >= deadline )); then
+                    decision="timeout waiting for node$peer"
+                    break 2
+                fi
+                sleep 1
+            done
+            if ! IFS= read -r record < "$dir/node$peer/status" || [[ $record != "0 $plan" ]]; then
+                echo "FSDP3 node$peer reported ${record:-unknown}, expected 0 $plan" >&2
+                decision="failure or schedule mismatch on node$peer"
+            fi
+        done
+    else
+        while [[ ! -f $dir/decision ]] && (( SECONDS < deadline )); do
+            sleep 1
+        done
+        decision="node$rank timed out waiting for node0"
+    fi
+    if [[ ! -f $dir/decision ]]; then
+        printf '%s\n' "$decision" > "$mine/vote" || return 1
+        ln "$mine/vote" "$dir/decision" 2>/dev/null || [[ -f $dir/decision ]] || {
+            echo "Cannot publish decision in $dir; check shared filesystem hard links" >&2
+            return 1
+        }
+    fi
+    IFS= read -r decision < "$dir/decision" || return 1
+    if [[ $decision != ready ]]; then
+        echo "FSDP3 group stopped in $dir: $decision" >&2
+        return 1
+    fi
+}
+
 profile_fsdp3() {
     local device=$1 dp=$2 ctas=$3 pair root inventory gpu visible mode cycles failed=0
     shift 3
@@ -89,6 +146,12 @@ profile_fsdp3() {
         fi
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas$stamp"
+    local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
+    if (( nodes > 1 )) && [[ $dry == false ]]; then
+        [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
+        plan="$nodes $device ${schedule[*]}"
+        sync="$out/.sync"
+    fi
     local -a artifacts=()
     unset NCCL_SYM_KERNEL NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS
     export NCCL_SYM_CTAS=$ctas
@@ -131,10 +194,23 @@ profile_fsdp3() {
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
             --keep-gpu-clocks --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 \
             --nsys-name "$report" --results-root "$out/$label" --stable-result-dir "$@")
-        result=$("${command[@]}" --print-result-dir) || return 2
+        status=0
+        result=$("${command[@]}" --print-result-dir) || status=$?
+        if [[ -n $sync ]]; then
+            # Node 0 has returned from the timestamp TCPStore before it can
+            # release the first launch. Also gate each case on local setup.
+            index=$((index + 1))
+            fsdp3_barrier "$sync/$index-before" "$rank" "$nodes" "$status" "$timeout" "$plan" || return 1
+        elif (( status != 0 )); then
+            return 2
+        fi
         echo "Training log: $result/train.log"
         if (( rank == 0 )); then echo "Nsys: $result/$report.nsys-rep"; fi
-        if "${command[@]}"; then
+        "${command[@]}" || status=$?
+        if [[ -n $sync ]]; then
+            fsdp3_barrier "$sync/$index-after" "$rank" "$nodes" "$status" "$timeout" "$label" || return 1
+        fi
+        if (( status == 0 )); then
             artifacts+=("$label" "$result" "$report")
         else
             failed=1
