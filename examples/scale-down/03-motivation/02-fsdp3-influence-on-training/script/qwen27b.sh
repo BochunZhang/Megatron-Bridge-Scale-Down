@@ -6,21 +6,27 @@ device=${1:?Expected H20, H800 or GB200}
 shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 device_tag=$(echo "$device" | tr '[:upper:]' '[:lower:]')
+sweep_suffix=
+if [[ $device == GB200 && ${1:-} == --pause-sweep ]]; then
+    sweep_suffix=-pause
+    shift
+fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
     cat <<HELP
-Usage: bash run_${device_tag}.sh --gpu N [--nnode N] [options]
+Usage: bash run_${device_tag}${sweep_suffix/-/_}.sh --gpu N [--nnode N] [options]
   --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32, 64)
   --nnode, --nnodes N        Nodes (default NNODES or 1). GPUs per node = total GPUs / nodes
   --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2, DP16/32/64: 1)
   --case all|1|2|3|4|5       Fixed cases (default all)
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
   --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
-  --results-root DIR         Parent of dpN-ctaC-YYMMDD-HHMMSS (default: $default_results_dir)
+  --results-root DIR         Parent of dpN-ctaC${sweep_suffix}-YYMMDD-HHMMSS (default: $default_results_dir)
   --dry-run                  Print commands and log paths without training
 1 serial, 2 overlap, 3 overlap + AG pause, 4 serial + AG/RS pause,
 5 overlap + AG/RS pause. Fixed pause cycles depend on total GPUs and CTAs per direction.
-Custom lists run baselines and the specified overlap sweep.
+The pause entry runs cases 3/4/5 at five AG periods, or custom lists without baselines.
+The regular entry includes both baselines with custom lists.
 Multi-node: run once per node with NODE_RANK (or RANK) and MASTER_ADDR (or DLC_MASTER_ADDR).
 HELP
 }
@@ -29,7 +35,8 @@ gpu= cta=1 ag_list= pairs= legacy=false selected=all
 extra=()
 # Existing Slurm jobs pass two positional arguments and expect a single AG value.
 if [[ ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
-    gpu=$1 cta=$2 legacy=true
+    gpu=$1 cta=$2
+    if [[ -z $sweep_suffix ]]; then legacy=true; fi
     shift 2
 fi
 while (( $# )); do
@@ -69,7 +76,28 @@ case "$gpu/$cta" in
 esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
-if [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
+if [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
+    # GB200 NVLS microbenchmark balance points, bracketed on both sides.
+    # Smaller groups used different CTA counts, so also cover the existing presets.
+    case "$gpu/$cta" in
+        4/1) periods=(2048 2560 3072 3328 4096) ;;
+        4/2) periods=(2560 3072 4096 6144 7168) ;;
+        4/4) periods=(3072 6144 10240 14336 15616) ;;
+        8/1) periods=(2048 3072 4096 5120 6144) ;;
+        8/2) periods=(3072 6144 8192 12288 14336) ;;
+        16/1) periods=(1024 2560 3072 4096 5120) ;;
+        32/1) periods=(4096 6144 7168 8192 10240) ;;
+        64/1) periods=(8192 14336 16384 18432 22528) ;;
+    esac
+    [[ $selected == all || $selected =~ ^[345]$ ]] || fail "Pause sweep requires --case all, 3, 4 or 5"
+    schedule=()
+    for ag in "${periods[@]}"; do
+        rs=$((ag / 2))
+        if [[ $selected == all || $selected == 3 ]]; then schedule+=("$ag:0"); fi
+        if [[ $selected == all || $selected == 4 ]]; then schedule+=("serial:$ag:$rs"); fi
+        if [[ $selected == all || $selected == 5 ]]; then schedule+=("$ag:$rs"); fi
+    done
+elif [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
     schedule=(serial 0:0 "$ag:0" "serial:$ag:$rs" "$ag:$rs")
     case $selected in
         all) ;;
@@ -103,8 +131,12 @@ else
         [[ $seen != *" $pair "* ]] || fail "Duplicate AG:RS cycles $pair"
         seen+="$pair "
     done
+    if [[ -n $sweep_suffix ]]; then
+        (( ${#schedule[@]} > 2 )) || fail "Specify at least one nonzero pause"
+        schedule=("${schedule[@]:2}")
+    fi
 fi
-if [[ ${FSDP3_SERIAL_ONLY:-0} == 1 ]]; then schedule=(serial); fi
+if [[ -z $sweep_suffix && ${FSDP3_SERIAL_ONLY:-0} == 1 ]]; then schedule=(serial); fi
 source "$dir/profile_fsdp3.sh"
 hardware=()
 if [[ $device != GB200 ]]; then

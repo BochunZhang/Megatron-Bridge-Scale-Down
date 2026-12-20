@@ -66,6 +66,33 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 
 在 V4 persistent 主循环里，AG 每个 warp 每发完一组 8 次 STMC store、RS 每完成 8 次 LDMC load，分别通过 clock64 忙等指定周期。0 关闭该方向的等待。周期随 SM 时钟换算，不能将其当成整个 collective 的固定延时。
 
+## GB200 多档 pause 扫描
+
+每个节点使用与 `run_gb200.sh` 相同的参数。下列命令分别演示完整扫描、只跑 Case 3、预览命令。
+
+```bash
+bash run_gb200_pause.sh --gpu 16 --nnode 4 --cta 1
+bash run_gb200_pause.sh --gpu 32 --nnode 8 --cta 1 --case 3
+bash run_gb200_pause.sh --gpu 64 --nnode 16 --cta 1 --dry-run
+```
+
+每档 AG 周期 A 依次跑 Case 3（overlap，A/0）、4（serial，A/A÷2）、5（overlap，A/A÷2），默认共 15 组。可用 `--case 3`、`4`、`5` 单独选取 5 组。零暂停基线请用原入口的 Case 1 和 2。自定义列表沿用下节参数，只执行列出的 overlap 组合，不追加基线。
+
+| GPU | 每方向 CTA | AG 扫描周期（SM cycles） |
+| ---: | ---: | --- |
+| 4 | 1 | 2048, 2560, 3072, 3328, 4096 |
+| 4 | 2 | 2560, 3072, 4096, 6144, 7168 |
+| 4 | 4 | 3072, 6144, 10240, 14336, 15616 |
+| 8 | 1 | 2048, 3072, 4096, 5120, 6144 |
+| 8 | 2 | 3072, 6144, 8192, 12288, 14336 |
+| 16 | 1 | 1024, 2560, 3072, 4096, 5120 |
+| 32 | 1 | 4096, 6144, 7168, 8192, 10240 |
+| 64 | 1 | 8192, 14336, 16384, 18432, 22528 |
+
+各档包含 [GB200 微基准的历史平衡点](../../../../gb200/nvls-collective-gemm-background/README.md#L163) 和原训练预设。4、8、16 卡历史 AG/RS CTA 分别为 4/6、2/4、1/2，与本实验不同。RS 取 AG 一半仅用于配对比较，训练最优点需要根据稳态步耗时判断。
+
+扫描结果目录和报告名在 CTA 后追加 `-pause`。例如 `dp16-cta1-pause-261220-203456/` 对应下载目录 `dp16-cta1-pause-261220-203456-simplify/`。每个子目录名包含实际 AG 和 RS 周期。
+
 ## 自定义扫描
 
 ```bash
@@ -75,7 +102,7 @@ bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 \
     --results-root "$PWD/../../../../../results/scale-down/03-motivation/02-fsdp3-influence-on-training/gb200/trial02"
 ```
 
-双向列表逐对指定 AG:RS。提供任一列表即替换全部预设扫描，省略的列表或 none 表示跳过该类，保留两组基线。可用 0:512 加入仅 RS 暂停的对照。重复组合会在训练前报错。自定义列表不能与单个固定 case 混用。旧位置参数入口保留 Slurm 单点行为和 AG_PAUSE_CYCLES、RS_PAUSE_CYCLES 环境变量。固定组请使用具名参数并清除 FSDP3_SERIAL_ONLY。
+双向列表逐对指定 AG:RS。提供任一列表即替换全部预设扫描，省略的列表或 none 表示跳过该类，原入口保留两组基线。可用 0:512 加入仅 RS 暂停的对照。重复组合会在训练前报错。自定义列表不能与单个固定 case 混用。旧位置参数入口保留 Slurm 单点行为和 AG_PAUSE_CYCLES、RS_PAUSE_CYCLES 环境变量。固定组请使用具名参数并清除 FSDP3_SERIAL_ONLY。
 
 ## 日志与比较
 
@@ -91,7 +118,6 @@ gb200/
     └── 04-serial-ag-rs-pause-ag3072-rs1536/node0/
         ├── *.nsys-rep
         ├── train.log
-        ├── nvlink-intervals.csv
         ├── nvlink.config
         ├── run_info.txt
         ├── command.txt
@@ -101,7 +127,7 @@ gb200/
 
 节点 0 完成本次全部所选 case 后，脚本按上面的文件清单收集已有文件并打印下载路径。精简目录保留原始 Nsys 报告用于本地分析，排除 SQLite、其他节点和 TensorBoard 等目录。完整目录保留各节点原始产物。若训练失败、报告或训练日志缺失，则不发布精简目录。旧位置参数 Slurm 作业沿用原有归档流程。
 
-各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步并导出 nvlink-intervals.csv。启动前打印日志和报告路径。默认报告名示例：
+各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步，保留 20 kHz NVLink 计数器和 nvlink.config。两个 GB200 入口均关闭 SQLite 和 CSV 导出，后续可在本地从原始报告重新生成。启动前打印日志和报告路径。默认报告名示例：
 
 ```text
 qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-261220-203456.nsys-rep

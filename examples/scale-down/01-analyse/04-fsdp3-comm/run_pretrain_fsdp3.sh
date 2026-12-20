@@ -215,6 +215,7 @@ Options:
   --nsys                         Alias for --profile nsys
   --nsys-name NAME               Report basename without .nsys-rep (letters, digits, _ and -)
   --nsys-report-only             Skip the SM Active export
+  --no-postprocess               Keep the Nsys report without SQLite or CSV exports
   --postprocess                  Enable NVLink and multimem exports for Qwen-Image (off by default)
   NSYS_BIN                       Override Nsight Systems executable. Defaults to
                                  NsightSystems-2026.6.1/bin/nsys in the working directory
@@ -343,6 +344,7 @@ while [[ $# -gt 0 ]]; do
             shift 2 ;;
         --nsys-report-only) NSYS_REPORT_ONLY=true; shift;;
         --postprocess) NSYS_POSTPROCESS=true; shift;;
+        --no-postprocess) NSYS_POSTPROCESS=false; shift;;
         --metric|--metric=*)
             METRIC_FREQUENCY=20000
             if [[ "$1" == --metric=* ]]; then
@@ -1216,8 +1218,10 @@ PIPE_STATUSES=("${PIPESTATUS[@]}")
 set -e
 STATUS=${PIPE_STATUSES[0]}
 if (( STATUS == 0 )); then STATUS=${PIPE_STATUSES[1]}; fi
-if (( STATUS == 0 )) && [[ "$EXPORT_NVLINK" == true ]]; then
+if (( STATUS == 0 )) && [[ $PROFILE == nsys && $NODE_RANK == 0 && $NVLINK_ONLY == true ]]; then
     cp "${NSYS_GPU_METRICS_SET#file:}" "$RESULT_DIR/nvlink.config"
+fi
+if (( STATUS == 0 )) && [[ "$EXPORT_NVLINK" == true ]]; then
     inventory=$(bash "$REPO_ROOT/scripts/scale-down/common/nvidia_gpu_info.sh")
     case "$inventory" in
         *H800*) peak=200;;

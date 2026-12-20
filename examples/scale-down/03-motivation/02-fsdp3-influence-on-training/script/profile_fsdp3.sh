@@ -19,7 +19,7 @@ collect_fsdp3_results() {
             return 1
         fi
         mkdir -p "$target" || return 1
-        for file in "$report.nsys-rep" train.log run_info.txt command.txt launch.json config.yaml nvlink-intervals.csv nvlink.config; do
+        for file in "$report.nsys-rep" train.log run_info.txt command.txt launch.json config.yaml nvlink.config; do
             if [[ -f $source/$file ]]; then
                 cp "$source/$file" "$target/" || return 1
             fi
@@ -145,7 +145,7 @@ profile_fsdp3() {
             return 2
         fi
     fi
-    local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas$stamp"
+    local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
@@ -176,6 +176,8 @@ profile_fsdp3() {
         rs=${pair#*:}
         dual=false
         flags=(--persistent --cuda-graph on --nvlink-only --fsdp3-rs-pause-cycles "$rs")
+        # Positional Slurm jobs still consume the exported interval files.
+        if [[ $device == GB200 || $legacy == false ]]; then flags+=(--no-postprocess); fi
         if [[ $mode == *overlap* ]]; then
             dual=true
             flags+=(--fsdp3-ag-rs-overlap)
@@ -184,7 +186,7 @@ profile_fsdp3() {
             set_hopper_persistent_margin "$dp" "$dual"
         fi
         label="$mode-ag${cycles}-rs${rs}"
-        report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
+        report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas${sweep_suffix:-}-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
         # Existing Slurm consumers glob the original serial directory.
         if [[ $legacy == true && $mode == 01-serial ]]; then label=serial; fi
         echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
