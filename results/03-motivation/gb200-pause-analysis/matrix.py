@@ -51,7 +51,7 @@ with (out / "summary.csv").open("w") as f:
 
 lines = [
     "# GB200 中间层 backward 的 pause 扫描",
-    "[计入 RS 后独立梯度累加的对照表](accumulation.md) · 下表保留原计算流口径。",
+    "[DP4 CTA2 的 00 无重叠基线](no-overlap.md) · [计入 RS 后独立梯度累加的对照表](accumulation.md) · 下表保留原计算流口径。",
     "Qwen3.5-27B，8 层，BF16 FSDP3，序列 4096，MBS 1。每格为通信 ms / backward 计算 ms（两者均值之比）。加粗表示同一 DP、CTA 下纯计算均值最低，★ 表示含等待的层跨度最短。按未舍入值排名。",
     "03 仅暂停 AG，RS 为 0。04 和 05 同时暂停 AG 和 RS，RS 周期为 AG 的一半。串行和重叠均指 AG 与 RS 的关系。零暂停行来自前一批 gb200-simplify 实验，仅供参考，不参与标记。",
 ]
