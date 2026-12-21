@@ -25,9 +25,11 @@ usage() {
         echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
         return
     fi
+    echo "  --launch-comm-first        Default: eager, wait for communication launch (00 waits for completion)"
+    echo "  --no-launch-comm-first     Restore full-iteration CUDA graphs without launch waits"
     if [[ $sweep_suffix == -no-overlap ]]; then
         echo "Usage: bash run_${device_tag}_no_overlap.sh --gpu N [--nnode N] [--cta N] [--compare] [--results-root DIR] [--dry-run]"
-        echo "Run 00 alone, or 00/01/02 with --compare. All use zero pause and full-iteration CUDA graphs."
+        echo "Run 00 alone, or 00/01/02 with --compare. All use zero pause."
         return
     fi
     cat <<HELP
@@ -49,6 +51,7 @@ HELP
 }
 fail() { echo "$*" >&2; exit 2; }
 gpu= cta=1 ag_list= pairs= legacy=false selected=all
+launch_comm_first=true
 extra=()
 # Existing Slurm jobs pass two positional arguments and expect a single AG value.
 if [[ $sweep_suffix != -ddp && ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
@@ -64,10 +67,12 @@ while (( $# )); do
         esac
     fi
     if [[ $sweep_suffix == -ddp ]]; then
-        case $1 in --cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
+        case $1 in --launch-comm-first|--no-launch-comm-first|--cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
     fi
     case $1 in
         -h|--help) usage; exit 0 ;;
+        --launch-comm-first) launch_comm_first=true; shift; continue ;;
+        --no-launch-comm-first) launch_comm_first=false; shift; continue ;;
         --dry-run) extra+=(--dry-run); shift; continue ;;
         --gpu|--gpus|--nnode|--nnodes|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
             [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1" ;;

@@ -149,10 +149,15 @@ profile_fsdp3() {
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
+    local cuda_graph=on
+    if [[ ${sweep_suffix:-} != -ddp && $launch_comm_first == true ]]; then
+        # Launch events require eager mode. Keep case 00 in the same mode for --compare.
+        cuda_graph=off
+    fi
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
-        plan="$nodes $device ${schedule[*]}"
+        plan="$nodes $device $cuda_graph ${schedule[*]}"
         sync="$out/.sync"
     fi
     local -a artifacts=()
@@ -195,6 +200,7 @@ profile_fsdp3() {
                 flags+=(--override ddp.fsdp3_no_overlap=true)
                 unset NVTE_BWD_LAYERNORM_SM_MARGIN
             else
+                if [[ $launch_comm_first == true ]]; then flags+=(--launch-comm-first); fi
                 # Serial AG/RS reuse the same CTAs. Concurrent AG/RS need both sets.
                 margin=$ctas
                 if [[ $mode == *overlap* ]]; then
@@ -209,7 +215,7 @@ profile_fsdp3() {
             if [[ $legacy_output == true && $mode == 01-serial ]]; then label=serial; fi
             echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
         fi
-        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --cuda-graph on --nvlink-only \
+        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --cuda-graph "$cuda_graph" --nvlink-only \
             --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
             --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \

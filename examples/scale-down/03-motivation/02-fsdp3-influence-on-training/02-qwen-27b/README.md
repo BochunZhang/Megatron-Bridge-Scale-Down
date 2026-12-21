@@ -41,7 +41,9 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 
 默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32/64 卡支持 1 CTA。
 
-固定 8 层 full attention、BF16 训练与梯度通信、CUDA Graph、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
+FSDP3 默认开启 `--launch-comm-first`，使用 eager 模式（CUDA 驱动 ≥ 12.3）。计算流等待本批首个通信 grid 的启动事件。00 组等待通信和梯度累加完成，不额外传启动事件参数。使用 `--no-launch-comm-first` 恢复原来的 full-iteration CUDA Graph。所有节点使用相同选项。比较新旧结果时需考虑执行模式也发生了变化。
+
+固定 8 层 full attention、BF16 训练与梯度通信、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
 | Case | 调度 | AG cycles | RS cycles |
 | --- | --- | ---: | ---: |
@@ -159,7 +161,7 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 
 在本目录运行 `bash run_gb200_ddp.sh --gpu 8 --nnode 2`（各节点设置 NODE_RANK 和 MASTER_ADDR）、`bash run_h20_ddp.sh --gpu 8` 或 `bash run_h800_ddp.sh --gpu 8`。支持 --dry-run 和 --results-root。每个 DP 只需一次，无需指定 CTA。下载目录为 `dpN-ddp-YYMMDD-HHMMSS-simplify/ddp/node0/`。
 
-保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 使用整步图。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
+保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 默认使用 eager。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
 
 按相同设备和 DP 比较每层 backward 计算 kernel 活跃时间 T。无暂停影响为 T₀/Tddp − 1，暂停后残余影响为 Tpause/Tddp − 1。按相同计算窗口统计每卡 NVLink RX/TX，另列通信 kernel 内带宽。DDP 没有对应的层内通信 kernel，后者记作不适用。NVLink 采样不代表 HBM 带宽。
 
@@ -179,6 +181,6 @@ H800 支持 4 卡（CTA 1/2/4）和 8 卡（CTA 1/2）。单节点运行时可�
 
 多节点在每个节点按上文设置地址和节点编号。下载 `dp8-cta2-no-overlap-YYMMDD-HHMMSS-simplify/`。00 目录为 `00-no-overlap-ag0-rs0/node0/`。需要单独传递结果时保留三个子目录。
 
-00 沿用 01 的 AG/RS 串行 persistent 计划、BF16 通信、独立梯度累加、full_iteration CUDA Graph 和预取顺序。在 persistent 路径上，计算流等通信计划和对应的梯度 add 都完成后继续。此设置同时影响 forward 和 backward。注册前的预热不作为测量样本。01 允许计算与串行 AG/RS 并发，02 进一步允许 AG 与 RS 并发。
+00 沿用 01 的 AG/RS 串行 persistent 计划、BF16 通信、独立梯度累加和预取顺序。在 persistent 路径上，计算流等通信计划和对应的梯度 add 都完成后继续。此设置同时影响 forward 和 backward。注册前的预热不作为测量样本。01 允许计算与串行 AG/RS 并发，02 进一步允许 AG 与 RS 并发。
 
-检查 00 的 config.yaml 中 fsdp3_no_overlap=true、fsdp3_ag_rs_overlap=false、cuda_graph_impl=full_iteration。核对各组 GPU UUID、训练状态、损失和梯度范数。只在采集步确认图回放，且每卡 4 个 microbatch × L2–L7 的计算 kernel 均与 NCCL、分片梯度 add 零交叠后，才将 00 作为基线。层内间隙仍可能包含通信。比较 26 个计算 kernel 活跃时间并集，另报梯度 add 和含等待跨度，避免用整步差值估计计算干扰。
+检查 00 的 config.yaml 中 fsdp3_no_overlap=true、fsdp3_ag_rs_overlap=false，默认 cuda_graph_impl=none，关闭通信优先时为 full_iteration。核对各组 GPU UUID、训练状态、损失和梯度范数。使用整步图时需在采集步确认图回放。仅当每卡 4 个 microbatch × L2–L7 的计算 kernel 均与 NCCL、分片梯度 add 零交叠后，才将 00 作为基线。层内间隙仍可能包含通信。比较 26 个计算 kernel 活跃时间并集，另报梯度 add 和含等待跨度，避免用整步差值估计计算干扰。
