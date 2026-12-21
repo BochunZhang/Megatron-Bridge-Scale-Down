@@ -179,11 +179,24 @@ def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
 
 
 @pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
+def test_strong_sync(tmp_path: Path, entry: str) -> None:
+    """All FSDP3 schedules synchronize in eager mode, including the no-overlap baseline."""
+    args = ("--compare",) if "no_overlap" in entry else ("--case", "3")
+    count = 5 if "_pause" in entry else 3 if "--compare" in args else 1
+    for extra in [(), ("--no-launch-comm-first",)]:
+        output = _run(tmp_path, 4, *args, *extra, "--fsdp3-strong-sync", "--dry-run", entry=entry)
+        assert output.count("ddp.fsdp3_strong_sync=true") == count
+        assert output.count("model.cuda_graph_impl=none") == count
+        assert output.count("ddp.fsdp3_launch_comm_first=true") == (0 if extra else count - int("--compare" in args))
+
+
+@pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
 def test_launch_comm_first(tmp_path: Path, entry: str) -> None:
     """Default to eager launch waits and restore full graphs on opt-out."""
     args = ("--compare",) if "no_overlap" in entry else ("--case", "3")
     output = _run(tmp_path, 4, *args, "--dry-run", entry=entry)
     count = 5 if "_pause" in entry else 3 if "--compare" in args else 1
+    assert "ddp.fsdp3_strong_sync=true" not in output
     assert output.count("model.cuda_graph_impl=none") == count
     assert output.count("ddp.fsdp3_launch_comm_first=true") == count - int("--compare" in args)
     assert output == _run(tmp_path, 4, *args, "--launch-comm-first", "--dry-run", entry=entry)

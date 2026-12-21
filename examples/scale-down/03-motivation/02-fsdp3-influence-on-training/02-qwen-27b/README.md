@@ -43,6 +43,14 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 
 FSDP3 默认开启 `--launch-comm-first`，使用 eager 模式（CUDA 驱动 ≥ 12.3）。计算流等待本批首个通信 grid 的启动事件。00 组等待通信和梯度累加完成，不额外传启动事件参数。使用 `--no-launch-comm-first` 恢复原来的 full-iteration CUDA Graph。所有节点使用相同选项。比较新旧结果时需考虑执行模式也发生了变化。
 
+可选 `--fsdp3-strong-sync`（默认关闭）用于逐层测量。需使用包含 [1ea4b4755](https://github.com/BochunZhang/Megatron-LM-Scale-Down/commit/1ea4b47555533bf71f384c242374597203ce6a7b) 的 Megatron-LM 实验分支。所有节点传相同参数，整个训练任务须为一个 DP 组。每个 microbatch 前向和反向进入每层时，先等本 GPU 已提交的所有流完成，再执行全组 barrier，然后才执行本次 hook 的通信和层计算。00 组也执行同步，并保留原有通信完成等待。预取仍归入发起它的那一层，已经预取的参数不会重复传输。
+
+```bash
+bash run_gb200_no_overlap.sh --gpu 4 --compare --fsdp3-strong-sync
+```
+
+强同步始终使用 eager。与 `--no-launch-comm-first` 合用可在 eager 下仅关闭启动等待。分析时排除同步和 barrier 的时间。同步会减少跨层重叠，不能将整步耗时当作普通训练性能。
+
 固定 8 层 full attention、BF16 训练与梯度通信、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
 | Case | 调度 | AG cycles | RS cycles |

@@ -150,14 +150,14 @@ profile_fsdp3() {
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
     local cuda_graph=on
-    if [[ ${sweep_suffix:-} != -ddp && $launch_comm_first == true ]]; then
+    if [[ ${sweep_suffix:-} != -ddp && ( $launch_comm_first == true || $strong_sync == true ) ]]; then
         # Launch events require eager mode. Keep case 00 in the same mode for --compare.
         cuda_graph=off
     fi
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
-        plan="$nodes $device $cuda_graph ${schedule[*]}"
+        plan="$nodes $device $cuda_graph $launch_comm_first $strong_sync ${schedule[*]}"
         sync="$out/.sync"
     fi
     local -a artifacts=()
@@ -193,6 +193,7 @@ profile_fsdp3() {
             rs=${pair#*:}
             flags=(--fsdp 3 --grad-comm-dtype bf16 --symmetric --multimem --persistent --fsdp3-rs-pause-cycles "$rs")
             flags+=(--fsdp3-ag-pause-cycles "$cycles")
+            if [[ $strong_sync == true ]]; then flags+=(--fsdp3-strong-sync); fi
             # Positional Slurm jobs still consume the exported interval files.
             if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
             unset NVTE_FWD_LAYERNORM_SM_MARGIN

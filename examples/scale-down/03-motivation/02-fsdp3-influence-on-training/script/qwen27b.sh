@@ -25,6 +25,7 @@ usage() {
         echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
         return
     fi
+    echo "  --fsdp3-strong-sync        Synchronize all GPUs before each forward/backward layer (forces eager)"
     echo "  --launch-comm-first        Default: eager, wait for communication launch (00 waits for completion)"
     echo "  --no-launch-comm-first     Restore full-iteration CUDA graphs without launch waits"
     if [[ $sweep_suffix == -no-overlap ]]; then
@@ -52,6 +53,7 @@ HELP
 fail() { echo "$*" >&2; exit 2; }
 gpu= cta=1 ag_list= pairs= legacy=false selected=all
 launch_comm_first=true
+strong_sync=false
 extra=()
 # Existing Slurm jobs pass two positional arguments and expect a single AG value.
 if [[ $sweep_suffix != -ddp && ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
@@ -67,10 +69,11 @@ while (( $# )); do
         esac
     fi
     if [[ $sweep_suffix == -ddp ]]; then
-        case $1 in --launch-comm-first|--no-launch-comm-first|--cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
+        case $1 in --fsdp3-strong-sync|--launch-comm-first|--no-launch-comm-first|--cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
     fi
     case $1 in
         -h|--help) usage; exit 0 ;;
+        --fsdp3-strong-sync) strong_sync=true; shift; continue ;;
         --launch-comm-first) launch_comm_first=true; shift; continue ;;
         --no-launch-comm-first) launch_comm_first=false; shift; continue ;;
         --dry-run) extra+=(--dry-run); shift; continue ;;
