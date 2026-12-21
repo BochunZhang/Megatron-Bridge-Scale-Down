@@ -155,7 +155,7 @@ profile_fsdp3() {
         set -- --nsys all "$@"
     fi
     local cuda_graph=on
-    if [[ ${sweep_suffix:-} != -ddp && ( $launch_comm_first == true || $strong_sync == true ) ]]; then
+    if [[ ${sweep_suffix:-} != -ddp && $launch_comm_first == true ]]; then
         # Launch events require eager mode. Keep case 00 in the same mode for --compare.
         cuda_graph=off
     fi

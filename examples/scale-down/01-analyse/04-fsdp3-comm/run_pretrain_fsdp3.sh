@@ -148,7 +148,7 @@ Options:
   --fsdp3-ag-pause-cycles N       SM cycles per eight STMC stores (runtime, 0 disables)
   --fsdp3-rs-pause-cycles N       SM cycles per eight LDMC loads (runtime, 0 disables)
   --nvlink-only                   Sample only NVLink metrics at 20 kHz and export per-GPU intervals
-  --fsdp3-strong-sync            Drain all streams and barrier before each FSDP3 layer (eager only)
+  --fsdp3-strong-sync            Gate each FSDP3 layer with GPU events and an all-reduce
   --launch-comm-first            Wait on FSDP3 NCCL grid launch before compute (NCCL 2.32+, CUDA 12.3+)
   --multimem                     With --symmetric and NCCL 2.32.3, select STMC
                                  AllGather and LDMC ReduceScatter, with Ring fallback
@@ -157,7 +157,7 @@ Options:
   --tp-comm-overlap              Enable TE TP communication overlap (requires TP > 1);
                                  names get "-tp-overlap"
   --cp N                         Context parallel size (default: 1)
-  --cuda-graph off|on            Dense persistent FSDP3 defaults to on except with launch waits or strong sync.
+  --cuda-graph off|on            Dense persistent FSDP3 defaults to on except with launch waits.
                                  Other runs default to off. With FSDP, dense uses
                                  full_iteration; MoE uses native local graphs for attention,
                                  router and preprocess. Extended FSDP1/2 support for HybridEP,
@@ -483,7 +483,7 @@ case "${DISPATCHER}" in
 esac
 if [[ -z "$CUDA_GRAPH" ]]; then
     CUDA_GRAPH=off
-    if [[ "$DENSE" == true && "$PERSISTENT_RS_AG" == true && "$LAUNCH_COMM_FIRST" == false && "$FSDP3_STRONG_SYNC" == false ]]; then
+    if [[ "$DENSE" == true && "$PERSISTENT_RS_AG" == true && "$LAUNCH_COMM_FIRST" == false ]]; then
         CUDA_GRAPH=on
     fi
 fi
@@ -1012,8 +1012,8 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
     [[ "$FSDP3_TP_QOS" == true ]] && OVERRIDES+=("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true")
 fi
 if [[ "$FSDP3_STRONG_SYNC" == true ]]; then
-    if [[ "$FSDP_LEVEL" != 3 || "$CUDA_GRAPH" != off ]]; then
-        echo "--fsdp3-strong-sync requires --fsdp 3 and --cuda-graph off" >&2
+    if [[ "$FSDP_LEVEL" != 3 || ( "$GRAPH_IMPL" != none && "$GRAPH_IMPL" != full_iteration ) ]]; then
+        echo "--fsdp3-strong-sync requires --fsdp 3 with eager or full_iteration execution" >&2
         exit 2
     fi
     OVERRIDES+=("ddp.fsdp3_strong_sync=true")

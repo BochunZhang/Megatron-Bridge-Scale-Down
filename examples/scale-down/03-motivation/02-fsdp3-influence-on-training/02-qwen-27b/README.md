@@ -49,15 +49,20 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1 --case 1 --nsys all
 
 默认 `--case all` 顺序执行五组，每组训练 10 步。只跑第 4 组可用 `bash run_gb200.sh --gpu 16 --nnode 4 --cta 1 --case 4`。4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA，16/32/64 卡支持 1 CTA。
 
-FSDP3 默认开启 `--launch-comm-first`，使用 eager 模式（CUDA 驱动 ≥ 12.3）。计算流等待本批首个通信 grid 的启动事件。00 组等待通信和梯度累加完成，不额外传启动事件参数。使用 `--no-launch-comm-first` 恢复原来的 full-iteration CUDA Graph。所有节点使用相同选项。比较新旧结果时需考虑执行模式也发生了变化。
+本目录的 FSDP3 实验默认开启 full-iteration CUDA Graph 和逐层强同步（`--fsdp3-strong-sync`），包括 00 和 pause 扫描。需使用包含 [95990a7f5](https://github.com/BochunZhang/Megatron-LM-Scale-Down/commit/95990a7f5c7765d90acfdf58b1699f13ce26452e) 的 Megatron-LM 实验分支，所有 GPU 须位于同一个 DP 组。所有节点传相同选项。
 
-可选 `--fsdp3-strong-sync`（默认关闭）用于逐层测量。需使用包含 [1ea4b4755](https://github.com/BochunZhang/Megatron-LM-Scale-Down/commit/1ea4b47555533bf71f384c242374597203ce6a7b) 的 Megatron-LM 实验分支。所有节点传相同参数，整个训练任务须为一个 DP 组。每个 microbatch 前向和反向进入每层时，先等本 GPU 已提交的所有流完成，再执行全组 barrier，然后才执行本次 hook 的通信和层计算。00 组也执行同步，并保留原有通信完成等待。预取仍归入发起它的那一层，已经预取的参数不会重复传输。
+每个 microbatch 的每层前向和反向开始时，计算流通过 CUDA Event 等待已提交的 FSDP 预取、通信和梯度累加工作，再异步执行 4 字节 NCCL All-Reduce。计算流等待 NCCL 完成事件，随后本层计算和通信才能执行。同步不需要 CPU 逐层等待。预取仍归入发起它的那一层。00 保留通信和梯度累加完成后的等待。
 
 ```bash
-bash run_gb200_no_overlap.sh --gpu 4 --compare --fsdp3-strong-sync
+# 00、01、02 均使用整步图和逐层强同步
+bash run_gb200_no_overlap.sh --gpu 4 --compare
+# 保留整步图，取消逐层同步
+bash run_gb200_no_overlap.sh --gpu 4 --compare --no-fsdp3-strong-sync
+# 保留逐层同步，改用 eager 并等待通信启动（00 仍等待完成）
+bash run_gb200_no_overlap.sh --gpu 4 --compare --launch-comm-first
 ```
 
-强同步始终使用 eager。与 `--no-launch-comm-first` 合用可在 eager 下仅关闭启动等待。分析时排除同步和 barrier 的时间。同步会减少跨层重叠，不能将整步耗时当作普通训练性能。
+默认关闭 `--launch-comm-first`，定制 NCCL 的通信启动事件只支持 eager。整步图中，同步完成后可并发的通信和计算之间没有额外启动顺序保证。分析时排除同步 All-Reduce 的时间，并核对图回放。强同步会减少跨层重叠，整步耗时仅用于相同同步配置间的比较。
 
 固定 8 层 full attention、BF16 训练与梯度通信、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
@@ -177,7 +182,7 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 
 在本目录运行 `bash run_gb200_ddp.sh --gpu 8 --nnode 2`（各节点设置 NODE_RANK 和 MASTER_ADDR）、`bash run_h20_ddp.sh --gpu 8` 或 `bash run_h800_ddp.sh --gpu 8`。支持 --dry-run 和 --results-root。每个 DP 只需一次，无需指定 CTA。下载目录为 `dpN-ddp-YYMMDD-HHMMSS-simplify/ddp/node0/`。
 
-保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 默认使用 eager。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
+保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 默认使用整步图和逐层强同步。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
 
 按相同设备和 DP 比较每层 backward 计算 kernel 活跃时间 T。无暂停影响为 T₀/Tddp − 1，暂停后残余影响为 Tpause/Tddp − 1。按相同计算窗口统计每卡 NVLink RX/TX，另列通信 kernel 内带宽。DDP 没有对应的层内通信 kernel，后者记作不适用。NVLink 采样不代表 HBM 带宽。
 
@@ -199,4 +204,4 @@ H800 支持 4 卡（CTA 1/2/4）和 8 卡（CTA 1/2）。单节点运行时可�
 
 00 沿用 01 的 AG/RS 串行 persistent 计划、BF16 通信、独立梯度累加和预取顺序。在 persistent 路径上，计算流等通信计划和对应的梯度 add 都完成后继续。此设置同时影响 forward 和 backward。注册前的预热不作为测量样本。01 允许计算与串行 AG/RS 并发，02 进一步允许 AG 与 RS 并发。
 
-检查 00 的 config.yaml 中 fsdp3_no_overlap=true、fsdp3_ag_rs_overlap=false，默认 cuda_graph_impl=none，关闭通信优先时为 full_iteration。核对各组 GPU UUID、训练状态、损失和梯度范数。使用整步图时需在采集步确认图回放。仅当每卡 4 个 microbatch × L2–L7 的计算 kernel 均与 NCCL、分片梯度 add 零交叠后，才将 00 作为基线。层内间隙仍可能包含通信。比较 26 个计算 kernel 活跃时间并集，另报梯度 add 和含等待跨度，避免用整步差值估计计算干扰。
+检查 00 的 config.yaml 中 fsdp3_no_overlap=true、fsdp3_ag_rs_overlap=false，默认 cuda_graph_impl=full_iteration、fsdp3_strong_sync=true。核对各组 GPU UUID、训练状态、损失和梯度范数。使用整步图时需在采集步确认图回放。仅当每卡 4 个 microbatch × L2–L7 的计算 kernel 均与 NCCL、分片梯度 add 零交叠后，才将 00 作为基线。层内间隙仍可能包含通信。比较 26 个计算 kernel 活跃时间并集，另报梯度 add 和含等待跨度，避免用整步差值估计计算干扰。

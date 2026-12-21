@@ -129,6 +129,7 @@ def test_ddp_baseline(tmp_path: Path, device: str, gpu: int) -> None:
     ):
         assert flag in output
     assert "fsdp3_persistent_kernel_rs_ag=true" not in output
+    assert "ddp.fsdp3_strong_sync=true" not in output
     assert "overlap_grad_reduce=true" not in output
 
 
@@ -143,14 +144,15 @@ def test_ddp_package(tmp_path: Path, device: str) -> None:
 
 @pytest.mark.parametrize("device,gpu", [("gb200", 8), ("h20", 4), ("h800", 4), ("h800", 8)])
 def test_no_overlap(tmp_path: Path, device: str, gpu: int) -> None:
-    """Case 00 retains serial persistent FSDP3 with completion waits in eager mode."""
+    """Case 00 retains serial persistent FSDP3 with completion waits in full-iteration graphs."""
     entry = f"run_{device}_no_overlap.sh"
     output = _run(tmp_path, gpu, "--cta", "2", "--dry-run", entry=entry)
     assert "mode=00-no-overlap AG_pause=0 RS_pause=0" in output
     assert "ddp.fsdp3_ag_rs_overlap=true" not in output
     assert "ddp.fsdp3_no_overlap=true" in output
     assert "ddp.fsdp3_persistent_kernel_rs_ag=true" in output
-    assert "model.cuda_graph_impl=none" in output
+    assert "model.cuda_graph_impl=full_iteration" in output
+    assert "ddp.fsdp3_strong_sync=true" in output
     assert "ddp.fsdp3_launch_comm_first=true" not in output
     assert f"dp{gpu}-cta2-no-overlap-261220-123456-simplify" in output
     assert output.count("--export=none --stats=false") == 1
@@ -178,35 +180,39 @@ def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
         assert re.findall(r"NVTE_BWD_LAYERNORM_SM_MARGIN=(\d+)", cmd) == ([str(i)] if i else [])
         assert ("ddp.fsdp3_no_overlap=true" in cmd) == (i == 0)
         assert ("ddp.fsdp3_ag_rs_overlap=true" in cmd) == (i == 2)
-        assert "model.cuda_graph_impl=none" in cmd
-        assert ("ddp.fsdp3_launch_comm_first=true" in cmd) == (i != 0)
+        assert "model.cuda_graph_impl=full_iteration" in cmd
+        assert "ddp.fsdp3_strong_sync=true" in cmd
+        assert "ddp.fsdp3_launch_comm_first=true" not in cmd
 
 
 @pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
 def test_strong_sync(tmp_path: Path, entry: str) -> None:
-    """All FSDP3 schedules synchronize in eager mode, including the no-overlap baseline."""
+    """Every FSDP3 schedule defaults to strong sync in a full-iteration graph."""
     args = ("--compare",) if "no_overlap" in entry else ("--case", "3")
     count = 5 if "_pause" in entry else 3 if "--compare" in args else 1
-    for extra in [(), ("--no-launch-comm-first",)]:
-        output = _run(tmp_path, 4, *args, *extra, "--fsdp3-strong-sync", "--dry-run", entry=entry)
-        assert output.count("ddp.fsdp3_strong_sync=true") == count
-        assert output.count("model.cuda_graph_impl=none") == count
-        assert output.count("ddp.fsdp3_launch_comm_first=true") == (0 if extra else count - int("--compare" in args))
+    output = _run(tmp_path, 4, *args, "--dry-run", entry=entry)
+    assert output.count("ddp.fsdp3_strong_sync=true") == count
+    assert output.count("model.cuda_graph_impl=full_iteration") == count
+    assert output.count("ddp.megatron_fsdp_cuda_graph_mode=true") == count
+    assert "ddp.fsdp3_launch_comm_first=true" not in output
+    assert output == _run(
+        tmp_path, 4, *args, "--fsdp3-strong-sync", "--no-launch-comm-first", "--dry-run", entry=entry
+    )
+    disabled = _run(tmp_path, 4, *args, "--no-fsdp3-strong-sync", "--dry-run", entry=entry)
+    assert "ddp.fsdp3_strong_sync=true" not in disabled
+    assert disabled.count("model.cuda_graph_impl=full_iteration") == count
 
 
 @pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
 def test_launch_comm_first(tmp_path: Path, entry: str) -> None:
-    """Default to eager launch waits and restore full graphs on opt-out."""
+    """Explicit launch waits select eager mode independently of the GPU barrier."""
     args = ("--compare",) if "no_overlap" in entry else ("--case", "3")
-    output = _run(tmp_path, 4, *args, "--dry-run", entry=entry)
     count = 5 if "_pause" in entry else 3 if "--compare" in args else 1
-    assert "ddp.fsdp3_strong_sync=true" not in output
-    assert output.count("model.cuda_graph_impl=none") == count
-    assert output.count("ddp.fsdp3_launch_comm_first=true") == count - int("--compare" in args)
-    assert output == _run(tmp_path, 4, *args, "--launch-comm-first", "--dry-run", entry=entry)
-    graphs = _run(tmp_path, 4, *args, "--no-launch-comm-first", "--dry-run", entry=entry)
-    assert "ddp.fsdp3_launch_comm_first=true" not in graphs
-    assert graphs.count("model.cuda_graph_impl=full_iteration") == count
+    for extra in [(), ("--no-fsdp3-strong-sync",)]:
+        output = _run(tmp_path, 4, *args, *extra, "--launch-comm-first", "--dry-run", entry=entry)
+        assert output.count("ddp.fsdp3_strong_sync=true") == (0 if extra else count)
+        assert output.count("model.cuda_graph_impl=none") == count
+        assert output.count("ddp.fsdp3_launch_comm_first=true") == count - int("--compare" in args)
 
 
 def test_nsys_all_nodes(tmp_path: Path) -> None:
