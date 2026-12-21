@@ -69,6 +69,24 @@ the authoritative rules. For judgment calls not covered by tooling, see
 
 ## Testing
 
+**Review these four settings before creating a new test script.**
+
+Enable all four by default for applicable training tests. Check the actual
+launch command and resolved configuration for each case, including wrappers.
+
+- Use CUDA Graphs. For persistent FSDP3, select full-iteration capture.
+- Enable communication first (`fsdp3_launch_comm_first`). Verify the launch
+  dependency for the selected eager or graph path.
+- Enable RMSNorm SM margin. Check forward and backward separately and size
+  the reservation for the concurrent communication CTAs on the target GPU.
+- Enable FSDP3 strong synchronization (`fsdp3_strong_sync`) at forward and
+  backward layer boundaries.
+
+Document the effective settings and any intentional exceptions in the test
+plan. If applicability, compatibility, or the correct margin is uncertain,
+ask the user before choosing a value or disabling a feature. Never silently
+fall back to eager execution or drop a requested setting.
+
 **Git synchronization is mandatory for every SuperPOD test and retry.**
 
 1. Make code and script changes locally. Commit and push them to the corresponding
