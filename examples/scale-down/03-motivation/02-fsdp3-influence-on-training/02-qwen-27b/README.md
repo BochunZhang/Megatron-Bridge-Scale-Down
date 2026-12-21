@@ -66,19 +66,21 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 
 在 V4 persistent 主循环里，AG 每个 warp 每发完一组 8 次 STMC store、RS 每完成 8 次 LDMC load，分别通过 clock64 忙等指定周期。0 关闭该方向的等待。周期随 SM 时钟换算，不能将其当成整个 collective 的固定延时。
 
-## H20 多档 pause 扫描
+## H20 和 H800 多档 pause 扫描
 
-在 H20 单节点上运行，4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA。普通入口保留五个固定 case，扫描入口只跑 Case 3、4、5，默认共 15 组。用 `--case 3`、`--case 4` 或 `--case 5` 可只扫其中一种模式。自定义列表与 GB200 扫描入口相同，不追加零暂停基线。
+在 H20 或 H800 单节点上运行，4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA。普通入口保留五个固定 case，扫描入口只跑 Case 3、4、5，默认共 15 组。用 `--case 3`、`--case 4` 或 `--case 5` 可只扫其中一种模式。自定义列表与 GB200 扫描入口相同，不追加零暂停基线。
 
 ```bash
 bash run_h20.sh --gpu 4 --cta 1
 bash run_h20_pause.sh --gpu 4 --cta 1
 bash run_h20_pause.sh --gpu 8 --cta 2 --case 5 --dry-run
+bash run_h800_pause.sh --gpu 4 --cta 1
+bash run_h800_pause.sh --gpu 8 --cta 2 --case 5 --dry-run
 ```
 
 AG 取对应 GPU/CTA 固定周期的 50%、75%、100%、125%、150%。Case 3 的 RS 为 0，Case 4 和 5 的 RS 为各档 AG 的一半。这些是待测的探索值，中心点沿用 H800 参考参数。
 
-普通训练和扫描都写入 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/h20/`。例如 4 卡、每方向 1 CTA 的下载目录分别为 `dp4-cta1-<时间戳>-simplify/` 和 `dp4-cta1-pause-<时间戳>-simplify/`，只收集各 case 的 node0 文件。
+普通训练和扫描按设备写入 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/<device>/`，其中 `<device>` 为 `h20` 或 `h800`。例如 4 卡、每方向 1 CTA 的下载目录分别为 `dp4-cta1-<时间戳>-simplify/` 和 `dp4-cta1-pause-<时间戳>-simplify/`，只收集各 case 的 node0 文件。
 
 ## GB200 多档 pause 扫描
 
@@ -153,7 +155,7 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 
 ## DDP 中间层计算对照
 
-在本目录运行 `bash run_gb200_ddp.sh --gpu 8 --nnode 2`（各节点设置 NODE_RANK 和 MASTER_ADDR），或 `bash run_h20_ddp.sh --gpu 8`。支持 --dry-run 和 --results-root。每个 DP 只需一次，无需指定 CTA。下载目录为 `dpN-ddp-YYMMDD-HHMMSS-simplify/ddp/node0/`。
+在本目录运行 `bash run_gb200_ddp.sh --gpu 8 --nnode 2`（各节点设置 NODE_RANK 和 MASTER_ADDR）、`bash run_h20_ddp.sh --gpu 8` 或 `bash run_h800_ddp.sh --gpu 8`。支持 --dry-run 和 --results-root。每个 DP 只需一次，无需指定 CTA。下载目录为 `dpN-ddp-YYMMDD-HHMMSS-simplify/ddp/node0/`。
 
 保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 使用整步图。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
 

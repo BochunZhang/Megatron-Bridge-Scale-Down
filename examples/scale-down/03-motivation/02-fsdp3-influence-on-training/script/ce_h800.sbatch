@@ -62,12 +62,43 @@ if [[ $2 == build || $2 == build-proxy ]]; then
     check_reuse reuse
     exit 0
 fi
-[[ $2 == profile || $2 == profile-v4 || $2 == profile-proxy ]]
+[[ $2 == profile || $2 == profile-v4 || $2 == profile-proxy || $2 == profile-qwen ]]
 out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 "$NSYS_BIN" --version
 nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
+if [[ $2 == profile-qwen ]]; then
+    dp=$3
+    shift 3
+    [[ $dp == 4 || $dp == 8 ]] && (( $# > 0 )) || exit 2
+    base=examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b
+    unset FSDP3_CE_AG FSDP3_SERIAL_ONLY NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
+    for spec in "$@"; do
+        mode=${spec%%:*}
+        cta=${spec#*:}
+        args=(--gpu "$dp" --results-root "$out")
+        case $mode in
+            ddp) entry=run_h800_ddp.sh ;;
+            pause) entry=run_h800_pause.sh; args+=(--cta "$cta") ;;
+            compare) entry=run_h800_no_overlap.sh; args+=(--cta "$cta" --compare) ;;
+            [0-5]) entry=run_h800.sh; args+=(--cta "$cta" --case "$mode") ;;
+            *) exit 2 ;;
+        esac
+        echo "DP=$dp spec=$spec" | tee -a "$out/settings.txt"
+        check_reuse "$mode-$cta"
+        rc=0
+        bash "$base/$entry" "${args[@]}" || rc=$?
+        sha256sum -c "$job/extensions.sha256"
+        sha256sum -c "$job/sdk.sha256"
+        (( rc == 0 )) || exit "$rc"
+    done
+    for log in "$out"/*-simplify/*/node0/train.log; do
+        grep -Eq 'iteration +10/ +10 .*number of skipped iterations: +0 .*number of nan iterations: +0' "$log"
+    done
+    sha256sum "$out"/*-simplify/*/node0/*.nsys-rep > "$out/reports.sha256"
+    exit 0
+fi
 if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
     dp=$3
     [[ $dp == 4 || $dp == 8 ]] || exit 2

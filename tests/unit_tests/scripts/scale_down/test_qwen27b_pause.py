@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GB200 and H20 pause sweep scheduling and report-only packaging."""
+"""GB200, H20 and H800 pause sweep scheduling and report-only packaging."""
 
 import os
 import re
@@ -70,9 +70,10 @@ def test_sweep(tmp_path: Path, gpu: int, center: int) -> None:
 
 
 @pytest.mark.parametrize("gpu,cta,center", [(4, 1, 3328), (4, 2, 7168), (4, 4, 15616), (8, 1, 6144), (8, 2, 14336)])
-def test_h20_sweep(tmp_path: Path, gpu: int, cta: int, center: int) -> None:
-    """Bracket each H20 preset and keep all three modes on the same device subset."""
-    output = _run(tmp_path, gpu, "--cta", str(cta), "--dry-run", entry="run_h20_pause.sh")
+@pytest.mark.parametrize("device", ["h20", "h800"])
+def test_hopper_sweep(tmp_path: Path, device: str, gpu: int, cta: int, center: int) -> None:
+    """Bracket each Hopper preset and keep all three modes on the same device subset."""
+    output = _run(tmp_path, gpu, "--cta", str(cta), "--dry-run", entry=f"run_{device}_pause.sh")
     rows = re.findall(r"mode=(\d+)-\S+ AG_pause=(\d+) RS_pause=(\d+)", output)
     assert rows == [
         (mode, str(ag), str(0 if mode == "03" else ag // 2))
@@ -82,11 +83,11 @@ def test_h20_sweep(tmp_path: Path, gpu: int, cta: int, center: int) -> None:
     assert f"dp{gpu}-cta{cta}-pause-261220-123456-simplify" in output
     assert output.count("--export=none --stats=false") == 15
     assert output.count("model.kv_channels=128") == 15
-    if gpu == 4:
+    if device == "h20" and gpu == 4:
         assert "CUDA_VISIBLE_DEVICES=0,1,2,3" in output
 
 
-@pytest.mark.parametrize("device", ["gb200", "h20"])
+@pytest.mark.parametrize("device", ["gb200", "h20", "h800"])
 @pytest.mark.parametrize("suffix,expected", [("", 1), ("_pause", 5)])
 def test_report_only(tmp_path: Path, device: str, suffix: str, expected: int) -> None:
     """Exercise both launchers through report validation and simplify collection."""
@@ -99,7 +100,7 @@ def test_report_only(tmp_path: Path, device: str, suffix: str, expected: int) ->
     assert not list(tmp_path.rglob("*.sqlite"))
 
 
-@pytest.mark.parametrize("device,gpu", [("gb200", 16), ("h20", 4)])
+@pytest.mark.parametrize("device,gpu", [("gb200", 16), ("h20", 4), ("h800", 4), ("h800", 8)])
 def test_ddp_baseline(tmp_path: Path, device: str, gpu: int) -> None:
     """Keep layer backward free of DP overlap and enable CUDA graphs."""
     output = _run(tmp_path, gpu, "--dry-run", entry=f"run_{device}_ddp.sh")
@@ -124,7 +125,7 @@ def test_ddp_baseline(tmp_path: Path, device: str, gpu: int) -> None:
     assert "overlap_grad_reduce=true" not in output
 
 
-@pytest.mark.parametrize("device", ["gb200", "h20"])
+@pytest.mark.parametrize("device", ["gb200", "h20", "h800"])
 def test_ddp_package(tmp_path: Path, device: str) -> None:
     """Collect a single DDP report and its NVLink sampling configuration."""
     _run(tmp_path, 4, entry=f"run_{device}_ddp.sh")

@@ -3,14 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 device=${1:?Expected H20, H800 or GB200}
+case "$device" in H20|H800|GB200) ;; *) echo "Unsupported device: $device" >&2; exit 2 ;; esac
 shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 device_tag=$(echo "$device" | tr '[:upper:]' '[:lower:]')
 sweep_suffix=
-if [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --pause-sweep ]]; then
+if [[ ${1:-} == --pause-sweep ]]; then
     sweep_suffix=-pause
     shift
-elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --ddp ]]; then
+elif [[ ${1:-} == --ddp ]]; then
     sweep_suffix=-ddp
     shift
 elif [[ ${1:-} == --no-overlap ]]; then
@@ -107,9 +108,9 @@ elif [[ $sweep_suffix == -no-overlap ]]; then
     schedule=(no-overlap)
     if [[ $selected == compare ]]; then schedule+=(serial 0:0); fi
 elif [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
-    # H20 brackets its training preset. GB200 also covers historical NVLS balance points.
+    # H20 and H800 bracket their training presets. GB200 also covers historical NVLS balance points.
     case "$device:$gpu/$cta" in
-        H20:*) periods=("$((ag / 2))" "$((ag * 3 / 4))" "$ag" "$((ag * 5 / 4))" "$((ag * 3 / 2))") ;;
+        H20:*|H800:*) periods=("$((ag / 2))" "$((ag * 3 / 4))" "$ag" "$((ag * 5 / 4))" "$((ag * 3 / 2))") ;;
         GB200:4/1) periods=(2048 2560 3072 3328 4096) ;;
         GB200:4/2) periods=(2560 3072 4096 6144 7168) ;;
         GB200:4/4) periods=(3072 6144 10240 14336 15616) ;;
