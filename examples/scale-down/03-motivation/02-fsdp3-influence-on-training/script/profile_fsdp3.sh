@@ -161,12 +161,11 @@ profile_fsdp3() {
         unset NCCL_SYM_CTAS NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
     else
         export NCCL_SYM_CTAS=$ctas
-        source "$baseline/07-fsdp3-multimem/persistent_margin.sh"
     fi
     export NCCL_COMM_SPLIT_SHARE_RESOURCES=0
     unset NCCL_ALGO NCCL_PROTO
     local -a flags
-    local dual
+    local margin
     local -a command
     local result report label
     echo "Results: $out (node $rank of $nodes, $per_node GPUs per node, ${#schedule[@]} cases)"
@@ -187,19 +186,22 @@ profile_fsdp3() {
             esac
             cycles=${pair%:*}
             rs=${pair#*:}
-            dual=false
             flags=(--fsdp 3 --grad-comm-dtype bf16 --symmetric --multimem --persistent --fsdp3-rs-pause-cycles "$rs")
             flags+=(--fsdp3-ag-pause-cycles "$cycles")
             # Positional Slurm jobs still consume the exported interval files.
             if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
             if [[ $mode == 00-no-overlap ]]; then
                 flags+=(--override ddp.fsdp3_no_overlap=true)
-            elif [[ $mode == *overlap* ]]; then
-                dual=true
-                flags+=(--fsdp3-ag-rs-overlap)
-            fi
-            if [[ $device != GB200 ]]; then
-                set_hopper_persistent_margin "$dp" "$dual"
+                unset NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN
+            else
+                # Serial AG/RS reuse the same CTAs. Concurrent AG/RS need both sets.
+                margin=$ctas
+                if [[ $mode == *overlap* ]]; then
+                    flags+=(--fsdp3-ag-rs-overlap)
+                    margin=$((2 * ctas))
+                fi
+                export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin
+                export NVTE_BWD_LAYERNORM_SM_MARGIN=$margin
             fi
             label="$mode-ag${cycles}-rs${rs}"
             report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas${sweep_suffix:-}-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
