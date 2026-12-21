@@ -127,8 +127,10 @@ profile_fsdp3() {
     for arg in "$@"; do
         if [[ $arg == --dry-run ]]; then dry=true; fi
     done
+    local legacy_output=$legacy
+    if [[ $device == H20 ]]; then legacy_output=false; fi
     # Positional Slurm jobs count reports under their own fixed output root.
-    if [[ $legacy == false || -z ${RESULTS_ROOT:-} ]]; then
+    if [[ $legacy_output == false || -z ${RESULTS_ROOT:-} ]]; then
         local NNODES=$nodes NODE_RANK=$rank MASTER_ADDR=${MASTER_ADDR:-${DLC_MASTER_ADDR:-}} MASTER_PORT=${MASTER_PORT:-29501}
         source "$root/scripts/scale-down/common/run_timestamp_and_logs.sh"
         if (( nodes > 1 )) && [[ $dry == false && -z ${RUN_TIME:-} ]]; then
@@ -177,7 +179,7 @@ profile_fsdp3() {
         dual=false
         flags=(--persistent --cuda-graph on --nvlink-only --fsdp3-rs-pause-cycles "$rs")
         # Positional Slurm jobs still consume the exported interval files.
-        if [[ $device == GB200 || $legacy == false ]]; then flags+=(--no-postprocess); fi
+        if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
         if [[ $mode == *overlap* ]]; then
             dual=true
             flags+=(--fsdp3-ag-rs-overlap)
@@ -188,7 +190,7 @@ profile_fsdp3() {
         label="$mode-ag${cycles}-rs${rs}"
         report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas${sweep_suffix:-}-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
         # Existing Slurm consumers glob the original serial directory.
-        if [[ $legacy == true && $mode == 01-serial ]]; then label=serial; fi
+        if [[ $legacy_output == true && $mode == 01-serial ]]; then label=serial; fi
         echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
         command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --fsdp3-ag-pause-cycles "$cycles" \
             --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
@@ -218,7 +220,7 @@ profile_fsdp3() {
             failed=1
         fi
     done
-    if [[ $rank == 0 && $legacy == false && $failed == 0 ]]; then
+    if [[ $rank == 0 && $legacy_output == false && $failed == 0 ]]; then
         if [[ $dry == true ]]; then
             echo "Planned download: $out-simplify"
         else

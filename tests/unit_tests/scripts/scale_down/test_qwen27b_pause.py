@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GB200 pause sweep scheduling and report-only packaging."""
+"""GB200 and H20 pause sweep scheduling and report-only packaging."""
 
 import os
 import re
@@ -19,9 +19,11 @@ CASES = (
 
 
 def _run(root: Path, gpu: int, *args: str, entry: str = "run_gb200_pause.sh") -> str:
+    device = "H20" if entry.startswith("run_h20") else "GB200"
+    local_gpus = 8 if device == "H20" else 4
     for name, body in {
         "ip": "echo 1: lo inet 127.0.0.1/8",
-        "nvidia-smi": 'for i in 0 1 2 3; do echo "$i, GPU-$i, GB200"; done',
+        "nvidia-smi": f'for ((i=0; i<{local_gpus}; i++)); do echo "$i, GPU-$i, {device}"; done',
         "nsys": """
 if [[ $1 == --version ]]; then echo 'NVIDIA Nsight Systems version 2026.6.1'; exit; fi
 [[ $1 == profile && " $* " == *" --export=none --stats=false "* ]] || exit 42
@@ -44,7 +46,8 @@ echo training
         FSDP3_PERSISTENT_NCCL_LIB=str(root / "mock.so"),
     )
     (root / "mock.so").touch()
-    command = ["bash", str(CASES / entry), "--gpu", str(gpu), "--nnode", str(gpu // 4), "--results-root", str(root)]
+    nodes = max(1, gpu // local_gpus)
+    command = ["bash", str(CASES / entry), "--gpu", str(gpu), "--nnode", str(nodes), "--results-root", str(root)]
     result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout + result.stderr
@@ -66,10 +69,28 @@ def test_sweep(tmp_path: Path, gpu: int, center: int) -> None:
     assert output.count("--export=none --stats=false") == 15
 
 
+@pytest.mark.parametrize("gpu,cta,center", [(4, 1, 3328), (4, 2, 7168), (4, 4, 15616), (8, 1, 6144), (8, 2, 14336)])
+def test_h20_sweep(tmp_path: Path, gpu: int, cta: int, center: int) -> None:
+    """Bracket each H20 preset and keep all three modes on the same device subset."""
+    output = _run(tmp_path, gpu, "--cta", str(cta), "--dry-run", entry="run_h20_pause.sh")
+    rows = re.findall(r"mode=(\d+)-\S+ AG_pause=(\d+) RS_pause=(\d+)", output)
+    assert rows == [
+        (mode, str(ag), str(0 if mode == "03" else ag // 2))
+        for ag in (center * i // 4 for i in range(2, 7))
+        for mode in ("03", "04", "05")
+    ]
+    assert f"dp{gpu}-cta{cta}-pause-261220-123456-simplify" in output
+    assert output.count("--export=none --stats=false") == 15
+    assert output.count("model.kv_channels=128") == 15
+    if gpu == 4:
+        assert "CUDA_VISIBLE_DEVICES=0,1,2,3" in output
+
+
+@pytest.mark.parametrize("device", ["gb200", "h20"])
 @pytest.mark.parametrize("suffix,expected", [("", 1), ("_pause", 5)])
-def test_report_only(tmp_path: Path, suffix: str, expected: int) -> None:
+def test_report_only(tmp_path: Path, device: str, suffix: str, expected: int) -> None:
     """Exercise both launchers through report validation and simplify collection."""
-    _run(tmp_path, 4, "--case", "5", entry=f"run_gb200{suffix}.sh")
+    _run(tmp_path, 4, "--case", "5", entry=f"run_{device}{suffix}.sh")
     tag = "-pause" if suffix else ""
     compact = tmp_path / f"dp4-cta1{tag}-261220-123456-simplify"
     assert len(list(compact.glob("05-*/node0/*.nsys-rep"))) == expected

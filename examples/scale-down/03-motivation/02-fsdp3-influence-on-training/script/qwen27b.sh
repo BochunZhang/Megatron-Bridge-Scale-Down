@@ -7,7 +7,7 @@ shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 device_tag=$(echo "$device" | tr '[:upper:]' '[:lower:]')
 sweep_suffix=
-if [[ $device == GB200 && ${1:-} == --pause-sweep ]]; then
+if [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --pause-sweep ]]; then
     sweep_suffix=-pause
     shift
 fi
@@ -77,17 +77,17 @@ esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
 if [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
-    # GB200 NVLS microbenchmark balance points, bracketed on both sides.
-    # Smaller groups used different CTA counts, so also cover the existing presets.
-    case "$gpu/$cta" in
-        4/1) periods=(2048 2560 3072 3328 4096) ;;
-        4/2) periods=(2560 3072 4096 6144 7168) ;;
-        4/4) periods=(3072 6144 10240 14336 15616) ;;
-        8/1) periods=(2048 3072 4096 5120 6144) ;;
-        8/2) periods=(3072 6144 8192 12288 14336) ;;
-        16/1) periods=(1024 2560 3072 4096 5120) ;;
-        32/1) periods=(4096 6144 7168 8192 10240) ;;
-        64/1) periods=(8192 14336 16384 18432 22528) ;;
+    # H20 brackets its training preset. GB200 also covers historical NVLS balance points.
+    case "$device:$gpu/$cta" in
+        H20:*) periods=("$((ag / 2))" "$((ag * 3 / 4))" "$ag" "$((ag * 5 / 4))" "$((ag * 3 / 2))") ;;
+        GB200:4/1) periods=(2048 2560 3072 3328 4096) ;;
+        GB200:4/2) periods=(2560 3072 4096 6144 7168) ;;
+        GB200:4/4) periods=(3072 6144 10240 14336 15616) ;;
+        GB200:8/1) periods=(2048 3072 4096 5120 6144) ;;
+        GB200:8/2) periods=(3072 6144 8192 12288 14336) ;;
+        GB200:16/1) periods=(1024 2560 3072 4096 5120) ;;
+        GB200:32/1) periods=(4096 6144 7168 8192 10240) ;;
+        GB200:64/1) periods=(8192 14336 16384 18432 22528) ;;
     esac
     [[ $selected == all || $selected =~ ^[345]$ ]] || fail "Pause sweep requires --case all, 3, 4 or 5"
     schedule=()

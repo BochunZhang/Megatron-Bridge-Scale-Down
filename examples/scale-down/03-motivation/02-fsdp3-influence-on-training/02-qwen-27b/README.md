@@ -66,6 +66,20 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 
 在 V4 persistent 主循环里，AG 每个 warp 每发完一组 8 次 STMC store、RS 每完成 8 次 LDMC load，分别通过 clock64 忙等指定周期。0 关闭该方向的等待。周期随 SM 时钟换算，不能将其当成整个 collective 的固定延时。
 
+## H20 多档 pause 扫描
+
+在 H20 单节点上运行，4 卡支持每方向 1/2/4 CTA，8 卡支持 1/2 CTA。普通入口保留五个固定 case，扫描入口只跑 Case 3、4、5，默认共 15 组。用 `--case 3`、`--case 4` 或 `--case 5` 可只扫其中一种模式。自定义列表与 GB200 扫描入口相同，不追加零暂停基线。
+
+```bash
+bash run_h20.sh --gpu 4 --cta 1
+bash run_h20_pause.sh --gpu 4 --cta 1
+bash run_h20_pause.sh --gpu 8 --cta 2 --case 5 --dry-run
+```
+
+AG 取对应 GPU/CTA 固定周期的 50%、75%、100%、125%、150%。Case 3 的 RS 为 0，Case 4 和 5 的 RS 为各档 AG 的一半。这些是待测的探索值，中心点沿用 H800 参考参数。
+
+普通训练和扫描都写入 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/h20/`。例如 4 卡、每方向 1 CTA 的下载目录分别为 `dp4-cta1-<时间戳>-simplify/` 和 `dp4-cta1-pause-<时间戳>-simplify/`，只收集各 case 的 node0 文件。
+
 ## GB200 多档 pause 扫描
 
 每个节点使用与 `run_gb200.sh` 相同的参数。下列命令分别演示完整扫描、只跑 Case 3、预览命令。
@@ -125,9 +139,9 @@ gb200/
         └── config.yaml
 ```
 
-节点 0 完成本次全部所选 case 后，脚本按上面的文件清单收集已有文件并打印下载路径。精简目录保留原始 Nsys 报告用于本地分析，排除 SQLite、其他节点和 TensorBoard 等目录。完整目录保留各节点原始产物。若训练失败、报告或训练日志缺失，则不发布精简目录。旧位置参数 Slurm 作业沿用原有归档流程。
+节点 0 完成本次全部所选 case 后，脚本按上面的文件清单收集已有文件并打印下载路径。精简目录保留原始 Nsys 报告用于本地分析，排除 SQLite、其他节点和 TensorBoard 等目录。完整目录保留各节点原始产物。若训练失败、报告或训练日志缺失，则不发布精简目录。H20 旧位置参数也生成精简目录，原有 H800 Slurm 作业沿用原归档流程。
 
-各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步，保留 20 kHz NVLink 计数器和 nvlink.config。两个 GB200 入口均关闭 SQLite 和 CSV 导出，后续可在本地从原始报告重新生成。启动前打印日志和报告路径。默认报告名示例：
+各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。节点 0 采集第 7–8 步，保留 20 kHz NVLink 计数器和 nvlink.config。GB200 和 H20 的普通与扫描入口均关闭 SQLite 和 CSV 导出，后续可在本地从原始报告重新生成。启动前打印日志和报告路径。默认报告名示例：
 
 ```text
 qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-261220-203456.nsys-rep
