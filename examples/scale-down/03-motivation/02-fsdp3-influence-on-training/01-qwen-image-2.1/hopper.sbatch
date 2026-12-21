@@ -4,7 +4,7 @@
 # Submit from a fresh job directory with clean bridge/ and mcore/ checkouts,
 # sources.txt (repo branch SHA) and sdk.sha256 (persistent NCCL header and library).
 # Export NCCL_PREFIX and SCALE_DOWN_ENV_NAME. Pass the stack env.sh as $1.
-# Run "build" on CPU before submitting "profile DP CTAS" on H800.
+# Run "build" on CPU before submitting "profile DP CTAS [precision|qwen27b]" on H800.
 set -eo pipefail
 umask 077
 job=$PWD
@@ -17,7 +17,11 @@ while read -r repo branch sha; do
     test "$(git -C "$repo" rev-parse HEAD)" = "$sha"
     test -z "$(git -C "$repo" status --porcelain)"
 done < sources.txt
+if [[ $2 == build && ! -e sdk.sha256 ]]; then
+    cp "${SDK_MANIFEST:?}" sdk.sha256
+fi
 sha256sum -c sdk.sha256
+grep -aqF '2.32.3-persistent-multimem-ag-rs-v4-wait+cuda' "$prefix/lib/libnccl.so.2"
 export MEGATRON_LM_DIR="$job/mcore" PYTHONPATH="$job/mcore:$job/bridge/src" PYTHONDONTWRITEBYTECODE=1
 export FSDP3_PERSISTENT_NCCL_LIB="$prefix/lib/libnccl.so.2"
 test -r "$prefix/include/nccl.h" && test -r "$prefix/lib/libnccl.so" || exit 1
@@ -26,6 +30,7 @@ export CPATH="$prefix/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$prefix/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID MAX_JOBS=8
+test "$(realpath "$job/mcore/megatron/core")" = "$job/mcore/megatron/core"
 cd "$job/bridge"
 core="$MEGATRON_LM_DIR/megatron/core"
 allocator() {
@@ -58,6 +63,7 @@ fi
 dp=$3
 export NCCL_SYM_CTAS=$4
 sha256sum -c "$job/extensions.sha256"
+trap 'sha256sum -c "$job/extensions.sha256" "$job/sdk.sha256" || exit 1' EXIT
 allocator preflight
 grep -F 'ninja: no work to do.' "$job/preflight-allocator.log"
 sha256sum -c "$job/extensions.sha256" "$job/sdk.sha256"
@@ -77,7 +83,34 @@ for name, root in [("megatron.bridge", "bridge/src"), ("megatron.core", "mcore")
 PY
 nvidia-smi -q > "$out/inventory.txt"
 export RESULTS_ROOT="$out"
-bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/01-qwen-image-2.1/run_h800.sh --gpu "$dp" --cta "$4"
-sha256sum -c "$job/extensions.sha256" "$job/sdk.sha256"
-find "$out" -name '*.nsys-rep' -size +0c > "$out/reports.txt"
-test "$(wc -l < "$out/reports.txt")" -eq 9
+base=examples/scale-down/03-motivation/02-fsdp3-influence-on-training
+case ${5:-legacy} in
+    qwen27b)
+        expected=5
+        bash "$base/02-qwen-27b/run_h800.sh" --gpu "$dp" --cta "$4"
+        ;;
+    legacy)
+        expected=9
+        bash "$base/01-qwen-image-2.1/run_h800.sh" --gpu "$dp" --cta "$4"
+        ;;
+    bf16|fp8-linear|fp8-linear-fp8-dpa)
+        expected=12
+        bash "$base/01-qwen-image-2.1/run_h800.sh" --gpu "$dp" --cta "$4" --precision "$5" --include-no-overlap
+        ;;
+    *) exit 2 ;;
+esac
+find "$out" -name '*-simplify' -prune -o -name '*.nsys-rep' -size +0c -print > "$out/reports.txt"
+test "$(wc -l < "$out/reports.txt")" -eq "$expected"
+while read -r report; do
+    dir=$(dirname "$report")
+    grep -q 'v4-wait+cuda' "$dir/train.log"
+    grep -q 'Capture CUDA graph for training' "$dir/train.log"
+    grep -Eq 'cuda_graph_impl: .?full_iteration' "$dir/config.yaml"
+    grep -Eq 'fsdp3_strong_sync: true' "$dir/config.yaml"
+    if [[ $dir == */no-overlap-* ]]; then
+        grep -q 'fsdp3_no_overlap: true' "$dir/config.yaml"
+        grep -q 'fsdp3_launch_comm_first: false' "$dir/config.yaml"
+    else
+        grep -q 'fsdp3_launch_comm_first: true' "$dir/config.yaml"
+    fi
+done < "$out/reports.txt"

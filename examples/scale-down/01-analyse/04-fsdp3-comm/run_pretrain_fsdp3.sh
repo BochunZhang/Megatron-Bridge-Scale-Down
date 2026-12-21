@@ -389,8 +389,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$MODEL" == qwen-image-2.1 ]]; then
-    [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" == bf16 && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$FSDP_LEVEL" == 3 ]] ||
-        { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 FSDP3 TP=CP=1" >&2; exit 2; }
+    [[ "$RESOLUTION" =~ ^(512|768|1024)$ && "$DTYPE" =~ ^(bf16|fp8-linear|fp8-linear-fp8-dpa)$ && "$TENSOR_PARALLEL" == 1 && "$CONTEXT_PARALLEL" == 1 && "$FSDP_LEVEL" == 3 ]] ||
+        { echo "Qwen-Image needs --resolution 512|768|1024 and BF16 or tensorwise FP8 FSDP3 TP=CP=1" >&2; exit 2; }
     joint=$((256 + (RESOLUTION / 16)**2))
     [[ -z "$SEQ_LENGTH" || "$SEQ_LENGTH" == "$joint" ]] || { echo "Expected --seq $joint" >&2; exit 2; }
     SEQ_LENGTH=$joint
@@ -425,7 +425,7 @@ DENSE=false
 [[ "${MODEL}" == 27b || "${MODEL}" == qwen38-27b || "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]] && DENSE=true
 RECIPE="${RECIPE:-${DEFAULT_RECIPE}}"
 case "${DTYPE}" in
-    fp8-linear) [[ "$MODEL" == gemma* ]] || { echo "fp8-linear is for Gemma" >&2; exit 2; };;
+    fp8-linear) [[ "$MODEL" == gemma* || "$MODEL" == qwen-image-2.1 ]] || { echo "fp8-linear is for Gemma or Qwen-Image" >&2; exit 2; };;
     bf16|mxfp8|nvfp4|fp8-linear-fp8-dpa|mxfp8-linear-fp8-dpa|nvfp4-linear-fp8-dpa) ;;
     *) echo "Unsupported --precision ${DTYPE}. See --help for supported modes." >&2; exit 2;;
 esac
@@ -952,8 +952,10 @@ case "${DISPATCHER}" in
 esac
 case "${DTYPE}" in
     fp8-linear)
+        gather_fp8=false
+        if [[ "$MODEL" == qwen-image-2.1 ]]; then gather_fp8=true; fi
         OVERRIDES+=("mixed_precision.fp8=hybrid" "mixed_precision.fp8_recipe=tensorwise"
-            "mixed_precision.fp8_param_gather=false" "mixed_precision.fp8_dot_product_attention=false")
+            "mixed_precision.fp8_param_gather=$gather_fp8" "mixed_precision.fp8_dot_product_attention=false")
         ;;
     fp8-linear-fp8-dpa)
         OVERRIDES+=("mixed_precision.fp8=hybrid" "mixed_precision.fp8_recipe=tensorwise"

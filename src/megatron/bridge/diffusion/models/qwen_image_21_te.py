@@ -14,6 +14,7 @@
 
 """Megatron-Core Transformer Engine operators for the Qwen-Image DiT."""
 
+from contextlib import AbstractContextManager
 from copy import copy
 
 from megatron.core.extensions.transformer_engine import (
@@ -23,6 +24,7 @@ from megatron.core.extensions.transformer_engine import (
     TENorm,
     TERowParallelLinear,
 )
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -50,6 +52,10 @@ class QwenImage21TEOps:
 
     def __init__(self, config: TransformerConfig):
         self.config = config
+
+    def layer_context(self, index: int, *, is_init: bool) -> AbstractContextManager:
+        """Quantize DiT weights and run each block with the configured DPA precision."""
+        return get_fp8_context(self.config, index, is_init=is_init)
 
     def attention(self, layer_number: int, mode: str) -> nn.Module:
         """Keep a separate TE window configuration per mask type."""

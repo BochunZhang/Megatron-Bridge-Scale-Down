@@ -32,6 +32,7 @@ from megatron.bridge.recipes.common import _pretrain_common
 from megatron.bridge.training.comm_overlap import CommOverlapConfig
 from megatron.bridge.training.config import TokenizerConfig
 from megatron.bridge.training.losses import create_masked_next_token_loss_function
+from megatron.bridge.training.mixed_precision import bf16_mixed
 
 
 class _Unit(TransformerLayer):
@@ -50,6 +51,12 @@ def _wrap_layers(models):
     for model in models:
         blocks = model.transformer.transformer_blocks
         for i, (key, layer) in enumerate(list(blocks.named_children()), 1):
+            if model.config.fp8:
+                from megatron.core.fp8_utils import is_float8tensor
+
+                weights = [p for p in layer.parameters() if p.ndim == 2]
+                if not weights or not all(is_float8tensor(p) for p in weights):
+                    raise RuntimeError(f"Expected FP8 linear weights for FSDP All-Gather in DiT layer {i}")
             blocks.add_module(key, _Unit(model.config, i, layer))
         if len(list(blocks.children())) != model.config.num_layers:
             raise RuntimeError("Unexpected FSDP layer count")
@@ -115,6 +122,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     size, layers, mbs = map(int, sys.argv[1:4])
     cfg = _pretrain_common()
+    # Resolve the recipe name before OmegaConf applies nested FP8 overrides.
+    cfg.mixed_precision = bf16_mixed()
     cfg.model = provider_from_config(
         dict(
             num_attention_heads=32,
