@@ -190,9 +190,10 @@ profile_fsdp3() {
             flags+=(--fsdp3-ag-pause-cycles "$cycles")
             # Positional Slurm jobs still consume the exported interval files.
             if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
+            unset NVTE_FWD_LAYERNORM_SM_MARGIN
             if [[ $mode == 00-no-overlap ]]; then
                 flags+=(--override ddp.fsdp3_no_overlap=true)
-                unset NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN
+                unset NVTE_BWD_LAYERNORM_SM_MARGIN
             else
                 # Serial AG/RS reuse the same CTAs. Concurrent AG/RS need both sets.
                 margin=$ctas
@@ -200,7 +201,6 @@ profile_fsdp3() {
                     flags+=(--fsdp3-ag-rs-overlap)
                     margin=$((2 * ctas))
                 fi
-                export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin
                 export NVTE_BWD_LAYERNORM_SM_MARGIN=$margin
             fi
             label="$mode-ag${cycles}-rs${rs}"

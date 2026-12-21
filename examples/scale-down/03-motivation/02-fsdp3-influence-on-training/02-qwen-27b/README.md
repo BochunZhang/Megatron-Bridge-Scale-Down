@@ -12,7 +12,7 @@ H20 每节点用 4 卡时，如果有 8 卡可见，脚本按 `CUDA_VISIBLE_DEVI
 
 `--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
 
-GB200、H20 和 H800 的 FSDP3 测试按每个 case 设置 RMSNorm 前向和反向的 SM margin（`NVTE_FWD_LAYERNORM_SM_MARGIN` 和 `NVTE_BWD_LAYERNORM_SM_MARGIN`）。no-overlap 清除这两个变量，串行预留 `--cta` 个 SM，并行预留 `2 × --cta` 个 SM。pause 不改变预留数量。可在各 case 的 `command.txt` 中核对。
+GB200、H20 和 H800 的 FSDP3 测试清除前向 margin（`NVTE_FWD_LAYERNORM_SM_MARGIN`），仅按通信模式设置 RMSNorm 反向 margin（`NVTE_BWD_LAYERNORM_SM_MARGIN`）。no-overlap 清除反向 margin，串行预留 `--cta` 个 SM，并行预留 `2 × --cta` 个 SM。pause 不改变预留数量。可在各 case 的 `command.txt` 中核对。
 
 单节点按可见 GPU 数选择一条执行。
 

@@ -81,8 +81,8 @@ def test_hopper_sweep(tmp_path: Path, device: str, gpu: int, cta: int, center: i
         for mode in ("03", "04", "05")
     ]
     expected = [str(cta if mode == "04" else 2 * cta) for mode, _, _ in rows]
-    for direction in ("FWD", "BWD"):
-        assert re.findall(rf"NVTE_{direction}_LAYERNORM_SM_MARGIN=(\d+)", output) == expected
+    assert "NVTE_FWD_LAYERNORM_SM_MARGIN" not in output
+    assert re.findall(r"NVTE_BWD_LAYERNORM_SM_MARGIN=(\d+)", output) == expected
     assert f"dp{gpu}-cta{cta}-pause-261220-123456-simplify" in output
     assert output.count("--export=none --stats=false") == 15
     assert output.count("model.kv_channels=128") == 15
@@ -169,9 +169,8 @@ def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
     ]
     for i, path in enumerate(cases):
         cmd = path.read_text()
-        for direction in ("FWD", "BWD"):
-            name = f"NVTE_{direction}_LAYERNORM_SM_MARGIN"
-            assert re.findall(rf"{name}=(\d+)", cmd) == ([str(i)] if i else [])
+        assert "NVTE_FWD_LAYERNORM_SM_MARGIN" not in cmd
+        assert re.findall(r"NVTE_BWD_LAYERNORM_SM_MARGIN=(\d+)", cmd) == ([str(i)] if i else [])
         assert ("ddp.fsdp3_no_overlap=true" in cmd) == (i == 0)
         assert ("ddp.fsdp3_ag_rs_overlap=true" in cmd) == (i == 2)
         assert "model.cuda_graph_impl=full_iteration" in cmd
