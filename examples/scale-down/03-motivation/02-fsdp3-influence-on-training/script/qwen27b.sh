@@ -20,6 +20,7 @@ elif [[ ${1:-} == --no-overlap ]]; then
 fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
+    echo "  --nsys all                 Profile every node (default: node0 only)"
     if [[ $sweep_suffix == -ddp ]]; then
         echo "Usage: bash run_${device_tag}_ddp.sh --gpu N [--nnode N] [--results-root DIR] [--dry-run]"
         echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
@@ -52,6 +53,7 @@ HELP
 }
 fail() { echo "$*" >&2; exit 2; }
 gpu= cta=1 ag_list= pairs= legacy=false selected=all
+nsys_scope=node0
 launch_comm_first=true
 strong_sync=false
 extra=()
@@ -77,13 +79,14 @@ while (( $# )); do
         --launch-comm-first) launch_comm_first=true; shift; continue ;;
         --no-launch-comm-first) launch_comm_first=false; shift; continue ;;
         --dry-run) extra+=(--dry-run); shift; continue ;;
-        --gpu|--gpus|--nnode|--nnodes|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
+        --nsys|--gpu|--gpus|--nnode|--nnodes|--cta|--case|--ag-pause-cycles|--both-pause-cycles|--results-root)
             [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1" ;;
         *) fail "Unknown option $1 (see --help)" ;;
     esac
     case $1 in
         --gpu|--gpus) gpu=$2 ;;
         --nnode|--nnodes) NNODES=$2 ;;
+        --nsys) [[ $2 == all ]] || fail "Expected --nsys all"; nsys_scope=all ;;
         --case) selected=$2 ;;
         --cta) cta=$2 ;;
         --ag-pause-cycles) ag_list=$2 ;;

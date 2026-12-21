@@ -6,6 +6,7 @@
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -18,11 +19,13 @@ CASES = (
 )
 
 
-def _run(root: Path, gpu: int, *args: str, entry: str = "run_gb200_pause.sh") -> str:
+def _run(root: Path, gpu: int, *args: str, entry: str = "run_gb200_pause.sh", node: int = 0) -> str:
     device = entry.removeprefix("run_").split("_")[0].split(".")[0].upper()
     local_gpus = {"GB200": 4, "H20": 8, "H800": gpu}[device]
+    tools = root / f"tools-{node}"
+    tools.mkdir(exist_ok=True)
     for name, body in {
-        "ip": "echo 1: lo inet 127.0.0.1/8",
+        "ip": "echo 1: lo inet 127.0.0.1/8; echo 2: bond1 inet 10.0.0.1/8",
         "nvidia-smi": f'for ((i=0; i<{local_gpus}; i++)); do echo "$i, GPU-$i, {device}"; done',
         "nsys": """
 if [[ $1 == --version ]]; then echo 'NVIDIA Nsight Systems version 2026.6.1'; exit; fi
@@ -33,16 +36,17 @@ done
 echo training
 """,
     }.items():
-        script = root / name
+        script = tools / name
         script.write_text("#!/bin/bash\n" + body + "\n")
         script.chmod(0o755)
     env = dict(
-        PATH=f"{root}:{os.environ['PATH']}",
+        PATH=f"{tools}:{os.environ['PATH']}",
         HOME=str(root),
         MASTER_ADDR="localhost",
-        NODE_RANK="0",
+        NODE_RANK=str(node),
+        FSDP3_SYNC_TIMEOUT_SECONDS="10",
         RUN_TIME="261220-123456",
-        NSYS_BIN=str(root / "nsys"),
+        NSYS_BIN=str(tools / "nsys"),
         FSDP3_PERSISTENT_NCCL_LIB=str(root / "mock.so"),
     )
     (root / "mock.so").touch()
@@ -203,3 +207,38 @@ def test_launch_comm_first(tmp_path: Path, entry: str) -> None:
     graphs = _run(tmp_path, 4, *args, "--no-launch-comm-first", "--dry-run", entry=entry)
     assert "ddp.fsdp3_launch_comm_first=true" not in graphs
     assert graphs.count("model.cuda_graph_impl=full_iteration") == count
+
+
+def test_nsys_all_nodes(tmp_path: Path) -> None:
+    """Collect both reports and trigger capture on each node's own global ranks."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [
+            pool.submit(_run, tmp_path, 8, "--case", "1", "--nsys", "all", entry="run_gb200.sh", node=node)
+            for node in range(2)
+        ]
+        for run in runs:
+            run.result()
+
+    case = tmp_path / "dp8-cta1-261220-123456-simplify/01-serial-ag0-rs0"
+    for node in range(2):
+        path = case / f"node{node}"
+        assert len(list(path.glob(f"*-node{node}-*.nsys-rep"))) == 1
+        assert (path / "nvlink.config").is_file()
+        command = (path / "command.txt").read_text().replace("\\", "")
+        ranks = ",".join(str(4 * node + i) for i in range(4))
+        assert f"profiling.profile_ranks=[{ranks}]" in command
+
+
+def test_nsys_defaults_to_node_zero(tmp_path: Path) -> None:
+    """Leave other nodes unprofiled unless the job requests all nodes."""
+    output = _run(tmp_path, 64, "--case", "1", "--dry-run", entry="run_gb200.sh", node=15)
+    assert "/nsys profile " not in output
+    assert "Nsys:" not in output
+
+
+def test_nsys_last_node_dp64(tmp_path: Path) -> None:
+    """The last GB200 node captures ranks 60 through 63 in its own report."""
+    output = _run(tmp_path, 64, "--case", "1", "--nsys", "all", "--dry-run", entry="run_gb200.sh", node=15)
+    assert "/nsys profile " in output
+    assert "profiling.profile_ranks=[60,61,62,63]" in output.replace("\\", "")
+    assert "-node15-261220-123456.nsys-rep" in output

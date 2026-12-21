@@ -32,6 +32,7 @@ fi
 METRIC_FREQUENCY=""
 NSYS_REPORT_ONLY=false
 NSYS_BASENAME=""
+NSYS_ALL=false
 NSYS_POSTPROCESS=""
 TENSOR_PARALLEL="1"
 CONTEXT_PARALLEL="1"
@@ -213,10 +214,10 @@ Options:
   --nvme-path DIR                Use the native NVMe AIO extension for weights, gradients and AdamW state;
                                  implies --cpu-optimizer. DIR is local to each node.
   MEGATRON_LM_DIR                Optional environment variable pointing to the MCore checkout
-  --profile none|nsys|pytorch    Profiling mode (default: none). nsys records node 0
-                                 into one report. pytorch exports per-rank Chrome traces
+  --profile none|nsys|pytorch    Profiling mode (default: none). One report per selected node
+                                 (node 0 by default). pytorch exports per-rank Chrome traces
                                  under each node's torch_profile directory.
-  --nsys                         Alias for --profile nsys
+  --nsys [all]                   Enable nsys on node 0 or all nodes
   --nsys-name NAME               Report basename without .nsys-rep (letters, digits, _ and -)
   --nsys-report-only             Skip the SM Active export
   --no-postprocess               Keep the Nsys report without SQLite or CSV exports
@@ -342,7 +343,11 @@ while [[ $# -gt 0 ]]; do
         --master-addr) need_value "$@"; MASTER_ADDR="$2"; shift 2;;
         --master-port) need_value "$@"; MASTER_PORT="$2"; shift 2;;
         --profile) need_value "$@"; PROFILE="$2"; shift 2;;
-        --nsys) PROFILE=nsys; shift;;
+        --nsys)
+            PROFILE=nsys
+            shift
+            if [[ ${1:-} == all ]]; then NSYS_ALL=true; shift; fi
+            ;;
         --nsys-name)
             need_value "$@"
             [[ $2 =~ ^[a-zA-Z0-9_-]{1,210}$ ]] || { echo "Invalid --nsys-name" >&2; exit 2; }
@@ -761,7 +766,9 @@ NSYS_NAME=${NSYS_BASENAME:-$NSYS_NAME}
 NSYS_REPORT="${RESULT_DIR}/${NSYS_NAME}.nsys-rep"
 EXPORT_NVLINK=false
 TRACE_MULTIMEM=false
-if [[ "$NSYS_POSTPROCESS" == true && "$PROFILE" == nsys && "$NODE_RANK" == 0 ]]; then
+CAPTURE_NSYS=false
+if [[ $PROFILE == nsys && ( $NODE_RANK == 0 || $NSYS_ALL == true ) ]]; then CAPTURE_NSYS=true; fi
+if [[ "$NSYS_POSTPROCESS" == true && $CAPTURE_NSYS == true ]]; then
     EXPORT_NVLINK=$NVLINK_ONLY
     # Only the eager FIFO exports CPU ticket rows. Graph runs use the Nsight kernel trace.
     if [[ "$GRAPH_IMPL" == none ]]; then TRACE_MULTIMEM=$PERSISTENT_RS_AG; fi
@@ -780,7 +787,7 @@ has_required_profile() {
         done
         return 0
     fi
-    [[ "${STABLE_RESULT_DIR}" == false || "${PROFILE}" != nsys || "${NODE_RANK}" != 0 ||
+    [[ "${STABLE_RESULT_DIR}" == false || $CAPTURE_NSYS == false ||
         -s "${RESULT_DIR}/${NSYS_NAME}.nsys-rep" ]]
 }
 NUM_MICROBATCHES=$((GLOBAL_BATCH_SIZE / (MICRO_BATCH_SIZE * DATA_PARALLEL)))
@@ -808,14 +815,15 @@ if [[ $CE_MC != true || -z ${NCCL_DEBUG_FILE:-} ]]; then
     unset NCCL_DEBUG_SUBSYS NCCL_DEBUG_FILE || true
 fi
 
-# Nsight Systems records node 0. PyTorch exports one trace for each local worker
-# using its global rank, under that node's result directory.
+# Each recording node uses the global ranks of its local workers for profiler start/stop.
 FIRST_PROFILE_RANK=0
 PROFILER_START="${PROFILE_START}"
 PROFILER_END="${PROFILE_END}"
 TENSORBOARD_DIR=null
-if [[ "${PROFILE}" == pytorch ]]; then
+if [[ $PROFILE == pytorch || $CAPTURE_NSYS == true ]]; then
     FIRST_PROFILE_RANK=$((NODE_RANK * GPUS_PER_NODE))
+fi
+if [[ "${PROFILE}" == pytorch ]]; then
     # Bridge advances the PyTorch schedule before executing training iteration 0.
     # Shift the schedule boundaries to capture the same training steps as Nsight.
     PROFILER_START=$((PROFILE_START + 1))
@@ -1067,7 +1075,7 @@ else
     DIST_ARGS=(--nproc_per_node="${GPUS_PER_NODE}" --nnodes="${NNODES}" --node_rank="${NODE_RANK}" --master_addr="${MASTER_ADDR}" --master_port="${MASTER_PORT}")
 fi
 COMMAND=()
-if [[ "${PROFILE}" == nsys ]] && (( NODE_RANK == 0 )); then
+if [[ $CAPTURE_NSYS == true ]]; then
     # NCCL's own NVTX ranges (domain NCCL) carry message bytes and comm hash per
     # collective; nsys NCCL recipes need them to report sizes and bandwidth.
     export NCCL_NVTX_DISABLE=0
@@ -1236,7 +1244,7 @@ PIPE_STATUSES=("${PIPESTATUS[@]}")
 set -e
 STATUS=${PIPE_STATUSES[0]}
 if (( STATUS == 0 )); then STATUS=${PIPE_STATUSES[1]}; fi
-if (( STATUS == 0 )) && [[ $PROFILE == nsys && $NODE_RANK == 0 && $NVLINK_ONLY == true ]]; then
+if (( STATUS == 0 )) && [[ $CAPTURE_NSYS == true && $NVLINK_ONLY == true ]]; then
     cp "${NSYS_GPU_METRICS_SET#file:}" "$RESULT_DIR/nvlink.config"
 fi
 if (( STATUS == 0 )) && [[ "$EXPORT_NVLINK" == true ]]; then

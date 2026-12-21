@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Publish only the current run's node0 reports and small analysis inputs.
+# Publish only the current run's selected node reports and small analysis inputs.
 collect_fsdp3_results() {
     local dest=$1 stage label source report target file
     shift
@@ -13,7 +13,7 @@ collect_fsdp3_results() {
     while (( $# )); do
         label=$1 source=$2 report=$3
         shift 3
-        target="$stage/$label/node0"
+        target="$stage/$label/${source##*/}"
         if [[ ! -s $source/$report.nsys-rep || ! -s $source/train.log ]]; then
             echo "Missing report or training log in $source" >&2
             return 1
@@ -149,6 +149,11 @@ profile_fsdp3() {
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
+    local scope=${nsys_scope:-node0} capture_nodes=1 peer
+    if [[ $scope == all ]]; then
+        capture_nodes=$nodes
+        set -- --nsys all "$@"
+    fi
     local cuda_graph=on
     if [[ ${sweep_suffix:-} != -ddp && ( $launch_comm_first == true || $strong_sync == true ) ]]; then
         # Launch events require eager mode. Keep case 00 in the same mode for --compare.
@@ -157,7 +162,7 @@ profile_fsdp3() {
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
-        plan="$nodes $device $cuda_graph $launch_comm_first $strong_sync ${schedule[*]}"
+        plan="$nodes $device $scope $cuda_graph $launch_comm_first $strong_sync ${schedule[*]}"
         sync="$out/.sync"
     fi
     local -a artifacts=()
@@ -233,13 +238,17 @@ profile_fsdp3() {
             return 2
         fi
         echo "Training log: $result/train.log"
-        if (( rank == 0 )); then echo "Nsys: $result/$report.nsys-rep"; fi
+        if (( rank < capture_nodes )); then echo "Nsys: $result/$report.nsys-rep"; fi
         "${command[@]}" || status=$?
         if [[ -n $sync ]]; then
             fsdp3_barrier "$sync/$index-after" "$rank" "$nodes" "$status" "$timeout" "$label" || return 1
         fi
         if (( status == 0 )); then
-            artifacts+=("$label" "$result" "$report")
+            if (( rank == 0 )); then
+                for ((peer=0; peer<capture_nodes; peer++)); do
+                    artifacts+=("$label" "${result%/*}/node$peer" "${report/-node0/-node$peer}")
+                done
+            fi
         else
             failed=1
         fi
