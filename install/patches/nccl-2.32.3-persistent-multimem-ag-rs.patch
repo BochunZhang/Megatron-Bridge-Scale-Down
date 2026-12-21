@@ -1,9 +1,9 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 00000000..1247294d
+index 00000000..6a40951a
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,504 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -196,6 +196,18 @@ index 00000000..1247294d
 +        NCCL_OK(ncclMultimemPlanRecordFirst(r.comm, dev, ctas, split ? 2 : 0, batch, 4,
 +                   host, device[i], bytes, r.stream, aw, aw ? 16 - aw : 0, r.launched));
 +        CUDA_OK(cudaStreamWaitEvent(r.compute, r.launched));
++        // Match PyTorch 2.13's allocator query before the first compute launch.
++        cudaStreamCaptureStatus status{};
++        unsigned long long captureId = 0;
++        cudaGraph_t captureGraph{};
++        const cudaGraphNode_t* deps = nullptr;
++        size_t count = 0;
++#if CUDART_VERSION >= 13000
++        CUDA_OK(cudaStreamGetCaptureInfo(r.compute, &status, &captureId, &captureGraph, &deps, nullptr, &count));
++#else
++        CUDA_OK(cudaStreamGetCaptureInfo_v2(r.compute, &status, &captureId, &captureGraph, &deps, &count));
++#endif
++        REQUIRE(status == cudaStreamCaptureStatusActive && count == 1);
 +        computeProbe<<<1, 1, 0, r.compute>>>();
 +        CUDA_OK(cudaGetLastError());
 +        CUDA_OK(cudaEventRecord(r.launched, r.compute));
@@ -231,7 +243,8 @@ index 00000000..1247294d
 +#else
 +        CUDA_OK(cudaGraphGetEdges_v2(graph, &from, &to, &edge, &edges));
 +#endif
-+        REQUIRE(edges == 1 && from == node && edge.type == cudaGraphDependencyTypeProgrammatic);
++        REQUIRE(edges == 1 && from == node);
++        // A normal kernel-completion dependency would serialize communication.
 +        REQUIRE(edge.from_port == cudaGraphKernelNodePortLaunchCompletion);
 +      }
 +      // libnccl and the executable can have separate static CUDA runtimes.
@@ -712,10 +725,10 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..a370927a
+index 00000000..05aef3aa
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,458 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1161,15 +1174,9 @@ index 00000000..a370927a
 +    int driver;
 +    CUDACHECK(cudaDriverGetVersion(&driver));
 +    if (driver < 12030) return ncclInvalidUsage;
-+    if (options.plan) {
-+      // Capture a launch-completion edge to the first dependent compute kernel.
-+      attributes[1].id = cudaLaunchAttributeProgrammaticEvent;
-+      attributes[1].val.programmaticEvent.event = started;
-+      attributes[1].val.programmaticEvent.triggerAtBlockStart = 1;
-+    } else {
-+      attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
-+      attributes[1].val.launchCompletionEvent.event = started;
-+    }
++    attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
++    attributes[1].val.launchCompletionEvent.event = started;
++    attributes[1].val.launchCompletionEvent.flags = 0;
 +    launch.numAttrs = 2;
 +  }
 +

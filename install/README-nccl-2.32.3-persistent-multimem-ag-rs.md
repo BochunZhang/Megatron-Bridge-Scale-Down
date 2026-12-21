@@ -140,7 +140,7 @@ export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 
 ## FSDP3
 
-Dense 文本模型使用 `--persistent` 时默认启用 `model.cuda_graph_impl=full_iteration`，可显式传 `--cuda-graph off`。Bridge 捕获前向和反向，优化器由独立开关控制。通用脚本单独指定 `--launch-comm-first` 时默认走 eager。Qwen 27B motivation 01–05 显式同时设置 `--cuda-graph on --persistent --launch-comm-first`。更新后的 V4 通过 `ncclMultimemPlanRecordFirst` 记录 programmatic event，计算流等待 grid 启动。请在干净的 2.32.3 源码上重新构建。可用 `NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --graph-test 2` 检查图中的启动依赖并回放验证通信结果。
+Dense 文本模型使用 `--persistent` 时默认启用 `model.cuda_graph_impl=full_iteration`，可显式传 `--cuda-graph off`。Bridge 捕获前向和反向，优化器由独立开关控制。通用脚本单独指定 `--launch-comm-first` 时默认走 eager。Qwen 27B motivation 01–05 显式同时设置 `--cuda-graph on --persistent --launch-comm-first`。V4 的 eager 和 Graph 路径统一使用 `cudaLaunchAttributeLaunchCompletionEvent`。计算流等待通信 grid 启动，CUDA 尽力满足这一顺序，实际重叠需单独测量。请在干净的 2.32.3 源码上重新构建。可用 `NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --graph-test 2` 在计算流等待后、首个计算 kernel 前复现 PyTorch 2.13 的捕获查询，再检查图中的启动依赖并回放验证通信结果。若查询返回 `cudaErrorLossyQuery`，说明该 CUDA 环境仍无法兼容此查询。
 
 ```bash
 cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
