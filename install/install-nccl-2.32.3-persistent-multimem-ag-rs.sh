@@ -185,6 +185,10 @@ fi
 echo "=== $name at $pin ($dest)"
 if [[ "$mode" == patch-only ]]; then exit 0; fi
 
+if [[ ${NCCL_PLAN_TAIL_DIAGNOSTIC:-0} == 1 ]]; then
+    build="$build-tail"
+    pair_flags+=" -DNCCL_PLAN_TAIL_DIAGNOSTIC"
+fi
 build_dir="$dest/$build"
 lib="$build_dir/lib/libnccl.so"
 log="$dest/$build-persistent.log"

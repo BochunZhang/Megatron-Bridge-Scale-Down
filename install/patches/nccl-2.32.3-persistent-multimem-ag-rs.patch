@@ -742,10 +742,10 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..937d9732
+index 00000000..79a248eb
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,561 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -992,12 +992,24 @@ index 00000000..937d9732
 +  const unsigned reductions = split ? opts.rsPrefix : count;
 +  const unsigned gathers = count - reductions;
 +  const unsigned length = gatherLane ? gathers : reductions;
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++  // Only the split plan has distinct AG and RS CTAs. Retain timestamps
++  // until the final join so device printf cannot delay the peer lane.
++  uint64_t beginNs = 0, endNs = 0;
++  if (split && threadIdx.x == 0) beginNs = stamp();
++#endif
 +  NVCC_PRAGMA_UNROLL_DISABLED
 +  for (unsigned i = 0; i < max(reductions, gathers); ++i) {
 +    if (i < length) {
 +      const auto& entry = opts.plan[first + i];
 +      MultimemOptions policy{nullptr, 0, entry.pauseCycles, entry.pauseCycles, entry.qos ? 3u : 0u, opts.qos};
 +      runTask(phase, entry.task, task, nullptr, first + i + 1, blockIdx.x % width, policy);
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++      if (split && i + 1 == length) {
++        __syncthreads();
++        if (threadIdx.x == 0) endNs = stamp();
++      }
++#endif
 +    }
 +    if (split) {
 +      splitBoundary(phase.args.kcomm.devComm);
@@ -1007,6 +1019,13 @@ index 00000000..937d9732
 +      cooperative_groups::this_cluster().sync();
 +    }
 +  }
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++  if (split && threadIdx.x == 0) {
++    printf("PLAN_TAIL_V1 rank=%d plan=%p cta=%u width=%u rs=%u ag=%u begin=%llu end=%llu\n",
++           phase.args.kcomm.devComm.rank, (void*)opts.plan, blockIdx.x, width, reductions, gathers,
++           (unsigned long long)beginNs, (unsigned long long)endNs);
++  }
++#endif
 +#endif
 +}
 +
