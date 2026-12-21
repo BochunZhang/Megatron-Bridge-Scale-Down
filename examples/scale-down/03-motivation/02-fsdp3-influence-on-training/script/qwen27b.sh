@@ -13,6 +13,9 @@ if [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --pause-sweep ]]; then
 elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --ddp ]]; then
     sweep_suffix=-ddp
     shift
+elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --no-overlap ]]; then
+    sweep_suffix=-no-overlap
+    shift
 fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
@@ -21,12 +24,17 @@ usage() {
         echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
         return
     fi
+    if [[ $sweep_suffix == -no-overlap ]]; then
+        echo "Usage: bash run_${device_tag}_no_overlap.sh --gpu N [--nnode N] [--cta N] [--compare] [--results-root DIR] [--dry-run]"
+        echo "Run 00 alone, or 00/01/02 with --compare. All use zero pause and full-iteration CUDA graphs."
+        return
+    fi
     cat <<HELP
 Usage: bash run_${device_tag}${sweep_suffix/-/_}.sh --gpu N [--nnode N] [options]
   --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32, 64)
   --nnode, --nnodes N        Nodes (default NNODES or 1). GPUs per node = total GPUs / nodes
   --cta N                    CTAs per direction (default 1; DP4: 1/2/4, DP8: 1/2, DP16/32/64: 1)
-  --case all|1|2|3|4|5       Fixed cases (default all)
+  --case all|0|1|2|3|4|5     Default all runs 1-5. Select 0 for the no-overlap baseline.
   --ag-pause-cycles LIST     AG-only SM cycles, e.g. 1024,2048,3072 or none
   --both-pause-cycles LIST   Explicit AG:RS pairs, e.g. 2048:512,2048:1024 or none
   --results-root DIR         Parent of dpN-ctaC${sweep_suffix}-YYMMDD-HHMMSS (default: $default_results_dir)
@@ -48,6 +56,12 @@ if [[ $sweep_suffix != -ddp && ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
     shift 2
 fi
 while (( $# )); do
+    if [[ $sweep_suffix == -no-overlap ]]; then
+        case $1 in
+            --compare) selected=compare; shift; continue ;;
+            --case|--ag-pause-cycles|--both-pause-cycles) fail "No-overlap does not use $1" ;;
+        esac
+    fi
     if [[ $sweep_suffix == -ddp ]]; then
         case $1 in --cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
     fi
@@ -89,6 +103,9 @@ esac
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
 if [[ $sweep_suffix == -ddp ]]; then
     schedule=(ddp)
+elif [[ $sweep_suffix == -no-overlap ]]; then
+    schedule=(no-overlap)
+    if [[ $selected == compare ]]; then schedule+=(serial 0:0); fi
 elif [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
     # H20 brackets its training preset. GB200 also covers historical NVLS balance points.
     case "$device:$gpu/$cta" in
@@ -114,8 +131,12 @@ elif [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
     schedule=(serial 0:0 "$ag:0" "serial:$ag:$rs" "$ag:$rs")
     case $selected in
         all) ;;
+        0|00)
+            [[ $device == GB200 || $device == H20 ]] || fail "Case 00 requires GB200 or H20"
+            sweep_suffix=-no-overlap
+            schedule=(no-overlap) ;;
         [1-5]) schedule=("${schedule[selected-1]}") ;;
-        *) fail "--case must be all or 1 through 5" ;;
+        *) fail "--case must be all or 0 through 5" ;;
     esac
 else
     [[ $selected == all ]] || fail "Use --case separately from custom sweeps or positional arguments"

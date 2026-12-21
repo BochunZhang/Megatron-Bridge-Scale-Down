@@ -177,6 +177,7 @@ profile_fsdp3() {
             flags=(--fsdp ddp --ddp-sync-grad --no-postprocess)
         else
             case $pair in
+                no-overlap) mode=00-no-overlap; pair=0:0 ;;
                 serial) mode=01-serial; pair=0:0 ;;
                 serial:*) mode=04-serial-ag-rs-pause; pair=${pair#serial:} ;;
                 0:0) mode=02-overlap ;;
@@ -191,7 +192,9 @@ profile_fsdp3() {
             flags+=(--fsdp3-ag-pause-cycles "$cycles")
             # Positional Slurm jobs still consume the exported interval files.
             if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
-            if [[ $mode == *overlap* ]]; then
+            if [[ $mode == 00-no-overlap ]]; then
+                flags+=(--override ddp.fsdp3_no_overlap=true)
+            elif [[ $mode == *overlap* ]]; then
                 dual=true
                 flags+=(--fsdp3-ag-rs-overlap)
             fi

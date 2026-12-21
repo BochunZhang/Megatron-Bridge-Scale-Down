@@ -131,3 +131,36 @@ def test_ddp_package(tmp_path: Path, device: str) -> None:
     node = tmp_path / "dp4-ddp-261220-123456-simplify/ddp/node0"
     assert len(list(node.glob("*-ddp-*.nsys-rep"))) == 1
     assert (node / "nvlink.config").exists()
+
+
+@pytest.mark.parametrize("device,gpu", [("gb200", 8), ("h20", 4)])
+def test_no_overlap(tmp_path: Path, device: str, gpu: int) -> None:
+    """Case 00 retains serial persistent FSDP3 with full iteration capture."""
+    entry = f"run_{device}_no_overlap.sh"
+    output = _run(tmp_path, gpu, "--cta", "2", "--dry-run", entry=entry)
+    assert "mode=00-no-overlap AG_pause=0 RS_pause=0" in output
+    assert "ddp.fsdp3_ag_rs_overlap=true" not in output
+    assert "ddp.fsdp3_no_overlap=true" in output
+    assert "ddp.fsdp3_persistent_kernel_rs_ag=true" in output
+    assert "model.cuda_graph_impl=full_iteration" in output
+    assert f"dp{gpu}-cta2-no-overlap-261220-123456-simplify" in output
+    assert output.count("--export=none --stats=false") == 1
+    assert output == _run(tmp_path, gpu, "--case", "0", "--cta", "2", "--dry-run", entry=f"run_{device}.sh")
+
+
+@pytest.mark.parametrize("device", ["gb200", "h20"])
+def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
+    """All three zero-pause policies share the job, without leaking the new flag."""
+    _run(tmp_path, 4, "--compare", entry=f"run_{device}_no_overlap.sh")
+    compact = tmp_path / "dp4-cta1-no-overlap-261220-123456-simplify"
+    cases = sorted(compact.glob("*/node0/command.txt"))
+    assert [p.parents[1].name for p in cases] == [
+        "00-no-overlap-ag0-rs0",
+        "01-serial-ag0-rs0",
+        "02-overlap-ag0-rs0",
+    ]
+    for i, path in enumerate(cases):
+        cmd = path.read_text()
+        assert ("ddp.fsdp3_no_overlap=true" in cmd) == (i == 0)
+        assert ("ddp.fsdp3_ag_rs_overlap=true" in cmd) == (i == 2)
+        assert "model.cuda_graph_impl=full_iteration" in cmd

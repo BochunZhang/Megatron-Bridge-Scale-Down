@@ -158,3 +158,18 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 使用整步图。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
 
 按相同设备和 DP 比较每层 backward 计算 kernel 活跃时间 T。无暂停影响为 T₀/Tddp − 1，暂停后残余影响为 Tpause/Tddp − 1。按相同计算窗口统计每卡 NVLink RX/TX，另列通信 kernel 内带宽。DDP 没有对应的层内通信 kernel，后者记作不适用。NVLink 采样不代表 HBM 带宽。
+
+## 00 · FSDP-3 计算与通信不重叠
+
+使用 Megatron-LM 的 `core_v0.19.0_scale_down` 分支（[引入此模式的提交](https://github.com/BochunZhang/Megatron-LM-Scale-Down/commit/10023a948b9302a9c2ffc02cf0d24df1d03dcf3d)），确认配置包含 `ddp.fsdp3_no_overlap`。在同一次资源分配中用 `--compare` 顺序采集 00、01、02，三组均不加 pause。省略 `--compare` 只采集 00，也可用普通入口的 `--case 0`。原来的默认五组和 pause 扫描保持不变。
+
+```bash
+bash run_gb200_no_overlap.sh --gpu 8 --nnode 2 --cta 2 --compare
+bash run_h20_no_overlap.sh --gpu 8 --cta 2 --compare
+```
+
+多节点在每个节点按上文设置地址和节点编号。下载 `dp8-cta2-no-overlap-YYMMDD-HHMMSS-simplify/`。00 目录为 `00-no-overlap-ag0-rs0/node0/`。需要单独传递结果时保留三个子目录。
+
+00 沿用 01 的 AG/RS 串行 persistent 计划、BF16 通信、独立梯度累加、full_iteration CUDA Graph 和预取顺序。在 persistent 路径上，计算流等通信计划和对应的梯度 add 都完成后继续。此设置同时影响 forward 和 backward。注册前的预热不作为测量样本。01 允许计算与串行 AG/RS 并发，02 进一步允许 AG 与 RS 并发。
+
+检查 00 的 config.yaml 中 fsdp3_no_overlap=true、fsdp3_ag_rs_overlap=false、cuda_graph_impl=full_iteration。核对各组 GPU UUID、训练状态、损失和梯度范数。只在采集步确认图回放，且每卡 4 个 microbatch × L2–L7 的计算 kernel 均与 NCCL、分片梯度 add 零交叠后，才将 00 作为基线。层内间隙仍可能包含通信。比较 26 个计算 kernel 活跃时间并集，另报梯度 add 和含等待跨度，避免用整步差值估计计算干扰。
