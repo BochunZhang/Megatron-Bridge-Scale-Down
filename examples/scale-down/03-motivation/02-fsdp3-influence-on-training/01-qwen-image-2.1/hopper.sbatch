@@ -85,6 +85,27 @@ nvidia-smi -q > "$out/inventory.txt"
 export RESULTS_ROOT="$out"
 base=examples/scale-down/03-motivation/02-fsdp3-influence-on-training
 case ${5:-legacy} in
+    tune)
+        # Extra AG-only candidates, independent of the historical launch presets.
+        # Text accepts cycles. Image accepts resolution:cycles per candidate.
+        family=${6:?Expected precision or qwen27b}
+        cta=$4
+        shift 6
+        expected=$#
+        (( expected > 0 )) || exit 2
+        printf '%s\n' "$family" "$@" > "$out/candidates.txt"
+        if [[ $family == qwen27b ]]; then
+            for point in "$@"; do [[ $point =~ ^[1-9][0-9]*$ ]] || exit 2; done
+            periods=$(IFS=,; echo "$*")
+            bash "$base/02-qwen-27b/run_h800_pause.sh" --gpu "$dp" --cta "$cta" --ag-pause-cycles "$periods"
+        else
+            for point in "$@"; do
+                [[ $point =~ ^(512|768|1024):[1-9][0-9]*$ ]] || exit 2
+                bash "$base/01-qwen-image-2.1/run_h800.sh" --gpu "$dp" --cta "$cta" --precision "$family" \
+                    --resolution "${point%:*}" --ag-pause-cycles "${point#*:}"
+            done
+        fi
+        ;;
     qwen27b)
         expected=5
         bash "$base/02-qwen-27b/run_h800.sh" --gpu "$dp" --cta "$4"
