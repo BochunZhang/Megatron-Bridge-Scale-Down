@@ -150,3 +150,11 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 1. 对比 2 和 3 的通信共同完成时间与计算等待时间，观察限制 AG 能否缩短通信。
 2. 对比 3 和 5，在 AG 周期相同时观察增加 RS pause 的影响。对比 4 和 5，在两方向周期相同时观察 overlap 收益。结合 1 和 4 判断串行限速的代价。
 3. 比较同期计算 kernel、通信暴露时间和稳定训练步耗时。混合 persistent kernel 总时长无法直接拆成独立 AG、RS 时长。验证 HBM 争用还需另采 DRAM 读写吞吐。
+
+## DDP 中间层计算对照
+
+在本目录运行 `bash run_gb200_ddp.sh --gpu 8 --nnode 2`（各节点设置 NODE_RANK 和 MASTER_ADDR），或 `bash run_h20_ddp.sh --gpu 8`。支持 --dry-run 和 --results-root。每个 DP 只需一次，无需指定 CTA。下载目录为 `dpN-ddp-YYMMDD-HHMMSS-simplify/ddp/node0/`。
+
+保持 8 层 full attention、BF16、序列 4096、MBS 1、每卡 4 个 microbatch 和 20 kHz NVLink 采样。DDP 使用分布式优化器，梯度在 backward 结束后归约，参数在 optimizer step 内同步 AG。DDP 使用 TE attention/MLP CUDA Graph，FSDP-3 使用整步图。核对时间线中 L2–L7 的计算窗口无 DP collective 后再作为基线。图范围和梯度缓冲布局可能影响差值。
+
+按相同设备和 DP 比较每层 backward 计算 kernel 活跃时间 T。无暂停影响为 T₀/Tddp − 1，暂停后残余影响为 Tpause/Tddp − 1。按相同计算窗口统计每卡 NVLink RX/TX，另列通信 kernel 内带宽。DDP 没有对应的层内通信 kernel，后者记作不适用。NVLink 采样不代表 HBM 带宽。

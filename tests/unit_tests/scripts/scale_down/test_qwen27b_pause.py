@@ -97,3 +97,37 @@ def test_report_only(tmp_path: Path, device: str, suffix: str, expected: int) ->
     assert len(list(compact.glob("05-*/node0/nvlink.config"))) == expected
     assert not list(tmp_path.rglob("*.csv"))
     assert not list(tmp_path.rglob("*.sqlite"))
+
+
+@pytest.mark.parametrize("device,gpu", [("gb200", 16), ("h20", 4)])
+def test_ddp_baseline(tmp_path: Path, device: str, gpu: int) -> None:
+    """Keep layer backward free of DP overlap and enable CUDA graphs."""
+    output = _run(tmp_path, gpu, "--dry-run", entry=f"run_{device}_ddp.sh")
+    assert f"dp{gpu}-ddp-261220-123456-simplify" in output
+    assert output.count("--export=none --stats=false") == 1
+    for flag in (
+        "dist.use_megatron_fsdp=false",
+        "ddp.use_megatron_fsdp=false",
+        "ddp.use_distributed_optimizer=true",
+        "ddp.overlap_grad_reduce=false",
+        "comm_overlap.overlap_grad_reduce=false",
+        "ddp.overlap_param_gather=false",
+        "comm_overlap.overlap_param_gather=false",
+        "optimizer.overlap_param_gather=false",
+        "optimizer.overlap_param_gather_with_optimizer_step=false",
+        "model.cuda_graph_impl=transformer_engine",
+        "model.num_layers=8",
+        f"train.global_batch_size={4 * gpu}",
+    ):
+        assert flag in output
+    assert "fsdp3_persistent_kernel_rs_ag=true" not in output
+    assert "overlap_grad_reduce=true" not in output
+
+
+@pytest.mark.parametrize("device", ["gb200", "h20"])
+def test_ddp_package(tmp_path: Path, device: str) -> None:
+    """Collect a single DDP report and its NVLink sampling configuration."""
+    _run(tmp_path, 4, entry=f"run_{device}_ddp.sh")
+    node = tmp_path / "dp4-ddp-261220-123456-simplify/ddp/node0"
+    assert len(list(node.glob("*-ddp-*.nsys-rep"))) == 1
+    assert (node / "nvlink.config").exists()

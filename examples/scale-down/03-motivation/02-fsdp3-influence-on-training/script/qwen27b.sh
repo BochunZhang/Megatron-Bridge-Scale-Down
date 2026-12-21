@@ -10,9 +10,17 @@ sweep_suffix=
 if [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --pause-sweep ]]; then
     sweep_suffix=-pause
     shift
+elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --ddp ]]; then
+    sweep_suffix=-ddp
+    shift
 fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
+    if [[ $sweep_suffix == -ddp ]]; then
+        echo "Usage: bash run_${device_tag}_ddp.sh --gpu N [--nnode N] [--results-root DIR] [--dry-run]"
+        echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
+        return
+    fi
     cat <<HELP
 Usage: bash run_${device_tag}${sweep_suffix/-/_}.sh --gpu N [--nnode N] [options]
   --gpu, --gpus N            Total GPUs (4, 8; GB200 also 16, 32, 64)
@@ -34,12 +42,15 @@ fail() { echo "$*" >&2; exit 2; }
 gpu= cta=1 ag_list= pairs= legacy=false selected=all
 extra=()
 # Existing Slurm jobs pass two positional arguments and expect a single AG value.
-if [[ ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
+if [[ $sweep_suffix != -ddp && ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
     gpu=$1 cta=$2
     if [[ -z $sweep_suffix ]]; then legacy=true; fi
     shift 2
 fi
 while (( $# )); do
+    if [[ $sweep_suffix == -ddp ]]; then
+        case $1 in --cta|--case|--ag-pause-cycles|--both-pause-cycles) fail "DDP does not use $1" ;; esac
+    fi
     case $1 in
         -h|--help) usage; exit 0 ;;
         --dry-run) extra+=(--dry-run); shift; continue ;;
@@ -76,7 +87,9 @@ case "$gpu/$cta" in
 esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
-if [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
+if [[ $sweep_suffix == -ddp ]]; then
+    schedule=(ddp)
+elif [[ -n $sweep_suffix && -z $ag_list && -z $pairs ]]; then
     # H20 brackets its training preset. GB200 also covers historical NVLS balance points.
     case "$device:$gpu/$cta" in
         H20:*) periods=("$((ag / 2))" "$((ag * 3 / 4))" "$ag" "$((ag * 5 / 4))" "$((ag * 3 / 2))") ;;
@@ -143,5 +156,5 @@ if [[ $device != GB200 ]]; then
     hardware+=(--override model.kv_channels=128)
 fi
 profile_fsdp3 "$device" "$gpu" "$cta" --model 27b --num-layers 8 --full \
-    --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 --grad-comm-dtype bf16 \
+    --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 \
     ${hardware[@]+"${hardware[@]}"} ${extra[@]+"${extra[@]}"}

@@ -75,6 +75,7 @@ CPU_OPTIMIZER=false
 TORCH_THREAD=""
 NVME_PATH=""
 DDP_OVERLAP=false
+DDP_GRAD_OVERLAP=true
 HYBRIDEP_NUM_SMS="${HYBRIDEP_NUM_SMS:-32}"
 GPU_COUNT="${GPU_COUNT:-4}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-4}"
@@ -114,6 +115,7 @@ Options:
                                  the distributed optimizer; bucketed gradient
                                  reduce-scatter overlapped with backward and parameter
                                  all-gather in the optimizer step (default: 3)
+  --ddp-sync-grad                Reduce gradients after backward, with synchronous optimizer AG
   --ddp-overlap                  DDP only: prefetch parameter buckets during the first
                                  micro-batch forward of the next iteration
   --overlap                      Megatron-FSDP only: give parameter all-gathers their
@@ -278,6 +280,7 @@ while [[ $# -gt 0 ]]; do
         --cuda-graph) need_value "$@"; CUDA_GRAPH="$2"; shift 2;;
         --force-balance) FORCE_BALANCE=true; shift;;
         --fsdp) need_value "$@"; FSDP_LEVEL="$2"; shift 2;;
+        --ddp-sync-grad) DDP_GRAD_OVERLAP=false; shift;;
         --ddp-overlap) DDP_OVERLAP=true; shift;;
         --overlap) OVERLAP=true; shift;;
         --separate-rs) SEPARATE_RS=true; shift;;
@@ -494,9 +497,13 @@ case "${FSDP_LEVEL}" in
     3) SHARDING_STRATEGY=optim_grads_params; GRAD_OVERLAP=true; PARAM_OVERLAP=true; DP_TAG=fsdp_3; FSDP_JSON=3;;
     2) SHARDING_STRATEGY=optim_grads; GRAD_OVERLAP=true; PARAM_OVERLAP=false; DP_TAG=fsdp_2; FSDP_JSON=2;;
     1) SHARDING_STRATEGY=optim; GRAD_OVERLAP=false; PARAM_OVERLAP=false; DP_TAG=fsdp_1; FSDP_JSON=1;;
-    ddp) SHARDING_STRATEGY=no_shard; GRAD_OVERLAP=true; PARAM_OVERLAP="${DDP_OVERLAP}"; DP_TAG=ddp; FSDP_JSON=null;;
+    ddp) SHARDING_STRATEGY=no_shard; GRAD_OVERLAP=$DDP_GRAD_OVERLAP; PARAM_OVERLAP="${DDP_OVERLAP}"; DP_TAG=ddp; FSDP_JSON=null;;
     *) echo "--fsdp must be ddp, 1, 2, or 3" >&2; exit 2;;
 esac
+if [[ $DDP_GRAD_OVERLAP == false && ( $FSDP_LEVEL != ddp || $DDP_OVERLAP == true ) ]]; then
+    echo "--ddp-sync-grad requires --fsdp ddp without --ddp-overlap" >&2
+    exit 2
+fi
 [[ "${DDP_OVERLAP}" == false || "${FSDP_LEVEL}" == ddp ]] || { echo "--ddp-overlap requires --fsdp ddp" >&2; exit 2; }
 if [[ -n "${GRAD_COMM_DTYPE}" && "${FSDP_LEVEL}" != 2 && "${FSDP_LEVEL}" != 3 ]]; then
     echo "--grad-comm-dtype requires --fsdp 2 or 3" >&2
@@ -698,6 +705,7 @@ OVERLAP_TAG=""
 [[ "${SEPARATE_RS}" == true ]] && OVERLAP_TAG+="-separate-rs"
 [[ "${SYMMETRIC}" == true ]] && OVERLAP_TAG+="-symm"
 [[ "${FSDP_LEVEL}" == ddp && "${DDP_OVERLAP}" == false ]] && OVERLAP_TAG+="-sync-ag"
+[[ $DDP_GRAD_OVERLAP == false ]] && OVERLAP_TAG+="-sync-grad"
 DTYPE_TAG=""
 [[ "${DTYPE}" != bf16 || "${LABEL_DTYPE_AND_DP}" == true ]] && DTYPE_TAG="-${DTYPE}"
 [[ "${FORCE_BALANCE}" == true ]] && DTYPE_TAG+="-fb"

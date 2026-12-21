@@ -148,6 +148,7 @@ profile_fsdp3() {
         fi
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
+    if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
@@ -156,8 +157,12 @@ profile_fsdp3() {
     fi
     local -a artifacts=()
     unset NCCL_SYM_KERNEL NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS
-    export NCCL_SYM_CTAS=$ctas
-    source "$baseline/07-fsdp3-multimem/persistent_margin.sh"
+    if [[ ${sweep_suffix:-} == -ddp ]]; then
+        unset NCCL_SYM_CTAS NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
+    else
+        export NCCL_SYM_CTAS=$ctas
+        source "$baseline/07-fsdp3-multimem/persistent_margin.sh"
+    fi
     export NCCL_COMM_SPLIT_SHARE_RESOURCES=0
     unset NCCL_ALGO NCCL_PROTO
     local -a flags
@@ -166,35 +171,42 @@ profile_fsdp3() {
     local result report label
     echo "Results: $out (node $rank of $nodes, $per_node GPUs per node, ${#schedule[@]} cases)"
     for pair in "${schedule[@]}"; do
-        case $pair in
-            serial) mode=01-serial; pair=0:0 ;;
-            serial:*) mode=04-serial-ag-rs-pause; pair=${pair#serial:} ;;
-            0:0) mode=02-overlap ;;
-            0:*) mode=06-overlap-rs-pause ;;
-            *:0) mode=03-overlap-ag-pause ;;
-            *) mode=05-overlap-ag-rs-pause ;;
-        esac
-        cycles=${pair%:*}
-        rs=${pair#*:}
-        dual=false
-        flags=(--persistent --cuda-graph on --nvlink-only --fsdp3-rs-pause-cycles "$rs")
-        # Positional Slurm jobs still consume the exported interval files.
-        if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
-        if [[ $mode == *overlap* ]]; then
-            dual=true
-            flags+=(--fsdp3-ag-rs-overlap)
+        if [[ $pair == ddp ]]; then
+            label=ddp
+            report="qwen35-27b-8L-full-bf16-ddp-$device-gpu$dp-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
+            flags=(--fsdp ddp --ddp-sync-grad --no-postprocess)
+        else
+            case $pair in
+                serial) mode=01-serial; pair=0:0 ;;
+                serial:*) mode=04-serial-ag-rs-pause; pair=${pair#serial:} ;;
+                0:0) mode=02-overlap ;;
+                0:*) mode=06-overlap-rs-pause ;;
+                *:0) mode=03-overlap-ag-pause ;;
+                *) mode=05-overlap-ag-rs-pause ;;
+            esac
+            cycles=${pair%:*}
+            rs=${pair#*:}
+            dual=false
+            flags=(--fsdp 3 --grad-comm-dtype bf16 --symmetric --multimem --persistent --fsdp3-rs-pause-cycles "$rs")
+            flags+=(--fsdp3-ag-pause-cycles "$cycles")
+            # Positional Slurm jobs still consume the exported interval files.
+            if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
+            if [[ $mode == *overlap* ]]; then
+                dual=true
+                flags+=(--fsdp3-ag-rs-overlap)
+            fi
+            if [[ $device != GB200 ]]; then
+                set_hopper_persistent_margin "$dp" "$dual"
+            fi
+            label="$mode-ag${cycles}-rs${rs}"
+            report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas${sweep_suffix:-}-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
+            # Existing Slurm consumers glob the original serial directory.
+            if [[ $legacy_output == true && $mode == 01-serial ]]; then label=serial; fi
+            echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
         fi
-        if [[ $device != GB200 ]]; then
-            set_hopper_persistent_margin "$dp" "$dual"
-        fi
-        label="$mode-ag${cycles}-rs${rs}"
-        report="qwen35-27b-8L-full-bf16-fsdp3-persistent-$device-gpu$dp-cta$ctas${sweep_suffix:-}-$label-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
-        # Existing Slurm consumers glob the original serial directory.
-        if [[ $legacy_output == true && $mode == 01-serial ]]; then label=serial; fi
-        echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
-        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --fsdp3-ag-pause-cycles "$cycles" \
-            --fsdp 3 --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
-            --symmetric --multimem --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
+        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --cuda-graph on --nvlink-only \
+            --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
+            --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
             --keep-gpu-clocks --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 \
             --nsys-name "$report" --results-root "$out/$label" --stable-result-dir "$@")
