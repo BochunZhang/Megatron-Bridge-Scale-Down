@@ -140,7 +140,20 @@ export FSDP3_PERSISTENT_NCCL_LIB="$dest/build-sm_90/lib/libnccl.so.2"
 
 ## FSDP3
 
-Dense 文本模型使用 `--persistent` 时默认启用 `model.cuda_graph_impl=full_iteration`，可显式传 `--cuda-graph off`。Bridge 捕获前向和反向，优化器由独立开关控制。通用脚本单独指定 `--launch-comm-first` 时默认走 eager。Qwen 27B motivation 01–05 显式同时设置 `--cuda-graph on --persistent --launch-comm-first`。V4 的 eager 和 Graph 路径统一使用 `cudaLaunchAttributeLaunchCompletionEvent`。计算流等待通信 grid 启动，CUDA 尽力满足这一顺序，实际重叠需单独测量。请在干净的 2.32.3 源码上重新构建。可用 `NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --graph-test 2` 在计算流等待后、首个计算 kernel 前复现 PyTorch 2.13 的捕获查询，再检查图中的启动依赖并回放验证通信结果。若查询返回 `cudaErrorLossyQuery`，说明该 CUDA 环境仍无法兼容此查询。
+Dense 文本模型使用 `--persistent` 时默认启用 `model.cuda_graph_impl=full_iteration`，可显式传 `--cuda-graph off`。Bridge 捕获前向和反向，优化器由独立开关控制。通用脚本单独指定 `--launch-comm-first` 时默认走 eager。Qwen 27B motivation 01–05 显式同时设置 `--cuda-graph on --persistent --launch-comm-first`。eager 仍使用 `cudaLaunchAttributeLaunchCompletionEvent`。
+
+### V4-wait 实验
+
+开启 `--launch-comm-first` 后，Graph 每次回放先清零当前 Plan 首个条目的 ready 字段。通信 grid 只有一个 cluster，所有 CTA 到达 `cluster.sync()` 后，由一个线程发布 1。计算流通过普通 event 等待 Batch MemOp 的 `WAIT_VALUE_32 EQ 1`。通信流后续任务和通信结果的消费者仍等 kernel 完成。不同 Plan 使用独立存储，同一份存储不可并发回放。
+
+CUDA 调度器看不到 Flag 的生产者依赖，存在死锁风险。先在有作业时限的两卡环境运行以下检查。使用新的源码目录，确认训练日志出现 `2.32.3-persistent-multimem-ag-rs-v4-wait+cuda`。
+
+```bash
+NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh \
+    --dest nccl/v4-wait --graph-test 2
+```
+
+测试在计算流等待后执行 PyTorch 2.13 同型的捕获查询，检查清零节点、通信和等待分支、计算探针之间的依赖。回放时探针检查 Flag，主机核对通信输出。通过后仍需用训练 trace 验证实际重叠。
 
 ```bash
 cases=examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem
