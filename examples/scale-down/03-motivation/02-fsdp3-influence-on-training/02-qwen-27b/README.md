@@ -166,7 +166,12 @@ qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-
 ```bash
 bash run_gb200_no_overlap.sh --gpu 8 --nnode 2 --cta 2 --compare
 bash run_h20_no_overlap.sh --gpu 8 --cta 2 --compare
+# H800 单跑 00，以下两个命令任选一个
+bash run_h800_no_overlap.sh --gpu 8 --cta 2
+bash run_h800.sh --gpu 8 --cta 2 --case 00
 ```
+
+H800 支持 4 卡（CTA 1/2/4）和 8 卡（CTA 1/2）。单节点运行时可见卡数应与 --gpu 一致。独立入口追加 --compare 可连续运行 00、01、02。
 
 多节点在每个节点按上文设置地址和节点编号。下载 `dp8-cta2-no-overlap-YYMMDD-HHMMSS-simplify/`。00 目录为 `00-no-overlap-ag0-rs0/node0/`。需要单独传递结果时保留三个子目录。
 

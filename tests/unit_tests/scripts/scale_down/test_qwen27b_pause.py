@@ -19,8 +19,8 @@ CASES = (
 
 
 def _run(root: Path, gpu: int, *args: str, entry: str = "run_gb200_pause.sh") -> str:
-    device = "H20" if entry.startswith("run_h20") else "GB200"
-    local_gpus = 8 if device == "H20" else 4
+    device = entry.removeprefix("run_").split("_")[0].split(".")[0].upper()
+    local_gpus = {"GB200": 4, "H20": 8, "H800": gpu}[device]
     for name, body in {
         "ip": "echo 1: lo inet 127.0.0.1/8",
         "nvidia-smi": f'for ((i=0; i<{local_gpus}; i++)); do echo "$i, GPU-$i, {device}"; done',
@@ -133,7 +133,7 @@ def test_ddp_package(tmp_path: Path, device: str) -> None:
     assert (node / "nvlink.config").exists()
 
 
-@pytest.mark.parametrize("device,gpu", [("gb200", 8), ("h20", 4)])
+@pytest.mark.parametrize("device,gpu", [("gb200", 8), ("h20", 4), ("h800", 4), ("h800", 8)])
 def test_no_overlap(tmp_path: Path, device: str, gpu: int) -> None:
     """Case 00 retains serial persistent FSDP3 with full iteration capture."""
     entry = f"run_{device}_no_overlap.sh"
@@ -145,10 +145,14 @@ def test_no_overlap(tmp_path: Path, device: str, gpu: int) -> None:
     assert "model.cuda_graph_impl=full_iteration" in output
     assert f"dp{gpu}-cta2-no-overlap-261220-123456-simplify" in output
     assert output.count("--export=none --stats=false") == 1
-    assert output == _run(tmp_path, gpu, "--case", "0", "--cta", "2", "--dry-run", entry=f"run_{device}.sh")
+    case = "00" if device == "h800" else "0"
+    assert output == _run(tmp_path, gpu, "--case", case, "--cta", "2", "--dry-run", entry=f"run_{device}.sh")
+    if device == "h800":
+        assert "model.kv_channels=128" in output
+        assert "bf16-fsdp3-persistent-H800" in output
 
 
-@pytest.mark.parametrize("device", ["gb200", "h20"])
+@pytest.mark.parametrize("device", ["gb200", "h20", "h800"])
 def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
     """All three zero-pause policies share the job, without leaking the new flag."""
     _run(tmp_path, 4, "--compare", entry=f"run_{device}_no_overlap.sh")

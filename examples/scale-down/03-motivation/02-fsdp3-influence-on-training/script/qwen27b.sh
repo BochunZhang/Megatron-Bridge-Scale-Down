@@ -13,7 +13,7 @@ if [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --pause-sweep ]]; then
 elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --ddp ]]; then
     sweep_suffix=-ddp
     shift
-elif [[ ( $device == GB200 || $device == H20 ) && ${1:-} == --no-overlap ]]; then
+elif [[ ${1:-} == --no-overlap ]]; then
     sweep_suffix=-no-overlap
     shift
 fi
@@ -132,7 +132,6 @@ elif [[ -z $ag_list && -z $pairs && $legacy == false ]]; then
     case $selected in
         all) ;;
         0|00)
-            [[ $device == GB200 || $device == H20 ]] || fail "Case 00 requires GB200 or H20"
             sweep_suffix=-no-overlap
             schedule=(no-overlap) ;;
         [1-5]) schedule=("${schedule[selected-1]}") ;;
