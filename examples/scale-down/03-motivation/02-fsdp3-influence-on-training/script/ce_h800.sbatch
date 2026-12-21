@@ -92,6 +92,11 @@ if [[ $2 == profile-fair || $2 == profile-v4 || $2 == profile-proxy ]]; then
         fi
         echo "microbatches=$CE_PROFILE_MICROBATCHES chunk=${CE_CHUNK:-32KiB}" | tee "$out/settings.txt"
     fi
+    if [[ ${CE_PROGRESS_SWEEP:-0} == 1 ]]; then
+        [[ $2 == profile-fair && ${CE_PAIR_TIMING:-0} == 1 ]] || exit 2
+        modes=(parallel-512KiB parallel-256KiB)
+        echo "RS first-data gate=${FSDP3_RS_FIRST_DATA:?}" >> "$out/settings.txt"
+    fi
     for mode in "${modes[@]}"; do
         export FSDP3_CE_STREAM_OVERLAP=0
         if [[ $mode == parallel-* ]]; then export FSDP3_CE_STREAM_OVERLAP=1; fi

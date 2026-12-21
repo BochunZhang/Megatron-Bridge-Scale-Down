@@ -687,10 +687,10 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..a370927a
+index 00000000..1b4e0308
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,480 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -836,7 +836,9 @@ index 00000000..a370927a
 +  __syncthreads();
 +  bool ag = task.kind == ncclMultimemAG;
 +  unsigned cycles = ag ? opts.agCycles : opts.rsCycles;
-+  if (opts.qosMask & (ag ? 1u : 2u)) {
++  if (opts.qosMask == 4) {
++    runRs<__nv_bfloat16>(&phase.args, task.op, channel, RsProgressPace{{}, opts.qos});
++  } else if (opts.qosMask & (ag ? 1u : 2u)) {
 +    if (cycles) dispatch(phase, task, channel, Pace<true, true>{opts.qos, cycles, ag ? 3u : 4u});
 +    else dispatch(phase, task, channel, Pace<false, true>{opts.qos, 0, ag ? 3u : 4u});
 +  } else if (cycles) {
@@ -930,6 +932,10 @@ index 00000000..a370927a
 +    if (i < length) {
 +      const auto& entry = opts.plan[first + i];
 +      MultimemOptions policy{nullptr, 0, entry.pauseCycles, entry.pauseCycles, entry.qos ? 3u : 0u, opts.qos};
++      if (entry.gated) {
++        policy.qosMask = 4;
++        policy.qos = const_cast<unsigned*>(&entry.arrived);
++      }
 +      runTask(phase, entry.task, task, nullptr, first + i + 1, blockIdx.x % width, policy);
 +    }
 +    if (split) {
@@ -1086,6 +1092,23 @@ index 00000000..a370927a
 +    }
 +  }
 +#endif
++}
++
++// One counter per captured RS. The compute stream resets it before the
++// next iteration can replay. Trap on missing progress instead of releasing GEMM.
++static __global__ void waitRsFirstData(unsigned* arrived, unsigned ctas) {
++  unsigned long long start = clock64();
++  while (atomicAdd(arrived, 0u) != ctas) {
++    if (clock64() - start > 5000000000ULL) asm volatile("trap;");
++    __nanosleep(128);
++  }
++  atomicExch(arrived, 0u);
++}
++
++ncclResult_t launchRsProgressWait(unsigned* arrived, unsigned ctas, cudaStream_t stream) {
++  waitRsFirstData<<<1, 1, 0, stream>>>(arrived, ctas);
++  CUDACHECK(cudaGetLastError());
++  return ncclSuccess;
 +}
 +
 +bool ncclMultimemHasFp8() {
@@ -1260,22 +1283,34 @@ index 109979cf..9a7d834a 100644
    }
  }
 diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
-index 091805e4..3d36aa9d 100644
+index 091805e4..e35a30ea 100644
 --- a/src/device/symmetric/reduce_scatter.cuh
 +++ b/src/device/symmetric/reduce_scatter.cuh
-@@ -398,8 +398,9 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_TmaLD(ncclSymkDevWorkA
+@@ -398,8 +398,13 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_TmaLD(ncclSymkDevWorkA
    ncclSymkRun_ReduceScatter_LD_impl<EnableProfiler, Red, T, /*EnableTma=*/true>(args);
  }
  
 -template <typename Red, typename T>
 -static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank = 0) {
++struct RsProgressPace : SymkUnpaced {
++  unsigned* arrived;
++};
++
 +template <typename Red, typename T, typename Pace = SymkUnpaced>
 +static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* output, size_t nElts, uint32_t rank = 0, Pace pace = {}) {
 +  pace.before();
    uintptr_t inputUptr = reinterpret_cast<uintptr_t>(input);
    uintptr_t outputUptr = reinterpret_cast<uintptr_t>(output);
    size_t nBytes = nElts * sizeof(T);
-@@ -435,6 +436,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+@@ -427,6 +432,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+     cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
++    const int firstRound = nIters;
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -435,11 +441,19 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
        for (int u = 0; u < UnrollPacks; u++) {
          tmp[u] =
            applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
@@ -1283,7 +1318,19 @@ index 091805e4..3d36aa9d 100644
        }
        NVCC_PRAGMA_UNROLL_AUTO
        for (int u = 0; u < UnrollPacks; u++) {
-@@ -452,13 +454,14 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+       }
++      if constexpr (std::is_same<Pace, RsProgressPace>::value) {
++        // A representative warp per CTA has consumed real LDMC results.
++        if (threadIdx.x == 0 && nIters == firstRound) {
++          __threadfence();
++          atomicAdd(pace.arrived, 1u);
++        }
++      }
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+     }
+@@ -452,13 +466,14 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
    NVCC_PRAGMA_UNROLL(4)
    for (uintptr_t i = t * sizeof(T); i < nPreBytes + nSufBytes; i += tn * sizeof(T)) {
      uintptr_t cursor = i < nPreBytes ? i : nBytes - nSufBytes + (i - nPreBytes);
@@ -1300,7 +1347,7 @@ index 091805e4..3d36aa9d 100644
    ncclSymkArgsHandler handler{args};
    ncclLsaBarrierSession<ncclCoopCta> bar{ncclCoopCta(), handler.comm, ncclTeamTagLsa(), blockIdx.x, /*multimem=*/true};
    Red<typename ncclSymkAccumType<Red, T, /*nvls=*/true>::Type> red(handler.devWork->redOpArg);
-@@ -476,13 +479,18 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
+@@ -476,13 +491,18 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
        flattenIx(threadIdx.x % WARP_SIZE, WARP_SIZE, block, nBlocks, threadIdx.x / WARP_SIZE, blockDim.x / WARP_SIZE);
      int tn = nBlocks * blockDim.x;
  
@@ -1322,7 +1369,7 @@ index 091805e4..3d36aa9d 100644
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b..0af08e27 100644
+index 1392971b..54b0e29e 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1350,7 +1397,7 @@ index 1392971b..0af08e27 100644
  int64_t ncclParamMinCTAs();
  int64_t ncclParamMaxCTAs();
  int64_t ncclParamNvlsChannels();
-@@ -2635,6 +2639,346 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+@@ -2635,6 +2639,357 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
  
@@ -1482,6 +1529,17 @@ index 1392971b..0af08e27 100644
 +    e.qos = t.qos;
 +  }
 +  return ncclSuccess;
++}
++
++NCCL_API(ncclResult_t, ncclMultimemWaitFirstData, void* host, void* device, cudaStream_t stream);
++ncclResult_t ncclMultimemWaitFirstData(void* host, void* device, cudaStream_t stream) {
++  if (!host || !device || !stream) return ncclInvalidArgument;
++  auto& entry = *static_cast<MultimemPlanEntry*>(host);
++  if (entry.gated || entry.task.kind != ncclMultimemRS || entry.task.type != ncclBfloat16 ||
++      entry.qos || entry.pauseCycles || entry.task.warps.ag) return ncclInvalidUsage;
++  entry.gated = 1;
++  return launchRsProgressWait(&static_cast<MultimemPlanEntry*>(device)->arrived,
++                              entry.task.work.nChannels, stream);
 +}
 +
 +NCCL_API(size_t, ncclMultimemPlanEntrySize, void);
@@ -1697,7 +1755,7 @@ index 1392971b..0af08e27 100644
  ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
    struct ncclKernelPlanner* planner = &comm->planner;
    if (info->stream != planner->streamRecent || planner->streams == nullptr) {
-@@ -2938,6 +3282,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
+@@ -2938,6 +3293,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
    t->sendWin = sendWin;
    t->recvWin = recvWin;
  
@@ -1705,7 +1763,7 @@ index 1392971b..0af08e27 100644
    ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
    ncclProfilerStopCollApiEvent();
  
-@@ -3395,6 +3740,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+@@ -3395,6 +3751,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
        int perCall = info->collConfig.CTAPolicy;
        bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
        info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
@@ -1763,10 +1821,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
 new file mode 100644
-index 00000000..a3c78611
+index 00000000..f50aeb89
 --- /dev/null
 +++ b/src/include/multimem_queue.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1808,6 +1866,7 @@ index 00000000..a3c78611
 +struct MultimemPlanEntry {
 +  MultimemTask task;
 +  uint32_t pauseCycles, qos;
++  unsigned gated, arrived;
 +};
 +struct MultimemOptions {
 +  const MultimemPlanEntry* plan;
@@ -1819,6 +1878,7 @@ index 00000000..a3c78611
 +ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options);
 +bool ncclMultimemHasFp8();
++ncclResult_t launchRsProgressWait(unsigned* arrived, unsigned ctas, cudaStream_t stream);
 diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
 index 12cb0491..c634f6d7 100644
 --- a/src/include/nccl_device/host.h
