@@ -75,7 +75,7 @@ for name, root in [("megatron.bridge", "bridge/src"), ("megatron.core", "mcore")
     if not path.is_relative_to((Path.cwd().parent / root).resolve()):
         raise RuntimeError(path)
 PY
-nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
+nvidia-smi -q > "$out/inventory.txt"
 export RESULTS_ROOT="$out"
 bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/01-qwen-image-2.1/run_h800.sh --gpu "$dp" --cta "$4"
 sha256sum -c "$job/extensions.sha256" "$job/sdk.sha256"

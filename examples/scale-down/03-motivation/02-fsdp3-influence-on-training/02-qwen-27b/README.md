@@ -4,7 +4,7 @@
 
 ## 启动
 
-可通过 `NSYS_BIN` 指定 Nsight Systems。未设置时，脚本先在当前工作目录、再在仓库根目录查找可执行的 `NsightSystems-2026.6.1/bin/nsys`，两处都不可用时使用 `PATH` 中的 `nsys`。采集和导出使用同一个程序。
+可通过 `NSYS_BIN` 指定 Nsight Systems。未设置时，脚本先在当前工作目录、再在仓库根目录查找可执行的 `NsightSystems-2026.6.1/bin/nsys`，两处都不可用时使用 `PATH` 中的 `nsys`。
 
 `--gpu` 和 `--gpus` 都指定总 GPU 数。`--nnode` 和 `--nnodes` 都指定节点数，优先于环境变量 `NNODES`，均未设置时默认 1。总 GPU 数必须能被节点数整除。脚本将商作为每节点进程数，并检查本机可见 GPU 数与其一致。
 
@@ -37,7 +37,7 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1
 bash run_gb200.sh --gpu 64 --nnode 16 --cta 1 --case 1 --nsys all
 ```
 
-每个节点生成一份包含本机 4 个 rank 的报告，精简目录按 `01-serial-ag0-rs0/node0/` 至 `node15/` 分开保存。各节点报告有各自的时间轴，跨节点分析时应按同一次 collective 对齐。
+每个节点生成一份包含本机 4 个 rank 的报告，原始 case 目录按节点保存报告。`-simplify` 始终只复制 node0 的文件。需要多个节点时请打包原始 case 目录。各节点报告有各自的时间轴，跨节点分析时应按同一次 collective 对齐。
 
 多节点运行沿用同一个 `MASTER_PORT`。所有节点必须能读写同一个支持硬链接的共享结果目录。第一组会等时间戳同步进程全部退出。每组启动前，节点 0 核对各节点的 case 顺序和启动命令准备结果。每组结束后，节点 0 收齐退出码并确认全部成功才放行下一组。任一节点失败则全组停止后续实验，已启动的训练进程仍按原有机制退出。
 
@@ -58,11 +58,11 @@ bash run_gb200.sh --gpu 64 --nnode 16 --cta 1 --case 1 --nsys all
 bash run_gb200_no_overlap.sh --gpu 4 --compare
 # 保留整步图，取消逐层同步
 bash run_gb200_no_overlap.sh --gpu 4 --compare --no-fsdp3-strong-sync
-# 保留逐层同步，改用 eager 并等待通信启动（00 仍等待完成）
-bash run_gb200_no_overlap.sh --gpu 4 --compare --launch-comm-first
+# 保留逐层同步和整步图，关闭通信启动等待（00 仍等待完成）
+bash run_gb200_no_overlap.sh --gpu 4 --compare --no-launch-comm-first
 ```
 
-默认关闭 `--launch-comm-first`，定制 NCCL 的通信启动事件只支持 eager。整步图中，同步完成后可并发的通信和计算之间没有额外启动顺序保证。分析时排除同步 All-Reduce 的时间，并核对图回放。强同步会减少跨层重叠，整步耗时仅用于相同同步配置间的比较。
+01–05 默认开启 `--launch-comm-first`、逐层强同步和整步 CUDA Graph。请用更新后的 V4 补丁在干净源码上重新编译 NCCL，并配套使用支持 `ncclMultimemPlanRecordFirst` 的 Megatron-LM。捕获时通过 programmatic event 让计算等待 persistent grid 的全部 CTA 启动，通信完成依赖仍由原有事件维护。00 保留完整等待。分析时排除同步 All-Reduce 的时间，并核对图回放。强同步会减少跨层重叠，整步耗时仅用于相同同步配置间的比较。
 
 固定 8 层 full attention、BF16 训练与梯度通信、TP/CP/EP=1、序列 4096、MBS=1、GBS=4×DP，每步每卡 4 个 microbatch。H20 覆盖 kv_channels=128，GB200 继承模型配置，跨平台比较前核对 config.yaml。
 
@@ -105,7 +105,7 @@ bash run_h800_pause.sh --gpu 8 --cta 2 --case 5 --dry-run
 
 AG 取对应 GPU/CTA 固定周期的 50%、75%、100%、125%、150%。Case 3 的 RS 为 0，Case 4 和 5 的 RS 为各档 AG 的一半。这些是待测的探索值，中心点沿用 H800 参考参数。
 
-普通训练和扫描按设备写入 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/<device>/`，其中 `<device>` 为 `h20` 或 `h800`。例如 4 卡、每方向 1 CTA 的下载目录分别为 `dp4-cta1-<时间戳>-simplify/` 和 `dp4-cta1-pause-<时间戳>-simplify/`，默认只收集各 case 的 node0 文件。
+普通训练和扫描按设备写入 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/<device>/`，其中 `<device>` 为 `h20` 或 `h800`。例如 4 卡、每方向 1 CTA 的下载目录分别为 `dp4-cta1-<时间戳>-simplify/` 和 `dp4-cta1-pause-<时间戳>-simplify/`，只收集各 case 的 node0 文件。
 
 ## GB200 多档 pause 扫描
 
@@ -168,7 +168,7 @@ gb200/
 
 节点 0 完成本次全部所选 case 后，脚本按上面的文件清单收集已有文件并打印下载路径。精简目录保留原始 Nsys 报告用于本地分析，排除 SQLite、未采集节点和 TensorBoard 等目录。完整目录保留各节点原始产物。若训练失败、报告或训练日志缺失，则不发布精简目录。H20 旧位置参数也生成精简目录，原有 H800 Slurm 作业沿用原归档流程。
 
-各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。选中的节点采集第 7–8 步，保留 20 kHz NVLink 计数器和 nvlink.config。GB200 和 H20 的普通与扫描入口均关闭 SQLite 和 CSV 导出，后续可在本地从原始报告重新生成。启动前打印日志和报告路径。默认报告名示例：
+各节点保存 train.log、command.txt、run_info.txt、launch.json 和训练配置。选中的节点采集第 7–8 步，保留 20 kHz NVLink 计数器和 nvlink.config。所有入口均关闭 Nsys 后处理，不生成 SQLite、CSV 等分析文件。启动前打印日志和报告路径。默认报告名示例：
 
 ```text
 qwen35-27b-8L-full-bf16-fsdp3-persistent-GB200-gpu16-cta1-04-serial-ag-rs-pause-ag3072-rs1536-seq4096-mbs1-gbs64-node0-261220-203456.nsys-rep

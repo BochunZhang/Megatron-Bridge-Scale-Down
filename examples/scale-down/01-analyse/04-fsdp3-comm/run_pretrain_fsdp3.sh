@@ -983,8 +983,8 @@ fi
 # and expert compute; only the expert choice of each token becomes uniform random.
 [[ "${FORCE_BALANCE}" == true ]] && OVERRIDES+=("model.moe_router_force_load_balancing=true")
 if [[ "$PERSISTENT_RS_AG" == true || "$LAUNCH_COMM_FIRST" == true ]]; then
-    if [[ "$CUDA_GRAPH" == on && ( "$GRAPH_IMPL" != full_iteration || "$LAUNCH_COMM_FIRST" == true ) ]]; then
-        echo "Persistent CUDA graphs require full_iteration without --launch-comm-first (launch events are eager only)" >&2
+    if [[ "$CUDA_GRAPH" == on && ( "$GRAPH_IMPL" != full_iteration || "$PERSISTENT_RS_AG" != true ) ]]; then
+        echo "FSDP3 graph launch waits require --persistent and full_iteration" >&2
         exit 2
     fi
     if [[ "$FSDP_LEVEL" != 3 || -n "$OFFLOAD" ]]; then

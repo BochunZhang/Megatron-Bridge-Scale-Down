@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Publish only the current run's selected node reports and small analysis inputs.
+# Publish only the current run's node0 reports, logs and run configuration.
 collect_fsdp3_results() {
     local dest=$1 stage label source report target file
     shift
@@ -149,16 +149,12 @@ profile_fsdp3() {
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
-    local scope=${nsys_scope:-node0} capture_nodes=1 peer
+    local scope=${nsys_scope:-node0} capture_nodes=1
     if [[ $scope == all ]]; then
         capture_nodes=$nodes
         set -- --nsys all "$@"
     fi
     local cuda_graph=on
-    if [[ ${sweep_suffix:-} != -ddp && $launch_comm_first == true ]]; then
-        # Launch events require eager mode. Keep case 00 in the same mode for --compare.
-        cuda_graph=off
-    fi
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
@@ -183,7 +179,7 @@ profile_fsdp3() {
         if [[ $pair == ddp ]]; then
             label=ddp
             report="qwen35-27b-8L-full-bf16-ddp-$device-gpu$dp-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
-            flags=(--fsdp ddp --ddp-sync-grad --no-postprocess)
+            flags=(--fsdp ddp --ddp-sync-grad)
         else
             case $pair in
                 no-overlap) mode=00-no-overlap; pair=0:0 ;;
@@ -199,8 +195,6 @@ profile_fsdp3() {
             flags=(--fsdp 3 --grad-comm-dtype bf16 --symmetric --multimem --persistent --fsdp3-rs-pause-cycles "$rs")
             flags+=(--fsdp3-ag-pause-cycles "$cycles")
             if [[ $strong_sync == true ]]; then flags+=(--fsdp3-strong-sync); fi
-            # Positional Slurm jobs still consume the exported interval files.
-            if [[ $device == GB200 || $legacy_output == false ]]; then flags+=(--no-postprocess); fi
             unset NVTE_FWD_LAYERNORM_SM_MARGIN
             if [[ $mode == 00-no-overlap ]]; then
                 flags+=(--override ddp.fsdp3_no_overlap=true)
@@ -221,7 +215,7 @@ profile_fsdp3() {
             if [[ $legacy_output == true && $mode == 01-serial ]]; then label=serial; fi
             echo "DP=$dp CTA=$ctas mode=$mode AG_pause=$cycles RS_pause=$rs"
         fi
-        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --cuda-graph "$cuda_graph" --nvlink-only \
+        command=(bash "$baseline/run_pretrain_fsdp3.sh" "${flags[@]}" --cuda-graph "$cuda_graph" --nvlink-only --no-postprocess \
             --tp 1 --cp 1 --ep 1 --gpu "$dp" --nproc-per-node "$per_node" --nnodes "$nodes" --node-rank "$rank" \
             --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
@@ -245,9 +239,7 @@ profile_fsdp3() {
         fi
         if (( status == 0 )); then
             if (( rank == 0 )); then
-                for ((peer=0; peer<capture_nodes; peer++)); do
-                    artifacts+=("$label" "${result%/*}/node$peer" "${report/-node0/-node$peer}")
-                done
+                artifacts+=("$label" "$result" "$report")
             fi
         else
             failed=1

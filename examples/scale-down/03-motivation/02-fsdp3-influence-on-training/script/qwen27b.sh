@@ -20,7 +20,7 @@ elif [[ ${1:-} == --no-overlap ]]; then
 fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
-    echo "  --nsys all                 Profile every node (default: node0 only)"
+    echo "  --nsys all                 Profile every node (default: node0 only). simplify always contains node0 only"
     if [[ $sweep_suffix == -ddp ]]; then
         echo "Usage: bash run_${device_tag}_ddp.sh --gpu N [--nnode N] [--results-root DIR] [--dry-run]"
         echo "One CUDA Graph DDP run, gradient reduction after backward and parameter AG in optimizer.step."
@@ -28,8 +28,8 @@ usage() {
     fi
     echo "  --fsdp3-strong-sync        Default: GPU events and an all-reduce before each forward/backward layer"
     echo "  --no-fsdp3-strong-sync     Disable per-layer GPU synchronization"
-    echo "  --launch-comm-first        Switch to eager launch waits (00 waits for completion)"
-    echo "  --no-launch-comm-first     Default: full-iteration CUDA graphs without launch waits"
+    echo "  --launch-comm-first        Default: wait for graph grid launch (00 waits for completion)"
+    echo "  --no-launch-comm-first     Keep full-iteration CUDA graphs without launch waits"
     if [[ $sweep_suffix == -no-overlap ]]; then
         echo "Usage: bash run_${device_tag}_no_overlap.sh --gpu N [--nnode N] [--cta N] [--compare] [--results-root DIR] [--dry-run]"
         echo "Run 00 alone, or 00/01/02 with --compare. All use zero pause."
@@ -55,7 +55,7 @@ HELP
 fail() { echo "$*" >&2; exit 2; }
 gpu= cta=1 ag_list= pairs= legacy=false selected=all
 nsys_scope=node0
-launch_comm_first=false
+launch_comm_first=true
 strong_sync=true
 extra=()
 # Existing Slurm jobs pass two positional arguments and expect a single AG value.

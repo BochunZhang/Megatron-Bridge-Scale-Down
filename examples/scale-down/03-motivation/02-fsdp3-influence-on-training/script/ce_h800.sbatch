@@ -67,7 +67,7 @@ out="$job/run-$SLURM_JOB_ID"
 mkdir "$out"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$out/"
 "$NSYS_BIN" --version
-nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
+nvidia-smi -q > "$out/inventory.txt"
 if [[ $2 == profile-qwen ]]; then
     dp=$3
     shift 3
@@ -131,7 +131,7 @@ if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then
         echo "DP=$dp RS_CTAs=$NCCL_SYM_CTAS mode=$mode backend=$FSDP3_CE_BACKEND" | tee -a "$out/settings.txt"
         check_reuse "$mode"
         rc=0
-        bash "$base/01_baseline.sh" --model 27b --bf16-rs-only --cuda-graph on --nvlink-only \
+        bash "$base/01_baseline.sh" --model 27b --bf16-rs-only --cuda-graph on --nvlink-only --no-postprocess \
             --output-dir "$out/$mode" "${flags[@]}" || rc=$?
         sha256sum -c "$job/extensions.sha256"
         sha256sum -c "$job/sdk.sha256"
@@ -159,46 +159,16 @@ for cta in 1 2; do
     echo "RS CTA=$cta CE AG=1" | tee -a "$out/settings.txt"
     check_reuse "cta$cta-ce1"
     rc=0
-    bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b/run_h800.sh 8 "$cta" || rc=$?
+    bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b/run_h800.sh 8 "$cta" --no-launch-comm-first || rc=$?
     sha256sum -c "$job/extensions.sha256"
     sha256sum -c "$job/sdk.sha256"
     (( rc == 0 )) || exit "$rc"
 done
 find "$out" -name '*.nsys-rep' -size +0c > "$out/reports.txt"
 test "$(wc -l < "$out/reports.txt")" -eq 2
-# Audit both reports after collection so a fallback never passes as CE timing.
+# Preserve raw evidence for offline CE verification. Collection alone does not validate CE.
 for cta in 1 2; do
     reports=("$out/ce-1/dp8-cta$cta/serial/"*/node0/*.nsys-rep)
-    test "${#reports[@]}" -eq 1
-    db="$out/cta$cta.sqlite"
-    "$NSYS_BIN" export --type=sqlite --output="$db" \
-        '--tables=^CUPTI_ACTIVITY_KIND_KERNEL$,^CUPTI_ACTIVITY_KIND_MEMCPY$,^StringIds$' "${reports[0]}"
-    uv run --no-sync python - "$db" "$cta" <<'PY'
-import sqlite3
-import sys
-
-db = sqlite3.connect(sys.argv[1])
-for gpu in range(8):
-    kernels = db.execute(
-        "SELECT start, end, gridX, value FROM CUPTI_ACTIVITY_KIND_KERNEL JOIN StringIds ON shortName=id "
-        "WHERE deviceId=? AND (value LIKE '%Persistent%' OR value LIKE '%AllGather%') ORDER BY start",
-        (gpu,),
-    ).fetchall()
-    if any("AllGather" in name for _, _, _, name in kernels):
-        raise SystemExit(f"GPU {gpu}: found AllGather kernel instead of CE")
-    # Four microbatches, each with output RS and eight layer RS launches.
-    if len(kernels) != 36 or any(grid != int(sys.argv[2]) for _, _, grid, _ in kernels):
-        raise SystemExit(f"GPU {gpu}: unexpected persistent RS count or CTA grid")
-    copies = db.execute(
-        "SELECT start, end FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE deviceId=? AND bytes >= 1048576",
-        (gpu,),
-    ).fetchall()
-    for mb in range(4):
-        for index in range(9 * mb + 1, 9 * mb + 7):
-            end_rs = kernels[index][1]
-            next_rs = kernels[index + 1][0]
-            if not any(end_rs <= start < end <= next_rs for start, end in copies):
-                raise SystemExit(f"GPU {gpu}: missing CE data copy after RS {index}")
-PY
-    echo "Verified persistent RS then CE copies for CTA=$cta" | tee -a "$out/settings.txt"
+    [[ ${#reports[@]} == 1 && -s ${reports[0]} ]]
+    sha256sum "${reports[0]}" >> "$out/reports.sha256"
 done

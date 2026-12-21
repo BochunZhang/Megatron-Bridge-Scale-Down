@@ -51,7 +51,11 @@ echo training
     )
     (root / "mock.so").touch()
     nodes = max(1, gpu // local_gpus)
-    command = ["bash", str(CASES / entry), "--gpu", str(gpu), "--nnode", str(nodes), "--results-root", str(root)]
+    command = ["bash", str(CASES / entry)]
+    if args and args[0].isdigit():
+        env["RESULTS_ROOT"] = str(root)
+    else:
+        command.extend(["--gpu", str(gpu), "--nnode", str(nodes), "--results-root", str(root)])
     result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout + result.stderr
@@ -182,7 +186,7 @@ def test_compare_no_overlap(tmp_path: Path, device: str) -> None:
         assert ("ddp.fsdp3_ag_rs_overlap=true" in cmd) == (i == 2)
         assert "model.cuda_graph_impl=full_iteration" in cmd
         assert "ddp.fsdp3_strong_sync=true" in cmd
-        assert "ddp.fsdp3_launch_comm_first=true" not in cmd
+        assert ("ddp.fsdp3_launch_comm_first=true" in cmd) == (i != 0)
 
 
 @pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
@@ -194,10 +198,10 @@ def test_strong_sync(tmp_path: Path, entry: str) -> None:
     assert output.count("ddp.fsdp3_strong_sync=true") == count
     assert output.count("model.cuda_graph_impl=full_iteration") == count
     assert output.count("ddp.megatron_fsdp_cuda_graph_mode=true") == count
-    assert "ddp.fsdp3_launch_comm_first=true" not in output
-    assert output == _run(
-        tmp_path, 4, *args, "--fsdp3-strong-sync", "--no-launch-comm-first", "--dry-run", entry=entry
-    )
+    assert output.count("ddp.fsdp3_launch_comm_first=true") == count - int("--compare" in args)
+    ungated = _run(tmp_path, 4, *args, "--fsdp3-strong-sync", "--no-launch-comm-first", "--dry-run", entry=entry)
+    assert "ddp.fsdp3_launch_comm_first=true" not in ungated
+    assert ungated.count("model.cuda_graph_impl=full_iteration") == count
     disabled = _run(tmp_path, 4, *args, "--no-fsdp3-strong-sync", "--dry-run", entry=entry)
     assert "ddp.fsdp3_strong_sync=true" not in disabled
     assert disabled.count("model.cuda_graph_impl=full_iteration") == count
@@ -205,18 +209,18 @@ def test_strong_sync(tmp_path: Path, entry: str) -> None:
 
 @pytest.mark.parametrize("entry", ["run_gb200.sh", "run_h20_pause.sh", "run_h800_no_overlap.sh"])
 def test_launch_comm_first(tmp_path: Path, entry: str) -> None:
-    """Explicit launch waits select eager mode independently of the GPU barrier."""
+    """Explicit launch waits retain full-iteration graphs independently of the GPU barrier."""
     args = ("--compare",) if "no_overlap" in entry else ("--case", "3")
     count = 5 if "_pause" in entry else 3 if "--compare" in args else 1
     for extra in [(), ("--no-fsdp3-strong-sync",)]:
         output = _run(tmp_path, 4, *args, *extra, "--launch-comm-first", "--dry-run", entry=entry)
         assert output.count("ddp.fsdp3_strong_sync=true") == (0 if extra else count)
-        assert output.count("model.cuda_graph_impl=none") == count
+        assert output.count("model.cuda_graph_impl=full_iteration") == count
         assert output.count("ddp.fsdp3_launch_comm_first=true") == count - int("--compare" in args)
 
 
 def test_nsys_all_nodes(tmp_path: Path) -> None:
-    """Collect both reports and trigger capture on each node's own global ranks."""
+    """Keep both reports in the raw case and publish only node0 in simplify."""
     with ThreadPoolExecutor(max_workers=2) as pool:
         runs = [
             pool.submit(_run, tmp_path, 8, "--case", "1", "--nsys", "all", entry="run_gb200.sh", node=node)
@@ -226,8 +230,13 @@ def test_nsys_all_nodes(tmp_path: Path) -> None:
             run.result()
 
     case = tmp_path / "dp8-cta1-261220-123456-simplify/01-serial-ag0-rs0"
+    assert {p.name for p in case.iterdir()} == {"node0"}
+    assert len(list((case / "node0").glob("*-node0-*.nsys-rep"))) == 1
+    assert not list(tmp_path.rglob("*.csv"))
+    assert not list(tmp_path.rglob("*.sqlite"))
+    raw = tmp_path / "dp8-cta1-261220-123456/01-serial-ag0-rs0"
     for node in range(2):
-        path = case / f"node{node}"
+        (path,) = raw.glob(f"*/node{node}")
         assert len(list(path.glob(f"*-node{node}-*.nsys-rep"))) == 1
         assert (path / "nvlink.config").is_file()
         command = (path / "command.txt").read_text().replace("\\", "")
@@ -248,3 +257,9 @@ def test_nsys_last_node_dp64(tmp_path: Path) -> None:
     assert "/nsys profile " in output
     assert "profiling.profile_ranks=[60,61,62,63]" in output.replace("\\", "")
     assert "-node15-261220-123456.nsys-rep" in output
+
+
+def test_h800_positional_report_only(tmp_path: Path) -> None:
+    """Legacy Slurm launches must also disable analysis exports."""
+    output = _run(tmp_path, 8, "8", "1", "--dry-run", entry="run_h800.sh")
+    assert output.count("--export=none --stats=false") == 3

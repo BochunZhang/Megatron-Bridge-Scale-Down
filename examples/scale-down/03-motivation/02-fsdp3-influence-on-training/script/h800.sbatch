@@ -41,11 +41,8 @@ for name, root in [("megatron.bridge", "bridge/src"), ("megatron.core", "mcore")
     if not path.is_relative_to((Path.cwd().parent / root).resolve()):
         raise RuntimeError(path)
 PY
-nvidia-smi --query-gpu=index,uuid,name,driver_version --format=csv,noheader > "$out/inventory.csv"
+nvidia-smi -q > "$out/inventory.txt"
 export RESULTS_ROOT="$out"
 bash examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b/run_h800.sh "$dp" "$4"
 find "$out" -name '*.nsys-rep' -size +0c > "$out/reports.txt"
-find "$out" -name nvlink-intervals.csv -size +0c > "$out/metrics.txt"
-for list in reports metrics; do
-    test "$(wc -l < "$out/$list.txt")" -eq 3
-done
+test "$(wc -l < "$out/reports.txt")" -eq 3

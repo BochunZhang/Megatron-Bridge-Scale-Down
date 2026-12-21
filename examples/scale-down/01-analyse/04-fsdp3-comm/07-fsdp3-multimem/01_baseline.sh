@@ -68,7 +68,7 @@ while (( $# )); do
             (( $# >= 3 )) || { echo "Missing AG and RS warp counts" >&2; exit 2; }
             persistent=true; dual=true; warp=true; extra+=("$1" "$2" "$3"); shift 3;;
         --fsdp3-ag-rs-overlap) persistent=true; dual=true; extra+=("$1"); shift;;
-        --nvlink-only) extra+=("$1"); shift;;
+        --nvlink-only|--no-postprocess) extra+=("$1"); shift;;
         --fsdp3-ag-pause-cycles|--fsdp3-rs-pause-cycles)
             [[ $# -ge 2 ]] || { echo "$1 requires a cycle count" >&2; exit 2; }
             persistent=true; extra+=("$1" "$2"); shift 2;;

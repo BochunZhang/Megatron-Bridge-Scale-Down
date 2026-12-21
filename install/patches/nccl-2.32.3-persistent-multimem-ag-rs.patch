@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..1247294d
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,491 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -30,6 +30,8 @@ index 00000000..1247294d
 +#define REQUIRE(expr) do { if (!(expr)) fail(#expr, __LINE__); } while (0)
 +#define CUDA_OK(expr) do { cudaError_t err_ = (expr); if (err_) fail(cudaGetErrorString(err_), __LINE__); } while (0)
 +#define NCCL_OK(expr) do { ncclResult_t err_ = (expr); if (err_) fail(ncclGetErrorString(err_), __LINE__); } while (0)
++
++static __global__ void computeProbe() {}
 +
 +using Trace = ncclMultimemTrace_t;
 +struct Type { const char* name; ncclDataType_t id; size_t bytes; };
@@ -165,7 +167,8 @@ index 00000000..1247294d
 +  if (std::getenv("NCCL_MULTIMEM_SMOKE_GRAPH")) {
 +    REQUIRE(!out && (!split || (rsFirst && ctas <= 4)));
 +    // Alternate prebuilt plans and the capture-time encoding used by FSDP.
-+    const bool record = aw || (id & 1);
++    const bool first = std::getenv("NCCL_MULTIMEM_SMOKE_COMM_FIRST") != nullptr;
++    const bool record = first || aw || (id & 1);
 +    size_t bytes = 4 * ncclMultimemPlanEntrySize();
 +    std::vector<void*> device(n);
 +    std::vector<ncclMultimemPlan_t> plans(n);
@@ -189,7 +192,15 @@ index 00000000..1247294d
 +      }
 +      cudaGraph_t graph;
 +      CUDA_OK(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
-+      if (aw) {
++      if (first) {
++        NCCL_OK(ncclMultimemPlanRecordFirst(r.comm, dev, ctas, split ? 2 : 0, batch, 4,
++                   host, device[i], bytes, r.stream, aw, aw ? 16 - aw : 0, r.launched));
++        CUDA_OK(cudaStreamWaitEvent(r.compute, r.launched));
++        computeProbe<<<1, 1, 0, r.compute>>>();
++        CUDA_OK(cudaGetLastError());
++        CUDA_OK(cudaEventRecord(r.launched, r.compute));
++        CUDA_OK(cudaStreamWaitEvent(r.stream, r.launched));
++      } else if (aw) {
 +        NCCL_OK(ncclMultimemPlanRecordWarp(r.comm, dev, ctas, 2, batch, 4,
 +                                          host, device[i], bytes, r.stream, aw, 16 - aw));
 +      } else if (record) {
@@ -206,9 +217,23 @@ index 00000000..1247294d
 +      }
 +      size_t nodes = 0;
 +      CUDA_OK(cudaGraphGetNodes(graph, nullptr, &nodes));
-+      REQUIRE(nodes == 1);
++      REQUIRE(nodes == (first ? 2 : 1));
 +      cudaGraphNode_t node;
-+      CUDA_OK(cudaGraphGetNodes(graph, &node, &nodes));
++      size_t roots = 1;
++      CUDA_OK(cudaGraphGetRootNodes(graph, &node, &roots));
++      REQUIRE(roots == 1);
++      if (first) {
++        cudaGraphNode_t from{}, to{};
++        cudaGraphEdgeData edge{};
++        size_t edges = 1;
++#if CUDART_VERSION >= 13000
++        CUDA_OK(cudaGraphGetEdges(graph, &from, &to, &edge, &edges));
++#else
++        CUDA_OK(cudaGraphGetEdges_v2(graph, &from, &to, &edge, &edges));
++#endif
++        REQUIRE(edges == 1 && from == node && edge.type == cudaGraphDependencyTypeProgrammatic);
++        REQUIRE(edge.from_port == cudaGraphKernelNodePortLaunchCompletion);
++      }
 +      // libnccl and the executable can have separate static CUDA runtimes.
 +      // Inspect the CUfunction directly without resolving a local host stub.
 +      void* symbol = nullptr;
@@ -690,7 +715,7 @@ new file mode 100644
 index 00000000..a370927a
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,464 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1136,8 +1161,15 @@ index 00000000..a370927a
 +    int driver;
 +    CUDACHECK(cudaDriverGetVersion(&driver));
 +    if (driver < 12030) return ncclInvalidUsage;
-+    attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
-+    attributes[1].val.launchCompletionEvent.event = started;
++    if (options.plan) {
++      // Capture a launch-completion edge to the first dependent compute kernel.
++      attributes[1].id = cudaLaunchAttributeProgrammaticEvent;
++      attributes[1].val.programmaticEvent.event = started;
++      attributes[1].val.programmaticEvent.triggerAtBlockStart = 1;
++    } else {
++      attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
++      attributes[1].val.launchCompletionEvent.event = started;
++    }
 +    launch.numAttrs = 2;
 +  }
 +
@@ -1350,7 +1382,7 @@ index 1392971b..0af08e27 100644
  int64_t ncclParamMinCTAs();
  int64_t ncclParamMaxCTAs();
  int64_t ncclParamNvlsChannels();
-@@ -2635,6 +2639,346 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+@@ -2635,6 +2639,360 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
  
@@ -1489,7 +1521,7 @@ index 1392971b..0af08e27 100644
 +
 +static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
-+    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps) {
++    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps, cudaEvent_t started = nullptr) {
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
 +      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2) ||
 +      !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||
@@ -1501,8 +1533,22 @@ index 1392971b..0af08e27 100644
 +  NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
 +  NCCLCHECK(encodePlan(comm, ctas, rsPrefix, tasks, count, static_cast<MultimemPlanEntry*>(host)));
 +  for (uint32_t i = 0; i < count; ++i) static_cast<MultimemPlanEntry*>(host)[i].task.warps = warps;
-+  return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, nullptr,
++  return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, started,
 +                            {static_cast<MultimemPlanEntry*>(device), rsPrefix, 0, 0, 0, comm->multimemQos, warps});
++}
++
++NCCL_API(ncclResult_t, ncclMultimemPlanRecordFirst, ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started);
++ncclResult_t ncclMultimemPlanRecordFirst(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started) {
++  if (!started || ((agWarps || rsWarps) &&
++      (!rsPrefix || !agWarps || agWarps >= 16 || rsWarps != 16 - agWarps))) return ncclInvalidArgument;
++  return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes,
++                                    stream, {uint8_t(agWarps), uint8_t(rsWarps)}, started);
 +}
 +
 +NCCL_API(ncclResult_t, ncclMultimemPlanRecord, ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
@@ -1823,7 +1869,7 @@ diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
 index 12cb0491..c634f6d7 100644
 --- a/src/include/nccl_device/host.h
 +++ b/src/include/nccl_device/host.h
-@@ -152,6 +152,86 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
+@@ -152,6 +152,90 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
                                               ncclDevComm_t* outDevComm);
  NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
  
@@ -1865,6 +1911,10 @@ index 12cb0491..c634f6d7 100644
 +// Copy encoded host bytes to device after capture, before first replay. Retain
 +// device storage through graph destruction. No plan handle or destroy is needed.
 +NCCL_EXTERN_C size_t ncclMultimemPlanEntrySize(void);
++NCCL_EXTERN_C ncclResult_t ncclMultimemPlanRecordFirst(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started);
 +NCCL_EXTERN_C ncclResult_t ncclMultimemPlanRecord(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream);

@@ -47,7 +47,7 @@ run_case() {
         --precision bf16 --grad-comm-dtype bf16 --persistent --symmetric --multimem \
         --override model.gradient_accumulation_fusion=true --override 'dist.high_priority_stream_groups=[dp_cp,ep_dp]' \
         --override ddp.gradient_reduce_div_fusion=false --fsdp3-ag-pause-cycles "$pause" --fsdp3-rs-pause-cycles 0 \
-        --profile nsys --nvlink-only --train-iters 10 --profile-start 7 --profile-end 8 \
+        --profile nsys --nvlink-only --no-postprocess --train-iters 10 --profile-start 7 --profile-end 8 \
         --results-root "$root/${size}x$size/$mode-$pause" --stable-result-dir --run-name "dit8-bf16-$mode" \
         "${flags[@]}" "${extra[@]+"${extra[@]}"}"
 }
