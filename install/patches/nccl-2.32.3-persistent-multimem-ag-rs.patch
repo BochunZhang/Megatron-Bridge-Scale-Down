@@ -1,9 +1,9 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 new file mode 100644
-index 00000000..1247294d
+index 00000000..6b11e0c8
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,521 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -30,6 +30,11 @@ index 00000000..1247294d
 +#define REQUIRE(expr) do { if (!(expr)) fail(#expr, __LINE__); } while (0)
 +#define CUDA_OK(expr) do { cudaError_t err_ = (expr); if (err_) fail(cudaGetErrorString(err_), __LINE__); } while (0)
 +#define NCCL_OK(expr) do { ncclResult_t err_ = (expr); if (err_) fail(ncclGetErrorString(err_), __LINE__); } while (0)
++
++static __global__ void computeProbe(const volatile uint32_t* ready) {
++  // The first word of entry zero is the launch flag. Check it on every replay.
++  if (*ready != 1) asm volatile("trap;");
++}
 +
 +using Trace = ncclMultimemTrace_t;
 +struct Type { const char* name; ncclDataType_t id; size_t bytes; };
@@ -165,7 +170,8 @@ index 00000000..1247294d
 +  if (std::getenv("NCCL_MULTIMEM_SMOKE_GRAPH")) {
 +    REQUIRE(!out && (!split || (rsFirst && ctas <= 4)));
 +    // Alternate prebuilt plans and the capture-time encoding used by FSDP.
-+    const bool record = aw || (id & 1);
++    const bool first = std::getenv("NCCL_MULTIMEM_SMOKE_COMM_FIRST") != nullptr;
++    const bool record = first || aw || (id & 1);
 +    size_t bytes = 4 * ncclMultimemPlanEntrySize();
 +    std::vector<void*> device(n);
 +    std::vector<ncclMultimemPlan_t> plans(n);
@@ -188,8 +194,30 @@ index 00000000..1247294d
 +        NCCL_OK(ncclMultimemPlanCreate(&plans[i], r.comm, dev, ctas, split ? 2 : 0, batch, 4));
 +      }
 +      cudaGraph_t graph;
++      cudaGraphNode_t waitNode = nullptr;
 +      CUDA_OK(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
-+      if (aw) {
++      if (first) {
++        NCCL_OK(ncclMultimemPlanRecordFirst(r.comm, dev, ctas, split ? 2 : 0, batch, 4,
++                   host, device[i], bytes, r.stream, aw, aw ? 16 - aw : 0, r.launched));
++        CUDA_OK(cudaStreamWaitEvent(r.compute, r.launched));
++        // Match PyTorch 2.13's allocator query before the first compute launch.
++        cudaStreamCaptureStatus status{};
++        unsigned long long captureId = 0;
++        cudaGraph_t captureGraph{};
++        const cudaGraphNode_t* deps = nullptr;
++        size_t count = 0;
++#if CUDART_VERSION >= 13000
++        CUDA_OK(cudaStreamGetCaptureInfo(r.compute, &status, &captureId, &captureGraph, &deps, nullptr, &count));
++#else
++        CUDA_OK(cudaStreamGetCaptureInfo_v2(r.compute, &status, &captureId, &captureGraph, &deps, &count));
++#endif
++        REQUIRE(status == cudaStreamCaptureStatusActive && count == 1);
++        waitNode = deps[0];
++        computeProbe<<<1, 1, 0, r.compute>>>(static_cast<const uint32_t*>(device[i]));
++        CUDA_OK(cudaGetLastError());
++        CUDA_OK(cudaEventRecord(r.launched, r.compute));
++        CUDA_OK(cudaStreamWaitEvent(r.stream, r.launched));
++      } else if (aw) {
 +        NCCL_OK(ncclMultimemPlanRecordWarp(r.comm, dev, ctas, 2, batch, 4,
 +                                          host, device[i], bytes, r.stream, aw, 16 - aw));
 +      } else if (record) {
@@ -206,9 +234,36 @@ index 00000000..1247294d
 +      }
 +      size_t nodes = 0;
 +      CUDA_OK(cudaGraphGetNodes(graph, nullptr, &nodes));
-+      REQUIRE(nodes == 1);
++      REQUIRE(nodes == (first ? 4 : 1));
 +      cudaGraphNode_t node;
-+      CUDA_OK(cudaGraphGetNodes(graph, &node, &nodes));
++      size_t roots = 1;
++      CUDA_OK(cudaGraphGetRootNodes(graph, &node, &roots));
++      REQUIRE(roots == 1);
++      if (first) {
++        // reset -> {communication, wait}, wait -> compute. No edge from
++        // communication completion to compute and no annotated launch edges.
++        cudaGraphNode_t from[3]{}, to[3]{}, reset = node;
++        cudaGraphEdgeData edge[3]{};
++        size_t edges = 3;
++#if CUDART_VERSION >= 13000
++        CUDA_OK(cudaGraphGetEdges(graph, from, to, edge, &edges));
++#else
++        CUDA_OK(cudaGraphGetEdges_v2(graph, from, to, edge, &edges));
++#endif
++        REQUIRE(edges == 3);
++        cudaGraphNodeType rootType;
++        CUDA_OK(cudaGraphNodeGetType(reset, &rootType));
++        REQUIRE(rootType == cudaGraphNodeTypeMemset);
++        bool fork = false, probe = false;
++        node = nullptr;
++        for (int j = 0; j < 3; ++j) {
++          REQUIRE(!edge[j].type && !edge[j].from_port && !edge[j].to_port);
++          if (from[j] == reset && to[j] == waitNode) fork = true;
++          else if (from[j] == reset) node = to[j];
++          else if (from[j] == waitNode) probe = true;
++        }
++        REQUIRE(fork && probe && node);
++      }
 +      // libnccl and the executable can have separate static CUDA runtimes.
 +      // Inspect the CUfunction directly without resolving a local host stub.
 +      void* symbol = nullptr;
@@ -471,7 +526,7 @@ index 00000000..1247294d
 +  }
 +}
 diff --git a/makefiles/version.mk b/makefiles/version.mk
-index db924347..050e1dda 100644
+index db924347..757b96c5 100644
 --- a/makefiles/version.mk
 +++ b/makefiles/version.mk
 @@ -9,5 +9,5 @@
@@ -479,7 +534,7 @@ index db924347..050e1dda 100644
  NCCL_MINOR   := 32
  NCCL_PATCH   := 3
 -NCCL_SUFFIX  :=
-+NCCL_SUFFIX  := -persistent-multimem-ag-rs-v4
++NCCL_SUFFIX  := -persistent-multimem-ag-rs-v4-wait
  PKG_REVISION := 1
 diff --git a/src/ce_coll.cc b/src/ce_coll.cc
 index 69690278..751c92b2 100644
@@ -687,10 +742,10 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..1b4e0308
+index 00000000..312af99c
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,588 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -698,6 +753,7 @@ index 00000000..1b4e0308
 +
 +#include "multimem_queue.h"
 +#include "checks.h"
++#include "cudawrap.h"
 +#include "symmetric/all_gather.cuh"
 +#include "symmetric/reduce_scatter.cuh"
 +#include <cooperative_groups.h>
@@ -911,11 +967,22 @@ index 00000000..1b4e0308
 +#endif
 +}
 +
-+// A finite, read-only HBM batch. The cursor is local to this graph invocation.
++#if __CUDA_ARCH__ >= 900
++static __device__ __forceinline__ void publishClusterReady(uint32_t* ready) {
++  if (!ready) return;
++  // The entire grid is one cluster. Publish only after every CTA has arrived.
++  cooperative_groups::this_cluster().sync();
++  if (blockIdx.x == 0 && threadIdx.x == 0)
++    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ready), "r"(1u) : "memory");
++}
++#endif
++
++// A finite HBM batch. Task descriptors remain immutable across replays.
 +// The launch stream signals completion. There is no dependency on a producer.
 +extern "C" __global__ __launch_bounds__(Threads, 1) void ncclSymkDevKernel_Persistent_Multimem_Plan(
 +    NCCL_GRID_CONSTANT const Phase initial, uint32_t count, MultimemOptions opts) {
 +#if __CUDA_ARCH__ >= 900
++  publishClusterReady(opts.ready);
 +  __shared__ Phase phase;
 +  __shared__ MultimemTask task;
 +  if (threadIdx.x == 0) phase = initial;
@@ -927,6 +994,12 @@ index 00000000..1b4e0308
 +  const unsigned reductions = split ? opts.rsPrefix : count;
 +  const unsigned gathers = count - reductions;
 +  const unsigned length = gatherLane ? gathers : reductions;
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++  // Only the split plan has distinct AG and RS CTAs. Retain timestamps
++  // until the final join so device printf cannot delay the peer lane.
++  uint64_t beginNs = 0, firstEndNs = 0, endNs = 0;
++  if (split && threadIdx.x == 0) beginNs = stamp();
++#endif
 +  NVCC_PRAGMA_UNROLL_DISABLED
 +  for (unsigned i = 0; i < max(reductions, gathers); ++i) {
 +    if (i < length) {
@@ -937,6 +1010,16 @@ index 00000000..1b4e0308
 +        policy.qos = const_cast<unsigned*>(&entry.arrived);
 +      }
 +      runTask(phase, entry.task, task, nullptr, first + i + 1, blockIdx.x % width, policy);
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++      if (split && (i == 0 || i + 1 == length)) {
++        __syncthreads();
++        if (threadIdx.x == 0) {
++          endNs = stamp();
++          // Mixed-dtype plans can hide an early imbalance at splitBoundary.
++          if (i == 0) firstEndNs = endNs;
++        }
++      }
++#endif
 +    }
 +    if (split) {
 +      splitBoundary(phase.args.kcomm.devComm);
@@ -946,6 +1029,13 @@ index 00000000..1b4e0308
 +      cooperative_groups::this_cluster().sync();
 +    }
 +  }
++#ifdef NCCL_PLAN_TAIL_DIAGNOSTIC
++  if (split && threadIdx.x == 0) {
++    printf("PLAN_TAIL_V2 rank=%d plan=%p cta=%u width=%u rs=%u ag=%u begin=%llu end=%llu first=%llu\n",
++           phase.args.kcomm.devComm.rank, (void*)opts.plan, blockIdx.x, width, reductions, gathers,
++           (unsigned long long)beginNs, (unsigned long long)endNs, (unsigned long long)firstEndNs);
++  }
++#endif
 +#endif
 +}
 +
@@ -1040,6 +1130,7 @@ index 00000000..1b4e0308
 +void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
 +    NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue, uint32_t count, MultimemOptions opts) {
 +#if __CUDA_ARCH__ >= 900
++  publishClusterReady(opts.ready);
 +  __shared__ Phase phase[2];
 +  __shared__ MultimemTask task[2];
 +  __shared__ uint32_t tail;
@@ -1119,6 +1210,70 @@ index 00000000..1b4e0308
 +#endif
 +}
 +
++// Each operation below immediately follows one captured memset or kernel.
++// Copy the handle before mutating the graph (CUDA owns the returned array).
++static ncclResult_t captureTail(cudaStream_t stream, cudaGraph_t* graph, cudaGraphNode_t* tail) {
++  cudaStreamCaptureStatus status;
++  const cudaGraphNode_t* nodes = nullptr;
++  size_t n = 0;
++#if CUDART_VERSION >= 13000
++  CUDACHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, graph, &nodes, nullptr, &n));
++#else
++  CUDACHECK(cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, graph, &nodes, &n));
++#endif
++  if (status != cudaStreamCaptureStatusActive || n != 1 || !nodes) return ncclInvalidUsage;
++  *tail = nodes[0];
++  return ncclSuccess;
++}
++
++static ncclResult_t setCaptureTail(cudaStream_t stream, cudaGraphNode_t node) {
++#if CUDART_VERSION >= 13000
++  CUDACHECK(cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1, cudaStreamSetCaptureDependencies));
++#else
++  CUDACHECK(cudaStreamUpdateCaptureDependencies(stream, &node, 1, cudaStreamSetCaptureDependencies));
++#endif
++  return ncclSuccess;
++}
++
++// Experimental: CUDA sees two children of reset. The flag ordering between
++// them is invisible to the scheduler, so forward progress must be tested.
++static ncclResult_t recordReadyWait(cudaStream_t stream, cudaGraphNode_t reset,
++                                    uint32_t* ready, cudaEvent_t started) {
++  cudaGraph_t graph;
++  cudaGraphNode_t kernel;
++  NCCLCHECK(captureTail(stream, &graph, &kernel));
++  void* symbol = nullptr;
++#if CUDART_VERSION >= 13000
++  CUDACHECK(cudaGetDriverEntryPointByVersion("cuGraphAddBatchMemOpNode", &symbol, 11070, cudaEnableDefault));
++#else
++  CUDACHECK(cudaGetDriverEntryPoint("cuGraphAddBatchMemOpNode", &symbol, cudaEnableDefault));
++#endif
++  if (!symbol || !CUPFN(cuCtxGetCurrent)) return ncclInvalidUsage;
++  auto addWait = reinterpret_cast<PFN_cuGraphAddBatchMemOpNode_v11070>(symbol);
++  CUstreamBatchMemOpParams op{};
++  op.waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
++  op.waitValue.address = reinterpret_cast<CUdeviceptr>(ready);
++  op.waitValue.value = 1;
++  op.waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;
++  CUDA_BATCH_MEM_OP_NODE_PARAMS params{};
++  CUCHECK(cuCtxGetCurrent(&params.ctx));
++  params.count = 1;
++  params.paramArray = &op;
++  CUgraphNode wait, parent = reinterpret_cast<CUgraphNode>(reset);
++  CUresult result = addWait(&wait, reinterpret_cast<CUgraph>(graph), &parent, 1, &params);
++  if (result != CUDA_SUCCESS) {
++    WARN("Multimem graph ready wait failed: CUDA %d", int(result));
++    return ncclUnhandledCudaError;
++  }
++  // Snapshot the wait for the compute stream, then restore the kernel as
++  // the dependency of all later communication and data consumers.
++  NCCLCHECK(setCaptureTail(stream, reinterpret_cast<cudaGraphNode_t>(wait)));
++  cudaError_t recorded = cudaEventRecord(started, stream);
++  NCCLCHECK(setCaptureTail(stream, kernel));
++  CUDACHECK(recorded);
++  return ncclSuccess;
++}
++
 +ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options) {
 +  int blocks = options.rsPrefix ? 2 * ctas : ctas;
@@ -1154,13 +1309,20 @@ index 00000000..1b4e0308
 +  if (blocks > maxSize) return ncclInvalidUsage;
 +  CUDACHECK(cudaOccupancyMaxActiveClusters(&active, kernel, &launch));
 +  if (active < 1) return ncclInvalidUsage;
-+  if (started) {
++  cudaGraphNode_t reset = nullptr;
++  if (started && options.plan) {
++    options.ready = &options.plan->ready;
++    CUDACHECK(cudaMemsetAsync(options.ready, 0, sizeof(*options.ready), stream));
++    cudaGraph_t graph;
++    NCCLCHECK(captureTail(stream, &graph, &reset));
++  } else if (started) {
 +    // This records grid launch, not completion of either communication phase.
 +    int driver;
 +    CUDACHECK(cudaDriverGetVersion(&driver));
 +    if (driver < 12030) return ncclInvalidUsage;
 +    attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
 +    attributes[1].val.launchCompletionEvent.event = started;
++    attributes[1].val.launchCompletionEvent.flags = 0;
 +    launch.numAttrs = 2;
 +  }
 +
@@ -1169,6 +1331,7 @@ index 00000000..1b4e0308
 +  void* fifoArgs[] = {&initial, &queue, &capacity, &options};
 +  void* planArgs[] = {&initial, &capacity, &options};
 +  CUDACHECK(cudaLaunchKernelExC(&launch, kernel, options.plan && !options.warps.ag ? planArgs : fifoArgs));
++  if (reset) NCCLCHECK(recordReadyWait(stream, reset, options.ready, started));
 +  return ncclSuccess;
 +}
 diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
@@ -1369,7 +1532,7 @@ index 091805e4..e35a30ea 100644
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b..54b0e29e 100644
+index 1392971b..8976944e 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1397,7 +1560,7 @@ index 1392971b..54b0e29e 100644
  int64_t ncclParamMinCTAs();
  int64_t ncclParamMaxCTAs();
  int64_t ncclParamNvlsChannels();
-@@ -2635,6 +2639,357 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+@@ -2635,6 +2639,371 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
  
@@ -1547,7 +1710,7 @@ index 1392971b..54b0e29e 100644
 +
 +static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
-+    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps) {
++    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps, cudaEvent_t started = nullptr) {
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
 +      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2) ||
 +      !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||
@@ -1559,8 +1722,22 @@ index 1392971b..54b0e29e 100644
 +  NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
 +  NCCLCHECK(encodePlan(comm, ctas, rsPrefix, tasks, count, static_cast<MultimemPlanEntry*>(host)));
 +  for (uint32_t i = 0; i < count; ++i) static_cast<MultimemPlanEntry*>(host)[i].task.warps = warps;
-+  return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, nullptr,
++  return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, started,
 +                            {static_cast<MultimemPlanEntry*>(device), rsPrefix, 0, 0, 0, comm->multimemQos, warps});
++}
++
++NCCL_API(ncclResult_t, ncclMultimemPlanRecordFirst, ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started);
++ncclResult_t ncclMultimemPlanRecordFirst(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started) {
++  if (!started || ((agWarps || rsWarps) &&
++      (!rsPrefix || !agWarps || agWarps >= 16 || rsWarps != 16 - agWarps))) return ncclInvalidArgument;
++  return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes,
++                                    stream, {uint8_t(agWarps), uint8_t(rsWarps)}, started);
 +}
 +
 +NCCL_API(ncclResult_t, ncclMultimemPlanRecord, ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
@@ -1755,7 +1932,7 @@ index 1392971b..54b0e29e 100644
  ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
    struct ncclKernelPlanner* planner = &comm->planner;
    if (info->stream != planner->streamRecent || planner->streams == nullptr) {
-@@ -2938,6 +3293,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
+@@ -2938,6 +3307,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
    t->sendWin = sendWin;
    t->recvWin = recvWin;
  
@@ -1763,7 +1940,7 @@ index 1392971b..54b0e29e 100644
    ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
    ncclProfilerStopCollApiEvent();
  
-@@ -3395,6 +3751,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+@@ -3395,6 +3765,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
        int perCall = info->collConfig.CTAPolicy;
        bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
        info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
@@ -1821,10 +1998,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
 new file mode 100644
-index 00000000..f50aeb89
+index 00000000..b7bf04d3
 --- /dev/null
 +++ b/src/include/multimem_queue.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1864,6 +2041,7 @@ index 00000000..f50aeb89
 +  __host__ __device__ MultimemSlot* slots() { return reinterpret_cast<MultimemSlot*>(this + 1); }
 +};
 +struct MultimemPlanEntry {
++  mutable uint32_t ready;  // Only entry zero is used for the replay-local launch signal.
 +  MultimemTask task;
 +  uint32_t pauseCycles, qos;
 +  unsigned gated, arrived;
@@ -1873,6 +2051,7 @@ index 00000000..f50aeb89
 +  uint32_t rsPrefix, agCycles, rsCycles, qosMask;
 +  unsigned* qos;
 +  WarpLayout warps;
++  uint32_t* ready = nullptr;
 +};
 +ncclResult_t ncclGetMultimemQosAddress(unsigned** address);
 +ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
@@ -1880,10 +2059,10 @@ index 00000000..f50aeb89
 +bool ncclMultimemHasFp8();
 +ncclResult_t launchRsProgressWait(unsigned* arrived, unsigned ctas, cudaStream_t stream);
 diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
-index 12cb0491..c634f6d7 100644
+index 12cb0491..0c6be818 100644
 --- a/src/include/nccl_device/host.h
 +++ b/src/include/nccl_device/host.h
-@@ -152,6 +152,86 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
+@@ -152,6 +152,90 @@ NCCL_EXTERN_C ncclResult_t ncclDevCommCreate(ncclComm_t comm, ncclDevCommRequire
                                               ncclDevComm_t* outDevComm);
  NCCL_EXTERN_C ncclResult_t ncclDevCommDestroy(ncclComm_t comm, ncclDevComm_t const* devComm);
  
@@ -1925,6 +2104,10 @@ index 12cb0491..c634f6d7 100644
 +// Copy encoded host bytes to device after capture, before first replay. Retain
 +// device storage through graph destruction. No plan handle or destroy is needed.
 +NCCL_EXTERN_C size_t ncclMultimemPlanEntrySize(void);
++NCCL_EXTERN_C ncclResult_t ncclMultimemPlanRecordFirst(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
++    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
++    void* host, void* device, size_t bytes, cudaStream_t stream,
++    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started);
 +NCCL_EXTERN_C ncclResult_t ncclMultimemPlanRecord(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream);
