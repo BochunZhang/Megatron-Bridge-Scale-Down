@@ -84,6 +84,7 @@ PY
 nvidia-smi -q > "$out/inventory.txt"
 export RESULTS_ROOT="$out"
 base=examples/scale-down/03-motivation/02-fsdp3-influence-on-training
+image=true
 case ${5:-legacy} in
     tune)
         # Extra AG-only candidates, independent of the historical launch presets.
@@ -95,6 +96,7 @@ case ${5:-legacy} in
         (( expected > 0 )) || exit 2
         printf '%s\n' "$family" "$@" > "$out/candidates.txt"
         if [[ $family == qwen27b ]]; then
+            image=false
             for point in "$@"; do [[ $point =~ ^[1-9][0-9]*$ ]] || exit 2; done
             periods=$(IFS=,; echo "$*")
             bash "$base/02-qwen-27b/run_h800_pause.sh" --gpu "$dp" --cta "$cta" --ag-pause-cycles "$periods"
@@ -107,6 +109,7 @@ case ${5:-legacy} in
         fi
         ;;
     qwen27b)
+        image=false
         expected=5
         bash "$base/02-qwen-27b/run_h800.sh" --gpu "$dp" --cta "$4"
         ;;
@@ -132,6 +135,9 @@ while read -r report; do
         grep -q 'fsdp3_no_overlap: true' "$dir/config.yaml"
         grep -q 'fsdp3_launch_comm_first: false' "$dir/config.yaml"
     else
+        if [[ $image == true ]]; then
+            grep -q 'fsdp3_add_after_compute: true' "$dir/config.yaml"
+        fi
         grep -q 'fsdp3_launch_comm_first: true' "$dir/config.yaml"
     fi
 done < "$out/reports.txt"
