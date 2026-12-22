@@ -20,7 +20,7 @@ CASES = (
 
 
 def _run(root: Path, gpu: int, *args: str, entry: str = "run_gb200_pause.sh", node: int = 0) -> str:
-    device = entry.removeprefix("run_").split("_")[0].split(".")[0].upper()
+    device = Path(entry).name.removeprefix("run_").split("_")[0].split(".")[0].upper()
     local_gpus = {"GB200": 4, "H20": 8, "H800": gpu}[device]
     tools = root / f"tools-{node}"
     tools.mkdir(exist_ok=True)
@@ -263,3 +263,21 @@ def test_h800_positional_report_only(tmp_path: Path) -> None:
     """Legacy Slurm launches must also disable analysis exports."""
     output = _run(tmp_path, 8, "8", "1", "--dry-run", entry="run_h800.sh")
     assert output.count("--export=none --stats=false") == 3
+
+
+@pytest.mark.parametrize("platform,widths", [("gb200", [6, 4, 2, 1]), ("h800", [4, 2, 1])])
+def test_suite_result_layout(tmp_path: Path, platform: str, widths: list[int]) -> None:
+    """Each CTA run has a matching node0 copy under the platform and experiment."""
+    name = "02_fsdp_rs_reduce_sm_benefit"
+    entry = f"../03-qwen-27b/run_{platform}_{name}.sh"
+    _run(tmp_path, 4, entry=entry)
+    raw = tmp_path / platform / name
+    compact = tmp_path / platform / f"{name}_simplify"
+    runs = {f"dp4-cta{width}-02-261220-123456" for width in widths}
+    assert {p.name for p in raw.iterdir()} == runs
+    assert {p.name for p in compact.iterdir()} == runs
+    for run in runs:
+        case = Path(run) / "rs-only-ag0-rs0"
+        report = next((compact / case / "node0").glob("*.nsys-rep"))
+        assert (compact / case / "node0/train.log").is_file()
+        assert list((raw / case).rglob(report.name))

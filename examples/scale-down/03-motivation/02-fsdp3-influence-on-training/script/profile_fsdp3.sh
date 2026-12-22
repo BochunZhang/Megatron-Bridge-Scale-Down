@@ -9,6 +9,7 @@ collect_fsdp3_results() {
         echo "Refusing to overwrite $dest" >&2
         return 1
     fi
+    mkdir -p "$(dirname "$dest")" || return 1
     stage=$(mktemp -d "$dest.tmp.XXXXXX") || return 1
     while (( $# )); do
         label=$1 source=$2 report=$3
@@ -149,6 +150,12 @@ profile_fsdp3() {
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
+    local compact="$out-simplify"
+    if [[ -n ${qwen_result_path:-} ]]; then
+        local parent="${out%/*}/$qwen_result_path" run="${out##*/}"
+        out="$parent/$run"
+        compact="${parent}_simplify/$run"
+    fi
     local scope=${nsys_scope:-node0} capture_nodes=1
     if [[ $scope == all ]]; then
         capture_nodes=$nodes
@@ -249,9 +256,9 @@ profile_fsdp3() {
     done
     if [[ $rank == 0 && $legacy_output == false && $failed == 0 ]]; then
         if [[ $dry == true ]]; then
-            echo "Planned download: $out-simplify"
+            echo "Planned download: $compact"
         else
-            collect_fsdp3_results "$out-simplify" "${artifacts[@]}" || return 1
+            collect_fsdp3_results "$compact" "${artifacts[@]}" || return 1
         fi
     fi
     return "$failed"

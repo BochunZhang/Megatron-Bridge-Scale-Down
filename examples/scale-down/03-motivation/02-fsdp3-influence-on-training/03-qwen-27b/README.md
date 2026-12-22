@@ -22,4 +22,11 @@ bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
 
 GB200 4/8/16/32/64 卡在 02、04 依次扫描 6/4/2/1、4/2/1、2/1、1、1。H800 4/8 卡扫描 4/2/1、2/1。01 默认每组首值。6+6 需要设备允许 12 CTA 非便携 cluster，启动时检查上限和驻留能力，失败时不降级。00 默认 1 CTA。03、05、06 固定 1 CTA。05 在 16/32/64 卡以 3072/7168/16384 SM cycles 为中心，03 取一半。各组均包含 0 对照。自定义 --pause 替换整组。01、06 可指定单个正值。默认值供探索，未做硬件校准。
 
-结果位于 results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/平台/dpN-ctaC-组号-时间戳，保留 node0 的 -simplify 副本。验收检查第 10 步无跳步、无 NaN，并在 Nsys 核对逐层等待、方向、CTA 数、占位就绪和生命周期。先验证这些条件再比较相同规模的反向耗时。
+默认根目录为 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b`。`--results-root DIR` 只替换根目录，下面仍按 `gb200` 或 `h800` 和实验名分组。以 GB200 的 00 组为例，原始结果和 node0 精简副本使用相同的运行名和 case 名。
+
+```text
+gb200/00_fsdp_no_overlap_baseline/dp4-cta1-00-YYMMDD-HHMMSS/<case>/
+gb200/00_fsdp_no_overlap_baseline_simplify/dp4-cta1-00-YYMMDD-HHMMSS/<case>/
+```
+
+验收检查第 10 步无跳步、无 NaN，并在 Nsys 核对逐层等待、方向、CTA 数、占位就绪和生命周期。先验证这些条件再比较相同规模的反向耗时。

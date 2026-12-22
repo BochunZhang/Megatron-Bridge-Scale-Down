@@ -98,10 +98,17 @@ if [[ $2 == profile-qwen ]]; then
         sha256sum -c "$job/sdk.sha256"
         (( rc == 0 )) || exit "$rc"
     done
-    for log in "$out"/*-simplify/*/node0/train.log; do
+    shopt -s nullglob
+    nodes=("$out"/*-simplify/*/node0 "$out"/h800/*_simplify/*/*/node0)
+    shopt -u nullglob
+    (( ${#nodes[@]} > 0 )) || exit 1
+    reports=()
+    for node in "${nodes[@]}"; do
+        reports+=("$node"/*.nsys-rep)
+        log="$node/train.log"
         grep -Eq 'iteration +10/ +10 .*number of skipped iterations: +0 .*number of nan iterations: +0' "$log"
     done
-    sha256sum "$out"/*-simplify/*/node0/*.nsys-rep > "$out/reports.sha256"
+    sha256sum "${reports[@]}" > "$out/reports.sha256"
     exit 0
 fi
 if [[ $2 == profile-v4 || $2 == profile-proxy ]]; then

@@ -118,7 +118,12 @@ configure_qwen_case() {
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
 }
 source "$(dirname "$0")/../script/profile_fsdp3.sh"
-default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/$platform"
+default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b"
+entries=("$(dirname "$0")"/run_"${platform}_${experiment}"_*.sh)
+[[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || fail "Expected one launcher for $platform $experiment"
+name=${entries[0]##*/}
+name=${name#run_${platform}_}
+qwen_result_path="$platform/${name%.sh}"
 sweep_suffix="-$experiment"
 if [[ $device == H800 ]]; then extra+=(--override model.kv_channels=128); fi
 for width in "${widths[@]}"; do
