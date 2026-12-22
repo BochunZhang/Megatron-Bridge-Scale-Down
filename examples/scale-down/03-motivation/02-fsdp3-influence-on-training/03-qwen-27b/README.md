@@ -1,0 +1,25 @@
+# Qwen3.5 27B 通信干扰实验
+
+沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 94f61c83b 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。用本提交的 install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh 在新目录重建 NCCL，并设置 FSDP3_PERSISTENT_NCCL_LIB。要求所有 rank 在同一 NVLS 域中。
+
+在本目录执行下列命令。多节点在各节点指定 NODE_RANK、同一 MASTER_ADDR 和共享结果根目录。--gpu/--gpus 为总卡数，--nnode/--nnodes 为节点数。--dry-run 仍检查可见 GPU。
+
+```bash
+bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 16 --nnode 4 --dry-run
+bash run_gb200_03_fsdp_rs_slow_down_benefit.sh --gpu 32 --nnode 8 --pause 0,2048,3584
+bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
+```
+
+所有组开启 full_iteration、逐层强同步和 comm-first。强同步包含小型 all-reduce。下表 C 为每方向 CTA 数，margin 按计算期间并发的通信或占位 CTA 设置。
+
+| 组 | 对照 | 前向 / 反向 margin |
+|---|---|---|
+| 00 | ZeRO-3 通信及累加先完成，第二次加入空转 CTA，等待所有 CTA 就绪后计算 | 0/0，默认 1/1 |
+| 01 | 串行、双向并发、并发加 AG pause | C/C，C/2C，C/2C |
+| 02、03 | ZeRO-2 反向 RS，优化器更新后仍需同步复制权重 | 0/C |
+| 04、05 | AG-only 只累加本地梯度分片，禁止用于收敛或精度评估 | C/C |
+| 06 | 混合批次用单 CTA，AG/RS 分别 4/4、3/5、2/6，各跑无 pause 和 AG pause | 1/1 |
+
+GB200 4/8/16/32/64 卡在 02、04 依次扫描 6/4/2/1、4/2/1、2/1、1、1。H800 4/8 卡扫描 4/2/1、2/1。01 默认每组首值。6+6 需要设备允许 12 CTA 非便携 cluster，启动时检查上限和驻留能力，失败时不降级。00 默认 1 CTA。03、05、06 固定 1 CTA。05 在 16/32/64 卡以 3072/7168/16384 SM cycles 为中心，03 取一半。各组均包含 0 对照。自定义 --pause 替换整组。01、06 可指定单个正值。默认值供探索，未做硬件校准。
+
+结果位于 results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/平台/dpN-ctaC-组号-时间戳，保留 node0 的 -simplify 副本。验收检查第 10 步无跳步、无 NaN，并在 Nsys 核对逐层等待、方向、CTA 数、占位就绪和生命周期。先验证这些条件再比较相同规模的反向耗时。

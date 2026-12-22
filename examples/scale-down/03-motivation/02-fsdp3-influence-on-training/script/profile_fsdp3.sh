@@ -173,10 +173,12 @@ profile_fsdp3() {
     local -a flags
     local margin
     local -a command
-    local result report label
+    local result report label level
     echo "Results: $out (node $rank of $nodes, $per_node GPUs per node, ${#schedule[@]} cases)"
     for pair in "${schedule[@]}"; do
-        if [[ $pair == ddp ]]; then
+        if declare -F configure_qwen_case >/dev/null; then
+            configure_qwen_case "$pair"
+        elif [[ $pair == ddp ]]; then
             label=ddp
             report="qwen35-27b-8L-full-bf16-ddp-$device-gpu$dp-seq4096-mbs1-gbs$((4 * dp))-node$rank$stamp"
             flags=(--fsdp ddp --ddp-sync-grad)

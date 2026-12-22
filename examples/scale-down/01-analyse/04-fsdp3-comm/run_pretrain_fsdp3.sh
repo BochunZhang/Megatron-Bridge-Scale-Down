@@ -137,7 +137,7 @@ Options:
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
-  --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 16 warps per CTA
+  --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 8 or 16 warps per CTA
   --fsdp3-enable-copy-engine-multimem-allgather
                                  Persistent RS then a CE multicast AG (v4)
   --fsdp3-enable-copy-engine-multimem-allgather-granularity SIZE
@@ -290,8 +290,8 @@ while [[ $# -gt 0 ]]; do
         --symmetric) SYMMETRIC=true; shift;;
         --persistent) PERSISTENT_RS_AG=true; shift;;
         --fsdp3-warp-specialization)
-            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 )); then
-                echo "Expected positive AG and RS warp counts summing to 16" >&2
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 && $2 + $3 != 8 )); then
+                echo "Expected positive AG and RS warp counts summing to 8 or 16" >&2
                 exit 2
             fi
             AG_WARPS=$2
@@ -468,8 +468,8 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
             echo "Expected unsigned 32-bit pause cycles" >&2; exit 2
         fi
     done
-    if [[ "$FSDP3_AG_RS_OVERLAP" == true && ! "${NCCL_SYM_CTAS:-2}" =~ ^(1|2|4)$ ]]; then
-        echo "AG/RS overlap needs 1, 2 or 4 CTAs per direction" >&2; exit 2
+    if [[ "$FSDP3_AG_RS_OVERLAP" == true && ! "${NCCL_SYM_CTAS:-2}" =~ ^(1|2|4|6)$ ]]; then
+        echo "AG/RS overlap needs 1, 2, 4 or 6 CTAs per direction" >&2; exit 2
     fi
 fi
 case "${PROFILE}" in none|nsys|pytorch) ;; *) echo "--profile must be none, nsys or pytorch" >&2; exit 2;; esac
@@ -844,7 +844,7 @@ fi
 # The symmetric LDMC kernel averages the reduced shard before writing it.
 # Keep the existing scaling policy for expert groups and other backends.
 AVERAGE_IN_COLLECTIVE=false
-if [[ "${FSDP_LEVEL}" == 3 && "${SYMMETRIC_KERNEL_FLAG}" == --multimem && "${DENSE}" == true ]]; then
+if [[ ( "${FSDP_LEVEL}" == 3 || "$PERSISTENT_RS_AG" == true ) && "${SYMMETRIC_KERNEL_FLAG}" == --multimem && "${DENSE}" == true ]]; then
     AVERAGE_IN_COLLECTIVE=true
 fi
 OVERRIDES=(
@@ -989,8 +989,8 @@ if [[ "$PERSISTENT_RS_AG" == true || "$LAUNCH_COMM_FIRST" == true ]]; then
         echo "FSDP3 graph launch waits require --persistent and full_iteration" >&2
         exit 2
     fi
-    if [[ "$FSDP_LEVEL" != 3 || -n "$OFFLOAD" ]]; then
-        echo "Native FSDP3 communication requires --fsdp 3 and GPU-resident buffers" >&2
+    if [[ ! "$FSDP_LEVEL" =~ ^[23]$ || -n "$OFFLOAD" ]]; then
+        echo "Native FSDP3 communication requires --fsdp 2 or 3 and GPU-resident buffers" >&2
         exit 2
     fi
     if [[ -z "${MEGATRON_LM_DIR:-}" && -d "$REPO_ROOT/../megatron-lm/megatron/core" ]]; then
@@ -1014,8 +1014,8 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
     [[ "$FSDP3_TP_QOS" == true ]] && OVERRIDES+=("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true")
 fi
 if [[ "$FSDP3_STRONG_SYNC" == true ]]; then
-    if [[ "$FSDP_LEVEL" != 3 || ( "$GRAPH_IMPL" != none && "$GRAPH_IMPL" != full_iteration ) ]]; then
-        echo "--fsdp3-strong-sync requires --fsdp 3 with eager or full_iteration execution" >&2
+    if [[ ! "$FSDP_LEVEL" =~ ^[23]$ || ( "$GRAPH_IMPL" != none && "$GRAPH_IMPL" != full_iteration ) ]]; then
+        echo "--fsdp3-strong-sync requires --fsdp 2 or 3 with eager or full_iteration execution" >&2
         exit 2
     fi
     OVERRIDES+=("ddp.fsdp3_strong_sync=true")

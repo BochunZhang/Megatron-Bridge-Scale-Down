@@ -79,6 +79,11 @@ if [[ $2 == profile-qwen ]]; then
         cta=${spec#*:}
         args=(--gpu "$dp" --results-root "$out")
         case $mode in
+            suite)
+                [[ $cta =~ ^0[0-6]$ ]] || exit 2
+                entries=("$base"/../03-qwen-27b/run_h800_"${cta}"_*.sh)
+                [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
+                entry="../03-qwen-27b/${entries[0]##*/}" ;;
             ddp) entry=run_h800_ddp.sh ;;
             pause) entry=run_h800_pause.sh; args+=(--cta "$cta") ;;
             compare) entry=run_h800_no_overlap.sh; args+=(--cta "$cta" --compare) ;;

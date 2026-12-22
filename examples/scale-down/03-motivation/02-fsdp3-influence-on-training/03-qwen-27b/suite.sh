@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+platform=$1 experiment=$2
+shift 2
+fail() { echo "$*" >&2; exit 2; }
+case $platform in
+    gb200) device=GB200 ;;
+    h800) device=H800 ;;
+    *) fail "Expected gb200 or h800" ;;
+esac
+gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
+extra=()
+while (( $# )); do
+    case $1 in
+        --help|-h)
+            echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+            echo "00: --placeholder-sms N   00/01/02/04: --cta N   03/05: --pause 0,1024,2048   01/06: --pause N"
+            exit ;;
+        --dry-run) extra+=(--dry-run); shift; continue ;;
+    esac
+    [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
+    case $1 in
+        --gpu|--gpus) gpu=$2 ;;
+        --nnode|--nnodes) NNODES=$2 ;;
+        --cta) cta=$2 ;;
+        --pause) pause=$2 ;;
+        --placeholder-sms) [[ $experiment == 00 ]] || fail "Placeholder requires 00"; sms=$2 ;;
+        --results-root) RESULTS_ROOT=$2 ;;
+        --nsys) [[ $2 == all ]] || fail "Expected --nsys all"; nsys_scope=all ;;
+        *) fail "Unknown option $1" ;;
+    esac
+    shift 2
+done
+[[ $sms =~ ^[1-9][0-9]*$ ]] || fail "Expected positive --placeholder-sms"
+case $device/$gpu in
+    GB200/4) widths=(6 4 2 1); period=23552 ;;
+    GB200/8) widths=(4 2 1); period=28672 ;;
+    GB200/16) widths=(2 1); period=6144 ;;
+    GB200/32) widths=(1); period=7168 ;;
+    GB200/64) widths=(1); period=16384 ;;
+    H800/4) widths=(4 2 1); period=15616 ;;
+    H800/8) widths=(2 1); period=14336 ;;
+    *) fail "Expected --gpu 4/8 on H800 or 4/8/16/32/64 on GB200" ;;
+esac
+if [[ -n $cta ]]; then
+    [[ $experiment =~ ^0[0124]$ && $cta =~ ^(1|2|4|6)$ ]] || fail "Invalid --cta for $experiment"
+    widths=("$cta")
+fi
+if [[ -n $pause ]]; then
+    [[ $experiment =~ ^0[1356]$ && $pause =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] || fail "Invalid --pause"
+    if [[ $experiment =~ ^0[16]$ ]]; then
+        [[ $pause != *,* && $pause != 0 ]] || fail "Expected one positive AG pause"
+        period=$pause
+    fi
+fi
+if [[ $experiment =~ ^0[356]$ ]]; then
+    case $gpu in
+        4) periods=(0 2048 2560 3072 3328 4096); period=3328 ;;
+        8) periods=(0 3072 4096 5120 6144 7168); period=6144 ;;
+        16) periods=(0 1024 2560 3072 4096 5120); period=3072 ;;
+        32) periods=(0 4096 6144 7168 8192 10240) ;;
+        64) periods=(0 8192 14336 16384 18432 22528) ;;
+    esac
+    if [[ -n $pause ]]; then
+        IFS=, read -ra periods <<< "$pause"
+        period=${periods[0]}
+    elif [[ $experiment == 03 ]]; then
+        for i in "${!periods[@]}"; do periods[i]=$((periods[i] / 2)); done
+    fi
+    widths=(1)
+elif [[ $experiment == 00 ]]; then
+    widths=("${cta:-1}")
+elif [[ $experiment == 01 ]]; then
+    widths=("${widths[0]}")
+fi
+
+# Each entry contains mode, AG cycles, RS cycles, AG warps, and idle SMs.
+schedule=()
+case $experiment in
+    00) schedule=(00-no-overlap:0:0:0:0 "01-placeholder:0:0:0:$sms") ;;
+    01) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 "03-overlap-ag-pause:$period:0:0:0") ;;
+    02) schedule=(rs-only:0:0:0:0) ;;
+    04) schedule=(ag-only:0:0:0:0) ;;
+    03|05)
+        for cycles in "${periods[@]}"; do
+            if [[ $experiment == 03 ]]; then schedule+=("rs-only:0:$cycles:0:0")
+            else schedule+=("ag-only:$cycles:0:0:0"); fi
+        done ;;
+    06)
+        for w in 4 3 2; do
+            schedule+=("warp:0:0:$w:0" "warp:$period:0:$w:0")
+        done ;;
+    *) fail "Unknown experiment" ;;
+esac
+configure_qwen_case() {
+    local warps idle fwd=$ctas bwd=$ctas
+    IFS=: read -r mode cycles rs warps idle <<< "$1"
+    level=3
+    flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first --fsdp3-strong-sync
+        --fsdp3-ag-pause-cycles "$cycles" --fsdp3-rs-pause-cycles "$rs")
+    case $mode in
+        00-no-overlap|01-placeholder)
+            flags+=(--override ddp.fsdp3_no_overlap=true --override "ddp.fsdp3_placeholder_sms=$idle")
+            fwd=$idle bwd=$idle
+            if (( idle )); then mode+="-$idle"; fi ;;
+        02-overlap|03-overlap-ag-pause)
+            flags+=(--fsdp3-ag-rs-overlap); bwd=$((2 * ctas)) ;;
+        rs-only) level=2; fwd=0 ;;
+        ag-only) flags+=(--override ddp.fsdp_all_gather_only=true) ;;
+        warp) flags+=(--fsdp3-warp-specialization "$warps" "$((8-warps))"); mode+="-$warps-$((8-warps))" ;;
+    esac
+    flags+=(--fsdp "$level")
+    export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
+    label="$mode-ag$cycles-rs$rs"
+    report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
+    echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
+}
+source "$(dirname "$0")/../script/profile_fsdp3.sh"
+default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/$platform"
+sweep_suffix="-$experiment"
+if [[ $device == H800 ]]; then extra+=(--override model.kv_channels=128); fi
+for width in "${widths[@]}"; do
+    profile_fsdp3 "$device" "$gpu" "$width" --model 27b --num-layers 8 --full \
+        --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 ${extra[@]+"${extra[@]}"}
+done

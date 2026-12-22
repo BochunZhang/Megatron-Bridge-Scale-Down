@@ -745,7 +745,7 @@ new file mode 100644
 index 00000000..004df1e5
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,608 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1251,6 +1251,47 @@ index 00000000..004df1e5
 +  return ncclSuccess;
 +}
 +
++
++// One 128 KiB block per SM on Hopper and Blackwell. The last arrival
++// publishes readiness. No collective or payload traffic in the idle loop.
++__global__ void fsdpPlaceholder(uint32_t* flags) {
++  if (threadIdx.x == 0) {
++    if (atomicAdd(flags, 1u) + 1 == gridDim.x)
++      asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flags+1), "r"(1u) : "memory");
++    while (!reinterpret_cast<volatile uint32_t*>(flags)[2]) __nanosleep(1024);
++  }
++}
++
++__global__ void waitPlaceholder(uint32_t* flags) {
++  while (!reinterpret_cast<volatile uint32_t*>(flags)[1]) __nanosleep(128);
++}
++
++extern "C" __attribute__((visibility("default"))) ncclResult_t ncclMultimemPlaceholder(
++    uint32_t* flags, int blocks, cudaStream_t stream, cudaEvent_t started, cudaStream_t compute) {
++  constexpr int bytes = 128 * 1024;
++  CUDACHECK(cudaFuncSetAttribute(fsdpPlaceholder, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
++  int resident;
++  CUDACHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, fsdpPlaceholder, 32, bytes));
++  if (resident != 1) return ncclInvalidUsage;
++  cudaStreamCaptureStatus status;
++  CUDACHECK(cudaStreamIsCapturing(stream, &status));
++  cudaGraphNode_t reset = nullptr;
++  cudaGraph_t graph;
++  CUDACHECK(cudaMemsetAsync(flags, 0, 3 * sizeof(uint32_t), stream));
++  if (status == cudaStreamCaptureStatusActive) {
++    NCCLCHECK(captureTail(stream, &graph, &reset));
++  } else {
++    CUDACHECK(cudaEventRecord(started, stream));
++    CUDACHECK(cudaStreamWaitEvent(compute, started, 0));
++  }
++  fsdpPlaceholder<<<blocks, 32, bytes, stream>>>(flags);
++  CUDACHECK(cudaGetLastError());
++  if (reset) return recordReadyWait(stream, reset, flags + 1, started);
++  waitPlaceholder<<<1, 1, 0, compute>>>(flags);
++  CUDACHECK(cudaGetLastError());
++  return ncclSuccess;
++}
++
 +ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
 +                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options) {
 +  int blocks = options.rsPrefix ? 2 * ctas : ctas;
@@ -1275,12 +1316,14 @@ index 00000000..004df1e5
 +  cluster.val.clusterDim.y = cluster.val.clusterDim.z = 1;
 +  cudaLaunchConfig_t launch{};
 +  launch.gridDim = dim3(blocks);
-+  launch.blockDim = dim3(Threads);
++  launch.blockDim = dim3(options.warps.ag ? (options.warps.ag + options.warps.rs) * WARP_SIZE : Threads);
 +  launch.dynamicSmemBytes = 0;  // Phase and task use static shared storage only.
 +  launch.stream = stream;
 +  launch.attrs = attributes;
 +  launch.numAttrs = 1;
 +
++  if (blocks > 8)
++    CUDACHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
 +  int maxSize, active;
 +  CUDACHECK(cudaOccupancyMaxPotentialClusterSize(&maxSize, kernel, &launch));
 +  if (blocks > maxSize) return ncclInvalidUsage;
@@ -1654,7 +1697,7 @@ index 1392971b..0af08e27 100644
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps, cudaEvent_t started = nullptr) {
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
-+      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2) ||
++      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > 6) ||
 +      !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||
 +      (uintptr_t)host % alignof(MultimemPlanEntry) || (uintptr_t)device % alignof(MultimemPlanEntry))
 +    return ncclInvalidArgument;
@@ -1677,7 +1720,7 @@ index 1392971b..0af08e27 100644
 +    void* host, void* device, size_t bytes, cudaStream_t stream,
 +    uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started) {
 +  if (!started || ((agWarps || rsWarps) &&
-+      (!rsPrefix || !agWarps || agWarps >= 16 || rsWarps != 16 - agWarps))) return ncclInvalidArgument;
++      (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)))) return ncclInvalidArgument;
 +  return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes,
 +                                    stream, {uint8_t(agWarps), uint8_t(rsWarps)}, started);
 +}
@@ -1699,7 +1742,7 @@ index 1392971b..0af08e27 100644
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream,
 +    uint32_t agWarps, uint32_t rsWarps) {
-+  if (!rsPrefix || !agWarps || agWarps >= 16 || rsWarps != 16 - agWarps) return ncclInvalidArgument;
++  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)) return ncclInvalidArgument;
 +  return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes, stream, {uint8_t(agWarps), uint8_t(rsWarps)});
 +}
 +
@@ -1710,7 +1753,7 @@ index 1392971b..0af08e27 100644
 +  if (!out) return ncclInvalidArgument;
 +  *out = nullptr;
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
-+      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > MultimemMaxCtas / 2))
++      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > 6))
 +    return ncclInvalidArgument;
 +  NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
 +  const size_t bytes = sizeof(MultimemPlanEntry) * count;
@@ -1765,7 +1808,7 @@ index 1392971b..0af08e27 100644
 +static ncclResult_t ncclMultimemStartExImpl(void* storage, uint32_t capacity, ncclComm_t comm,
 +    const ncclDevComm_t* dev, int ctas, cudaStream_t stream, cudaEvent_t started,
 +    uint32_t rsPrefix, uint32_t agCycles, uint32_t rsCycles, uint32_t qosMask, WarpLayout warps) {
-+  if (qosMask > 3 || rsPrefix >= capacity || (rsPrefix && ctas > MultimemMaxCtas / 2))
++  if (qosMask > 3 || rsPrefix >= capacity || (rsPrefix && ctas > 6))
 +    return ncclInvalidArgument;
 +  if (!storage || (uintptr_t)storage % alignof(MultimemQueue) || !ncclMultimemQueueSize(capacity) ||
 +      !comm || !stream || !started || (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8))
@@ -1809,7 +1852,7 @@ index 1392971b..0af08e27 100644
 +    const ncclDevComm_t* dev, int ctas, cudaStream_t stream, cudaEvent_t started,
 +    uint32_t rsPrefix, uint32_t agCycles, uint32_t rsCycles, uint32_t qosMask,
 +    uint32_t agWarps, uint32_t rsWarps) {
-+  if (!rsPrefix || !agWarps || agWarps >= 16 || rsWarps != 16 - agWarps) return ncclInvalidArgument;
++  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)) return ncclInvalidArgument;
 +  return ncclMultimemStartExImpl(storage, capacity, comm, dev, ctas, stream, started, rsPrefix, agCycles, rsCycles, qosMask, {uint8_t(agWarps), uint8_t(rsWarps)});
 +}
 +
