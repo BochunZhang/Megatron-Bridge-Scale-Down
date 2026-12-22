@@ -281,3 +281,20 @@ def test_suite_result_layout(tmp_path: Path, platform: str, widths: list[int]) -
         report = next((compact / case / "node0").glob("*.nsys-rep"))
         assert (compact / case / "node0/train.log").is_file()
         assert list((raw / case).rglob(report.name))
+
+
+@pytest.mark.parametrize("group", ["00", "01", "06"])
+def test_suite_detects_old_nccl_before_launch(tmp_path: Path, group: str) -> None:
+    """The previous v4-wait binary cannot run any of these three GB200 DP4 cases."""
+    entry = next((CASES.parent / "03-qwen-27b").glob(f"run_gb200_{group}_*.sh"))
+    lib = tmp_path / "libnccl.so.2"
+    lib.touch()
+    nm = tmp_path / "nm"
+    nm.write_text("#!/bin/bash\necho 'T ncclMultimemStartWarp'\n")
+    nm.chmod(0o755)
+    env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", FSDP3_PERSISTENT_NCCL_LIB=str(lib))
+    result = subprocess.run(["bash", str(entry), "--gpu", "4"], env=env, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert f"{lib} lacks ncclMultimemPlaceholder" in result.stderr
+    assert "--qwen03" in result.stderr
+    assert "Training log:" not in result.stdout

@@ -11,6 +11,7 @@ case $platform in
     *) fail "Expected gb200 or h800" ;;
 esac
 gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
+dry_run=false
 extra=()
 while (( $# )); do
     case $1 in
@@ -18,7 +19,7 @@ while (( $# )); do
             echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
             echo "00: --placeholder-sms N   00/01/02/04: --cta N   03/05: --pause 0,1024,2048   01/06: --pause N"
             exit ;;
-        --dry-run) extra+=(--dry-run); shift; continue ;;
+        --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
     case $1 in
@@ -117,6 +118,26 @@ configure_qwen_case() {
     report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
 }
+# Older v4-wait builds have the same NCCL version but reject mixed 6+6
+# CTAs and 8-warp layouts. The patch adding both also exports Placeholder.
+root=$(cd "$(dirname "$0")/../../../../.." && pwd)
+build=build
+[[ $device != H800 ]] || build=build-sm_90
+sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
+lib="${sdk}-qwen03/$build/lib/libnccl.so.2"
+if [[ ! -f $lib ]]; then lib="$sdk/$build/lib/libnccl.so.2"; fi
+export FSDP3_PERSISTENT_NCCL_LIB="${FSDP3_PERSISTENT_NCCL_LIB:-$lib}"
+if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
+      ( $experiment == 01 && ${widths[0]} == 6 ) ) ]]; then
+    lib=$FSDP3_PERSISTENT_NCCL_LIB
+    hint="Run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 from the repo root and check FSDP3_PERSISTENT_NCCL_LIB"
+    [[ -r $lib ]] || fail "Cannot read $lib. $hint"
+    symbols=$(nm -D --defined-only "$lib") || fail "Cannot inspect $lib with nm. $hint"
+    for symbol in ncclMultimemPlaceholder ncclMultimemStartEx ncclMultimemStartWarp ncclMultimemPlanRecordFirst; do
+        grep -qw "$symbol" <<< "$symbols" || fail "Incompatible NCCL: $lib lacks $symbol. $hint"
+    done
+    echo "Qwen 03 NCCL: $lib"
+fi
 source "$(dirname "$0")/../script/profile_fsdp3.sh"
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b"
 entries=("$(dirname "$0")"/run_"${platform}_${experiment}"_*.sh)

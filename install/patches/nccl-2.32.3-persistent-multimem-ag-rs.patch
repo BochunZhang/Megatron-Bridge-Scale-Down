@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..6b11e0c8
 --- /dev/null
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,523 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 + * SPDX-License-Identifier: Apache-2.0
@@ -89,7 +89,9 @@ index 00000000..6b11e0c8
 +  const bool split = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") != nullptr;
 +  const char* layout = std::getenv("NCCL_MULTIMEM_SMOKE_AG_WARPS");
 +  unsigned aw = layout ? std::atoi(layout) : 0;
-+  REQUIRE(!layout || (split && aw > 0 && aw < 16));
++  const char* rsLayout = std::getenv("NCCL_MULTIMEM_SMOKE_RS_WARPS");
++  unsigned rw = rsLayout ? std::atoi(rsLayout) : 16 - aw;
++  REQUIRE(!layout || (split && aw > 0 && aw < 16 && rw > 0 && rw < 16 && (aw + rw == 8 || aw + rw == 16)));
 +  const bool chain = std::getenv("NCCL_MULTIMEM_SMOKE_CHAIN") != nullptr;
 +  if (chain) REQUIRE(!split && rsFirst && ag.id == ncclBfloat16 && rs.id == ncclBfloat16 && op == ncclAvg);
 +  // Four separate buffers per operation. The fixed second RS and AG exercise
@@ -168,7 +170,7 @@ index 00000000..6b11e0c8
 +    }
 +  };
 +  if (std::getenv("NCCL_MULTIMEM_SMOKE_GRAPH")) {
-+    REQUIRE(!out && (!split || (rsFirst && ctas <= 4)));
++    REQUIRE(!out && (!split || (rsFirst && ctas <= 6)));
 +    // Alternate prebuilt plans and the capture-time encoding used by FSDP.
 +    const bool first = std::getenv("NCCL_MULTIMEM_SMOKE_COMM_FIRST") != nullptr;
 +    const bool record = first || aw || (id & 1);
@@ -198,7 +200,7 @@ index 00000000..6b11e0c8
 +      CUDA_OK(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
 +      if (first) {
 +        NCCL_OK(ncclMultimemPlanRecordFirst(r.comm, dev, ctas, split ? 2 : 0, batch, 4,
-+                   host, device[i], bytes, r.stream, aw, aw ? 16 - aw : 0, r.launched));
++                   host, device[i], bytes, r.stream, aw, aw ? rw : 0, r.launched));
 +        CUDA_OK(cudaStreamWaitEvent(r.compute, r.launched));
 +        // Match PyTorch 2.13's allocator query before the first compute launch.
 +        cudaStreamCaptureStatus status{};
@@ -219,7 +221,7 @@ index 00000000..6b11e0c8
 +        CUDA_OK(cudaStreamWaitEvent(r.stream, r.launched));
 +      } else if (aw) {
 +        NCCL_OK(ncclMultimemPlanRecordWarp(r.comm, dev, ctas, 2, batch, 4,
-+                                          host, device[i], bytes, r.stream, aw, 16 - aw));
++                                          host, device[i], bytes, r.stream, aw, rw));
 +      } else if (record) {
 +        NCCL_OK(ncclMultimemPlanRecord(r.comm, dev, ctas, split ? 2 : 0, batch, 4,
 +                                      host, device[i], bytes, r.stream));
@@ -272,7 +274,7 @@ index 00000000..6b11e0c8
 +      CUDA_KERNEL_NODE_PARAMS_v2 params{};
 +      REQUIRE(getParams && getParams(reinterpret_cast<CUgraphNode>(node), &params) == CUDA_SUCCESS);
 +      REQUIRE(params.sharedMemBytes == 0);
-+      REQUIRE(params.blockDimX == 512 && params.blockDimY == 1 && params.blockDimZ == 1);
++      REQUIRE(params.blockDimX == (aw ? 32 * (aw + rw) : 512) && params.blockDimY == 1 && params.blockDimZ == 1);
 +      REQUIRE(params.gridDimX == (split && !aw ? 2u : 1u) * ctas);
 +      CUDA_OK(cudaGraphInstantiate(&execs[i], graph, 0));
 +      CUDA_OK(cudaGraphDestroy(graph));
@@ -299,7 +301,7 @@ index 00000000..6b11e0c8
 +    return;
 +  }
 +  if (split) {
-+    REQUIRE(rsFirst && ctas <= 4 && !out);
++    REQUIRE(rsFirst && ctas <= 6 && !out);
 +    for (int mode = 0; mode < 4; ++mode) {
 +      for (int i = 0; i < n; ++i) {
 +        auto& r = ranks[i];
@@ -309,7 +311,7 @@ index 00000000..6b11e0c8
 +        if (aw) {
 +          NCCL_OK(ncclMultimemStartWarp(r.queue, 4, r.comm, n == 2 ? &r.dev : nullptr,
 +                                        ctas, r.stream, r.launched, 2, mode & 1 ? 64 : 0,
-+                                        mode & 1 ? 128 : 0, mode & 2 ? 3 : 0, aw, 16 - aw));
++                                        mode & 1 ? 128 : 0, mode & 2 ? 3 : 0, aw, rw));
 +        } else {
 +          NCCL_OK(ncclMultimemStartEx(r.queue, 4, r.comm, n == 2 ? &r.dev : nullptr,
 +                                    ctas, r.stream, r.launched, 2, mode & 1 ? 64 : 0,
@@ -461,7 +463,7 @@ index 00000000..6b11e0c8
 +  ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
 +  reqs.lsaMultimem = true;
 +  // Exercise serial launches with exactly the native per-channel slots.
-+  reqs.lsaBarrierCount = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") ? MaxCtas + 1 : (ctasArg ? ctasArg : MaxCtas);
++  reqs.lsaBarrierCount = std::getenv("NCCL_MULTIMEM_SMOKE_SPLIT") ? 2 * (ctasArg ? ctasArg : 6) + 1 : (ctasArg ? ctasArg : MaxCtas);
 +  NCCL_OK(ncclGroupStart());
 +  for (int i = 0; i < n; ++i) {
 +    CUDA_OK(cudaSetDevice(i));

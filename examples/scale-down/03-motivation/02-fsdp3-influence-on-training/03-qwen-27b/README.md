@@ -1,6 +1,13 @@
 # Qwen3.5 27B 通信干扰实验
 
-沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 94f61c83b 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。用本提交的 install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh 在新目录重建 NCCL，并设置 FSDP3_PERSISTENT_NCCL_LIB。要求所有 rank 在同一 NVLS 域中。
+沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 94f61c83b 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。新旧补丁的版本串均为 `v4-wait`。旧库缺少 `ncclMultimemPlaceholder`，也不支持混合 6+6 CTA 或 8 warp。在仓库根目录执行以下命令，单独构建实验库并保留旧库。
+
+```bash
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 --arch sm_100
+unset FSDP3_PERSISTENT_NCCL_LIB
+```
+
+H800 使用 `--arch sm_90`。显式指定的 `FSDP3_PERSISTENT_NCCL_LIB` 优先，其次是 `-qwen03` 目录，最后是原安装目录。00、01 的 6 CTA 组以及 06 在启动训练前用 nm 检查符号。要求所有 rank 在同一 NVLS 域中。
 
 在本目录执行下列命令。多节点在各节点指定 NODE_RANK、同一 MASTER_ADDR 和共享结果根目录。--gpu/--gpus 为总卡数，--nnode/--nnodes 为节点数。--dry-run 仍检查可见 GPU。
 

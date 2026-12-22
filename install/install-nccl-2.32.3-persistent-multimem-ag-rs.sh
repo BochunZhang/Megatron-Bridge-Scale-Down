@@ -40,6 +40,7 @@ usage() {
 Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
   --arch auto|sm_100|sm_90  Default auto: 9.0 -> sm_90, 10.0 -> sm_100 (SM100a queue)
                             Set explicitly on CPU build nodes or mixed GPU hosts.
+  --qwen03               Use a separate checkout with the -qwen03 suffix
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
@@ -51,7 +52,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
   --graph-test 2|4        Capture one HBM plan and verify three replays per case
 
 Optional smoke test filters:
-  --warp-specialization AG RS   Use 16 total warps with --ctas 1|2|4 and rs-ag
+  --warp-specialization AG RS   Use 8 or 16 total warps with --ctas 1|2|4 and rs-ag
   --order rs-ag|ag-rs|both  Default rs-ag
   --ctas 1|2|4|6|8        Default all, shared by RS and AG
   --ag-type TYPE          Default bf16
@@ -65,16 +66,17 @@ EOF
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --qwen03) dest="$script_dir/../nccl/$name-qwen03" ;;
         --ce-proxy-dir) proxy_dir="${2:?Expected proxy directory}"; shift ;;
         --check-only|--patch-only)
             [[ "$mode" == build ]] || die "choose only one build mode"
             mode=${1#--}
             ;;
         --warp-specialization)
-            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 )); then
-                die "expected positive AG and RS warp counts summing to 16"
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 8 && $2 + $3 != 16 )); then
+                die "expected positive AG and RS warp counts summing to 8 or 16"
             fi
-            export NCCL_MULTIMEM_SMOKE_SPLIT=1 NCCL_MULTIMEM_SMOKE_AG_WARPS="$2"
+            export NCCL_MULTIMEM_SMOKE_SPLIT=1 NCCL_MULTIMEM_SMOKE_AG_WARPS="$2" NCCL_MULTIMEM_SMOKE_RS_WARPS="$3"
             shift 2
             ;;
         --host-test)
@@ -203,7 +205,7 @@ fi
 [[ -f "$lib" ]] || die "missing $lib"
 grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs-v4-wait+cuda' "$lib" || die "incorrect version in $lib"
 exports="$(nm -D --defined-only "$lib")"
-for symbol in ncclMultimem{SetImportedFd,CeAllGather,QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord,PlanRecordFirst}; do
+for symbol in ncclMultimem{Placeholder,SetImportedFd,CeAllGather,QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord,PlanRecordFirst}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
