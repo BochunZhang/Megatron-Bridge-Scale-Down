@@ -121,8 +121,7 @@ configure_qwen_case() {
     report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
 }
-# Older v4-wait builds have the same NCCL version but reject mixed 6+6
-# CTAs and 8-warp layouts. The patch adding both also exports Placeholder.
+# v4-wait builds share a version string but differ in split CTA support.
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
 build=build
 [[ $device != H800 ]] || build=build-sm_90
@@ -140,8 +139,8 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
     required=(ncclMultimemStartEx ncclMultimemPlanRecordFirst)
     if [[ $experiment == 06 ]]; then
         required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp)
-    else
-        required=(ncclMultimemPlaceholder "${required[@]}")
+    elif [[ $experiment == 01 ]]; then
+        required=(ncclMultimemMaxSplitCtas "${required[@]}")
     fi
     for symbol in "${required[@]}"; do
         grep -qw "$symbol" <<< "$symbols" || fail "Incompatible NCCL: $lib lacks $symbol. $hint"

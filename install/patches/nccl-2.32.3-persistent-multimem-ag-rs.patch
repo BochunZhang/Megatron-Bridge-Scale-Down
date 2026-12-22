@@ -747,7 +747,7 @@ new file mode 100644
 index 00000000..004df1e5
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,572 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -1253,45 +1253,9 @@ index 00000000..004df1e5
 +  return ncclSuccess;
 +}
 +
-+
-+// One 128 KiB block per SM on Hopper and Blackwell. The last arrival
-+// publishes readiness. No collective or payload traffic in the idle loop.
-+__global__ void fsdpPlaceholder(uint32_t* flags) {
-+  if (threadIdx.x == 0) {
-+    if (atomicAdd(flags, 1u) + 1 == gridDim.x)
-+      asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flags+1), "r"(1u) : "memory");
-+    while (!reinterpret_cast<volatile uint32_t*>(flags)[2]) __nanosleep(1024);
-+  }
-+}
-+
-+__global__ void waitPlaceholder(uint32_t* flags) {
-+  while (!reinterpret_cast<volatile uint32_t*>(flags)[1]) __nanosleep(128);
-+}
-+
-+extern "C" __attribute__((visibility("default"))) ncclResult_t ncclMultimemPlaceholder(
-+    uint32_t* flags, int blocks, cudaStream_t stream, cudaEvent_t started, cudaStream_t compute) {
-+  constexpr int bytes = 128 * 1024;
-+  CUDACHECK(cudaFuncSetAttribute(fsdpPlaceholder, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-+  int resident;
-+  CUDACHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, fsdpPlaceholder, 32, bytes));
-+  if (resident != 1) return ncclInvalidUsage;
-+  cudaStreamCaptureStatus status;
-+  CUDACHECK(cudaStreamIsCapturing(stream, &status));
-+  cudaGraphNode_t reset = nullptr;
-+  cudaGraph_t graph;
-+  CUDACHECK(cudaMemsetAsync(flags, 0, 3 * sizeof(uint32_t), stream));
-+  if (status == cudaStreamCaptureStatusActive) {
-+    NCCLCHECK(captureTail(stream, &graph, &reset));
-+  } else {
-+    CUDACHECK(cudaEventRecord(started, stream));
-+    CUDACHECK(cudaStreamWaitEvent(compute, started, 0));
-+  }
-+  fsdpPlaceholder<<<blocks, 32, bytes, stream>>>(flags);
-+  CUDACHECK(cudaGetLastError());
-+  if (reset) return recordReadyWait(stream, reset, flags + 1, started);
-+  waitPlaceholder<<<1, 1, 0, compute>>>(flags);
-+  CUDACHECK(cudaGetLastError());
-+  return ncclSuccess;
++// Distinguish split-capable six-CTA builds with the same v4-wait version string.
++extern "C" __attribute__((visibility("default"))) int ncclMultimemMaxSplitCtas() {
++  return 6;
 +}
 +
 +ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,

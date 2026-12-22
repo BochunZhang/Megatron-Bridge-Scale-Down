@@ -283,10 +283,9 @@ def test_suite_result_layout(tmp_path: Path, platform: str, widths: list[int]) -
         assert list((raw / case).rglob(report.name))
 
 
-@pytest.mark.parametrize("group", ["00", "01"])
-def test_suite_detects_old_nccl_before_launch(tmp_path: Path, group: str) -> None:
-    """The previous v4-wait binary cannot run the placeholder or mixed 6+6 CTA case."""
-    entry = next((CASES.parent / "03-qwen-27b").glob(f"run_gb200_{group}_*.sh"))
+def test_suite_detects_old_nccl_before_launch(tmp_path: Path) -> None:
+    """Check mixed 6+6 CTA capability independently of the idle kernel."""
+    entry = next((CASES.parent / "03-qwen-27b").glob("run_gb200_01_*.sh"))
     lib = tmp_path / "libnccl.so.2"
     lib.touch()
     nm = tmp_path / "nm"
@@ -295,7 +294,7 @@ def test_suite_detects_old_nccl_before_launch(tmp_path: Path, group: str) -> Non
     env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", FSDP3_PERSISTENT_NCCL_LIB=str(lib))
     result = subprocess.run(["bash", str(entry), "--gpu", "4"], env=env, text=True, capture_output=True)
     assert result.returncode == 2
-    assert f"{lib} lacks ncclMultimemPlaceholder" in result.stderr
+    assert f"{lib} lacks ncclMultimemMaxSplitCtas" in result.stderr
     assert "--qwen03" in result.stderr
     assert "Training log:" not in result.stdout
 
@@ -323,3 +322,20 @@ def test_suite_warp_layouts_on_v4_wait(tmp_path: Path, platform: str) -> None:
         text = command.read_text()
         assert f"ddp.fsdp3_ag_warps={ag} " in text
         assert f"ddp.fsdp3_rs_warps={rs} " in text
+
+
+@pytest.mark.parametrize("platform", ["gb200", "h800"])
+def test_suite_placeholder_with_original_v4_wait(tmp_path: Path, platform: str) -> None:
+    """The SM extension only needs the original NCCL communication entry points."""
+    tools = tmp_path / "tools-0"
+    tools.mkdir()
+    nm = tools / "nm"
+    nm.write_text("#!/bin/bash\nprintf 'T ncclMultimem%s\\n' StartEx PlanRecordFirst\n")
+    nm.chmod(0o755)
+    entry = f"../03-qwen-27b/run_{platform}_00_fsdp_no_overlap_baseline.sh"
+    output = _run(tmp_path, 4, "--placeholder-sms", "2", entry=entry)
+    assert "01-placeholder-2-ag0-rs0 margin=2/2" in output
+    commands = sorted((tmp_path / platform).glob("*_simplify/*/*/node0/command.txt"))
+    assert len(commands) == 2
+    for sms, path in zip((0, 2), commands):
+        assert f"ddp.fsdp3_placeholder_sms={sms}" in path.read_text()
