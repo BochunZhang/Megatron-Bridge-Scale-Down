@@ -283,9 +283,9 @@ def test_suite_result_layout(tmp_path: Path, platform: str, widths: list[int]) -
         assert list((raw / case).rglob(report.name))
 
 
-@pytest.mark.parametrize("group", ["00", "01", "06"])
+@pytest.mark.parametrize("group", ["00", "01"])
 def test_suite_detects_old_nccl_before_launch(tmp_path: Path, group: str) -> None:
-    """The previous v4-wait binary cannot run any of these three GB200 DP4 cases."""
+    """The previous v4-wait binary cannot run the placeholder or mixed 6+6 CTA case."""
     entry = next((CASES.parent / "03-qwen-27b").glob(f"run_gb200_{group}_*.sh"))
     lib = tmp_path / "libnccl.so.2"
     lib.touch()
@@ -298,3 +298,28 @@ def test_suite_detects_old_nccl_before_launch(tmp_path: Path, group: str) -> Non
     assert f"{lib} lacks ncclMultimemPlaceholder" in result.stderr
     assert "--qwen03" in result.stderr
     assert "Training log:" not in result.stdout
+
+
+@pytest.mark.parametrize("platform", ["gb200", "h800"])
+def test_suite_warp_layouts_on_v4_wait(tmp_path: Path, platform: str) -> None:
+    """Run all six mixed layouts with a simulated v4-wait library without Placeholder."""
+    tools = tmp_path / "tools-0"
+    tools.mkdir()
+    nm = tools / "nm"
+    nm.write_text("#!/bin/bash\nprintf 'T ncclMultimem%s\\n' StartEx PlanRecordFirst StartWarp PlanRecordWarp\n")
+    nm.chmod(0o755)
+    entry = f"../03-qwen-27b/run_{platform}_06_fsdp_warp_specification_benefit.sh"
+    output = _run(tmp_path, 4, "--pause", "1024", entry=entry)
+    cases = [line for line in output.splitlines() if line.startswith("DP=")]
+    assert cases == [
+        f"DP=4 CTA=1 warp-{ag}-{rs}-ag{pause}-rs0 margin=1/1"
+        for ag, rs in [(8, 8), (6, 10), (4, 12)]
+        for pause in (0, 1024)
+    ]
+    commands = list((tmp_path / platform).glob("*_simplify/*/*/node0/command.txt"))
+    assert len(commands) == 6
+    for command in commands:
+        _, ag, rs, *_ = command.parents[1].name.split("-")
+        text = command.read_text()
+        assert f"ddp.fsdp3_ag_warps={ag} " in text
+        assert f"ddp.fsdp3_rs_warps={rs} " in text

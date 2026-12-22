@@ -90,13 +90,13 @@ case $experiment in
             else schedule+=("ag-only:$cycles:0:0:0"); fi
         done ;;
     06)
-        for w in 4 3 2; do
+        for w in 8 6 4; do
             schedule+=("warp:0:0:$w:0" "warp:$period:0:$w:0")
         done ;;
     *) fail "Unknown experiment" ;;
 esac
 configure_qwen_case() {
-    local warps idle fwd=$ctas bwd=$ctas
+    local warps rs_warps idle fwd=$ctas bwd=$ctas
     IFS=: read -r mode cycles rs warps idle <<< "$1"
     level=3
     flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first --fsdp3-strong-sync
@@ -110,7 +110,10 @@ configure_qwen_case() {
             flags+=(--fsdp3-ag-rs-overlap); bwd=$((2 * ctas)) ;;
         rs-only) level=2; fwd=0 ;;
         ag-only) flags+=(--override ddp.fsdp_all_gather_only=true) ;;
-        warp) flags+=(--fsdp3-warp-specialization "$warps" "$((8-warps))"); mode+="-$warps-$((8-warps))" ;;
+        warp)
+            rs_warps=$((16 - warps))
+            flags+=(--fsdp3-warp-specialization "$warps" "$rs_warps")
+            mode+="-$warps-$rs_warps" ;;
     esac
     flags+=(--fsdp "$level")
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
@@ -133,7 +136,14 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
     hint="Run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 from the repo root and check FSDP3_PERSISTENT_NCCL_LIB"
     [[ -r $lib ]] || fail "Cannot read $lib. $hint"
     symbols=$(nm -D --defined-only "$lib") || fail "Cannot inspect $lib with nm. $hint"
-    for symbol in ncclMultimemPlaceholder ncclMultimemStartEx ncclMultimemStartWarp ncclMultimemPlanRecordFirst; do
+    # The original v4-wait library already supports 16-warp mixed batches.
+    required=(ncclMultimemStartEx ncclMultimemPlanRecordFirst)
+    if [[ $experiment == 06 ]]; then
+        required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp)
+    else
+        required=(ncclMultimemPlaceholder "${required[@]}")
+    fi
+    for symbol in "${required[@]}"; do
         grep -qw "$symbol" <<< "$symbols" || fail "Incompatible NCCL: $lib lacks $symbol. $hint"
     done
     echo "Qwen 03 NCCL: $lib"

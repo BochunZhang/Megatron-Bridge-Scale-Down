@@ -7,7 +7,7 @@ bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 --arch sm
 unset FSDP3_PERSISTENT_NCCL_LIB
 ```
 
-H800 使用 `--arch sm_90`。显式指定的 `FSDP3_PERSISTENT_NCCL_LIB` 优先，其次是 `-qwen03` 目录，最后是原安装目录。00、01 的 6 CTA 组以及 06 在启动训练前用 nm 检查符号。要求所有 rank 在同一 NVLS 域中。
+H800 使用 `--arch sm_90`。显式指定的 `FSDP3_PERSISTENT_NCCL_LIB` 优先，其次是 `-qwen03` 目录，最后是原安装目录。00、01 的 6 CTA 组以及 06 在启动训练前用 nm 检查符号。06 可直接复用支持 16 warp 拆分和图启动等待的旧版 `v4-wait`，无需 placeholder 符号。要求所有 rank 在同一 NVLS 域中。
 
 在本目录执行下列命令。多节点在各节点指定 NODE_RANK、同一 MASTER_ADDR 和共享结果根目录。--gpu/--gpus 为总卡数，--nnode/--nnodes 为节点数。--dry-run 仍检查可见 GPU。
 
@@ -25,7 +25,7 @@ bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
 | 01 | 串行、双向并发、并发加 AG pause | C/C，C/2C，C/2C |
 | 02、03 | ZeRO-2 反向 RS，优化器更新后仍需同步复制权重 | 0/C |
 | 04、05 | AG-only 只累加本地梯度分片，禁止用于收敛或精度评估 | C/C |
-| 06 | 混合批次用单 CTA，AG/RS 分别 4/4、3/5、2/6，各跑无 pause 和 AG pause | 1/1 |
+| 06 | 混合批次用单 CTA，AG/RS 分别 8/8、6/10、4/12（共 16 warp，512 线程），各跑无 pause 和 AG pause | 1/1 |
 
 GB200 4/8/16/32/64 卡在 02、04 依次扫描 6/4/2/1、4/2/1、2/1、1、1。H800 4/8 卡扫描 4/2/1、2/1。01 默认每组首值。6+6 需要设备允许 12 CTA 非便携 cluster，启动时检查上限和驻留能力，失败时不降级。00 默认 1 CTA。03、05、06 固定 1 CTA。05 在 16/32/64 卡以 3072/7168/16384 SM cycles 为中心，03 取一半。各组均包含 0 对照。自定义 --pause 替换整组。01、06 可指定单个正值。默认值供探索，未做硬件校准。
 
