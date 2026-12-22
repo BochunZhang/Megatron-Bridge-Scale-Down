@@ -57,9 +57,6 @@ run_case() {
     fi
     if (( margin )); then
         flags+=(--launch-comm-first)
-        if [[ ${QI21_DEVICE:-H800} == H800 ]]; then
-            flags+=(--override ddp.fsdp3_add_after_compute=true)
-        fi
         export NVTE_BWD_LAYERNORM_SM_MARGIN=$margin
     else
         unset NVTE_BWD_LAYERNORM_SM_MARGIN
