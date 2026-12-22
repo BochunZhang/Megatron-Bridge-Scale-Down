@@ -7,7 +7,10 @@
 ```bash
 ./01_run_h800_copy_engine.sh --gpu 4
 ./02_run_h800_copy_engine_fine_grained_chunk.sh --gpu 8
+./02_run_h800_copy_engine_fine_grained_chunk.sh --gpu 4 --chunk-mib 2
 ```
+
+脚本 02 可通过 `--chunk-mib` 单独补测 1、2、4、16 或 64 MiB。Slurm 使用 `hopper.sbatch ENV chunk 4 2` 或 `hopper.sbatch ENV chunk 8 2` 只测 2 MiB，默认扫描范围保持不变。
 
 支持 `--cta 1|2|4|6|8` 覆盖默认的 4 卡 4 CTA 和 8 卡 2 CTA。可用 `--dry-run` 查看矩阵。01 每卡一次拷贝。02 每卡按 1、4、16、64 MiB 切分。每档先进行一次 eager 初始化和一次整轮图预热，再采集十次图回放。独立通信基准不运行模型、RMSNorm、梯度累加或层同步。AG 流发布分叉事件，RS 流发布完成事件，AG 流汇合并记录完成事件。所有 rank 都确认本轮结束后才放行下一轮。轮间包含主机等待，不能用整段 trace 时间直接算带宽。双流并发不保证首条 LDMC 与第一块拷贝同一时刻发生。
 

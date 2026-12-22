@@ -16,8 +16,15 @@ while (( $# )); do
     case $1 in
         --gpu) gpu=${2:?}; shift 2;;
         --cta|--ctas) cta=${2:?}; shift 2;;
+        --chunk-mib)
+            if [[ $case_dir == 01-copy-engine || ! ${2:-} =~ ^(1|2|4|16|64)$ ]]; then
+                echo 'Only script 02 accepts --chunk-mib 1|2|4|16|64' >&2
+                exit 2
+            fi
+            chunks=("$2")
+            shift 2;;
         --dry-run) dry=true; shift;;
-        -h|--help) echo 'Usage: --gpu 4|8 [--cta 1|2|4|6|8] [--dry-run]'; exit 0;;
+        -h|--help) echo 'Usage: --gpu 4|8 [--cta 1|2|4|6|8] [--dry-run] (02 only: --chunk-mib 1|2|4|16|64)'; exit 0;;
         *) echo "Unexpected option $1" >&2; exit 2;;
     esac
 done
