@@ -79,6 +79,11 @@ if [[ $2 == profile-qwen ]]; then
         cta=${spec#*:}
         args=(--gpu "$dp" --results-root "$out")
         case $mode in
+            sweep)
+                [[ $cta =~ ^0[1356]$ ]] || exit 2
+                entries=("$base"/../04-qwen-27b-pause-sweep/run_h800_"${cta}"_*.sh)
+                [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
+                entry="../04-qwen-27b-pause-sweep/${entries[0]##*/}" ;;
             suite)
                 [[ $cta =~ ^0[0-6]$ ]] || exit 2
                 entries=("$base"/../03-qwen-27b/run_h800_"${cta}"_*.sh)
