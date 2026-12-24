@@ -354,6 +354,33 @@ def test_suite_h800_gemm_margin(tmp_path: Path, experiment: str, expected: list[
     assert re.findall(r"TE GEMM NVTE_EXT_MARGIN_SM=(\d+)", output) == list(map(str, expected))
 
 
+@pytest.mark.parametrize("gpu,widths", [(4, [(4, 4), (2, 2), (2, 1)]), (8, [(2, 2), (1, 1)])])
+@pytest.mark.parametrize("channels", [128, 256])
+def test_suite_h800_full_overlap(tmp_path: Path, gpu: int, widths: list[tuple[int, int]], channels: int) -> None:
+    """Check zero-pause split AG/RS commands for the matched and default head widths."""
+    entry = "../03-qwen-27b/run_h800_07_fsdp_ag_rs_reduce_sm.sh"
+    args = ["--kv-channels", "128"] if channels == 128 else []
+    output = _run(tmp_path, gpu, "--dry-run", *args, entry=entry)
+    workers = [line for line in output.splitlines() if "ddp.fsdp3_ag_rs_overlap=true" in line]
+    assert len(workers) == len(widths)
+    for line, (f, b) in zip(workers, widths):
+        assert {
+            f"model.kv_channels={channels}",
+            "ddp.data_parallel_sharding_strategy=optim_grads_params",
+            "model.cuda_graph_impl=full_iteration",
+            "ddp.fsdp3_launch_comm_first=true",
+            "ddp.fsdp3_strong_sync=true",
+            f"NVTE_EXT_MARGIN_SM={max(f, 2 * b)}",
+            f"NVTE_FWD_LAYERNORM_SM_MARGIN={f}",
+            f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * b}",
+            f"MCORE_FSDP_FWD_CTAS={f}",
+            f"NCCL_SYM_CTAS={b}",
+            "MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0",
+            "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
+            "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
+        } <= set(line.split())
+
+
 @pytest.mark.parametrize(
     "gpu,widths,forward,cycles",
     [

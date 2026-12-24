@@ -16,7 +16,7 @@ case $platform in
     *) fail "Expected gb200 or h800" ;;
 esac
 gpu= pauses= pause= cta= sms=1 legacy=false launch_comm_first=true
-dry_run=false gemm_margin= gemm_backend=te
+kv_channels=256 dry_run=false gemm_margin= gemm_backend=te
 compare_clusters=false
 extra=()
 while (( $# )); do
@@ -30,6 +30,7 @@ while (( $# )); do
             fi
             echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
             echo "00: --placeholder-sms N   00/01/02/04: --cta N   03/05: --pause 0,1024,2048   01/06: --pause N"
+            echo "H800 07: --cta N (backward per direction) [--kv-channels 128|256]"
             echo "GB200 07/08: --cta N (backward per direction); 08: --pauses F_AG,B_AG,B_RS"
             exit ;;
         --sync)
@@ -43,6 +44,9 @@ while (( $# )); do
         --gpu|--gpus) gpu=$2 ;;
         --nnode|--nnodes) NNODES=$2 ;;
         --cta) cta=$2 ;;
+        --kv-channels)
+            [[ $platform == h800 && $experiment == 07 && $2 =~ ^(128|256)$ ]] || fail "Expected H800 07 kv_channels 128 or 256"
+            kv_channels=$2 ;;
         --pause) pause=$2 ;;
         --pauses) [[ $experiment == 08 ]] || fail "--pauses requires 08"; pauses=$2 ;;
         --gemm-backend)
@@ -105,8 +109,13 @@ elif [[ $experiment == 01 ]]; then
     widths=("${widths[0]}")
 fi
 
-if [[ $experiment == 07 || $experiment == 08 ]]; then
-    [[ $platform == gb200 ]] || fail "07/08 require GB200"
+if [[ $platform == h800 && $experiment == 07 ]]; then
+    # Keep forward AG at or above the H800 AG-only sweep floor.
+    fmin=$((8 / gpu))
+    (( widths[0] <= 2 * fmin )) || fail "Unsupported H800 07 CTA count for DP=$gpu"
+    unset MCORE_FSDP_BWD_AG_PAUSE_CYCLES
+elif [[ $experiment == 07 || $experiment == 08 ]]; then
+    [[ $platform == gb200 ]] || fail "08 requires GB200"
     # FWD AG floor, BWD per-direction floor, then exploratory SM cycles.
     case $gpu in
         4)  fmin=4 bmin=2 preset=1024,1024,512 ;;
@@ -271,7 +280,7 @@ name=${entries[0]##*/}
 name=${name#run_${platform}_}
 qwen_result_path="$platform/${name%.sh}"
 sweep_suffix="-$experiment"
-if [[ $device == H800 ]]; then extra+=(--override model.kv_channels=256); fi
+if [[ $device == H800 ]]; then extra+=(--override "model.kv_channels=$kv_channels"); fi
 for width in "${widths[@]}"; do
     profile_fsdp3 "$device" "$gpu" "$width" --model 27b --num-layers "$layers" --full \
         --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 ${extra[@]+"${extra[@]}"}

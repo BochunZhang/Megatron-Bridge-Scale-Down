@@ -113,8 +113,12 @@ if [[ $2 == profile-qwen ]]; then
                 [[ $cta == 1 || $cta == 2 ]] || exit 2
                 args+=(--gemm-margin "$cta")
                 entry=../03-qwen-27b/run_h800_00_fsdp_no_overlap_baseline.sh ;;
-            suite)
-                [[ $cta =~ ^0[0-6]$ ]] || exit 2
+            suite|suite-kv128)
+                [[ $cta =~ ^0[0-7]$ ]] || exit 2
+                if [[ $mode == suite-kv128 ]]; then
+                    [[ $cta == 07 ]] || exit 2
+                    args+=(--kv-channels 128)
+                fi
                 entries=("$base"/../03-qwen-27b/run_h800_"${cta}"_*.sh)
                 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
                 entry="../03-qwen-27b/${entries[0]##*/}" ;;

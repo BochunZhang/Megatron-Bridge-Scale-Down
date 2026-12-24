@@ -82,3 +82,16 @@ bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 8 --nnode 2 --cta 2 --pauses 0,1
 两组的 `--cta B` 指定反向每方向宽度，F 取表中最低前向宽度与 B 的较大值。08 的 `--pauses` 按表列顺序覆盖三个周期，重复组合自动合并。结果目录中 `cta` 表示 B，case 名记录 F、B 和三个周期。多节点环境与上文相同。
 
 先验收 07，再用通过的最小宽度运行 08。核对 command.txt、config.yaml、图启动等待和 Nsys grid，检查第 10 步 skipped/nan 为 0/0。按每个 rank、microbatch、执行序第 2–7 层检查通信结束不晚于计算结束，前反向 exposed_count 均须为 0。反向使用混合 kernel 的结束时间覆盖两个方向，另查梯度累加和消费者等待。首尾层、层外通信、强同步单列。只采 node0 时仅能报告该节点。若零 pause 已暴露，增加宽度。若限速后才暴露，回退对应周期。仅在通过的组合间比较同 DP 层耗时和非采集步耗时。
+
+### H800 07 · 完整 FSDP-3 零 pause 扫描
+
+沿用上方 07 的 8 层、full_iteration、comm-first、strong sync、MCore 前向控制和验收方式。下表 F 是前向 AG，B 是反向 AG 和 RS 各自的 CTA 数。RMSNorm 前反向分别预留 F、2B，TE GEMM 预留两者最大值。
+
+| DP | F / (AG+RS) | GEMM margin |
+|---|---|---|
+| 4 | 4/(4+4) → 2/(2+2) → 2/(1+1) | 8 → 4 → 2 |
+| 8 | 2/(2+2) → 1/(1+1) | 4 → 2 |
+
+前向下限参考已有 H800 04 单向扫描。4 卡单 CTA 前向通信平均耗时超过计算，8 卡单 CTA 则低于计算。完整并发下的暴露仍需实测。可用 `--cta` 选取表中一个 B 值。
+
+默认 `model.kv_channels=256`。与历史 128 维 00–06 对齐时运行 `bash run_h800_07_fsdp_ag_rs_reduce_sm.sh --gpu 4 --kv-channels 128`，8 卡替换为 `--gpu 8`。Slurm 的 profile-qwen 对应 `suite-kv128:07`，默认维度用 `suite:07`。比较时同时记录 Bridge 和 MCore 版本。
