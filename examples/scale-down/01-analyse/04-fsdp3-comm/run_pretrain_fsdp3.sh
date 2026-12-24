@@ -1133,7 +1133,7 @@ if [[ "$PERSISTENT_RS_AG" == true ]]; then
     fi
     WORKER_ENV+=("LD_PRELOAD=$persistent_lib${LD_PRELOAD:+:$LD_PRELOAD}")
 fi
-for setting in NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN; do
+for setting in NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN NVTE_EXT_MARGIN_SM; do
     [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
 done
 if [[ "${SYMMETRIC_KERNEL_FLAG}" == --multimem ]]; then

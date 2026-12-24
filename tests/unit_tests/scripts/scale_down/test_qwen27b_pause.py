@@ -334,8 +334,21 @@ def test_suite_placeholder_with_original_v4_wait(tmp_path: Path, platform: str) 
     nm.chmod(0o755)
     entry = f"../03-qwen-27b/run_{platform}_00_fsdp_no_overlap_baseline.sh"
     output = _run(tmp_path, 4, "--placeholder-sms", "2", entry=entry)
-    assert "01-placeholder-2-ag0-rs0 margin=2/2" in output
+    assert "clustered-2-ag0-rs0 margin=2/2" in output
     commands = sorted((tmp_path / platform).glob("*_simplify/*/*/node0/command.txt"))
     assert len(commands) == 2
     for sms, path in zip((0, 2), commands):
         assert f"ddp.fsdp3_placeholder_sms={sms}" in path.read_text()
+        expected = [str(sms)] if platform == "h800" else []
+        assert re.findall(r"NVTE_EXT_MARGIN_SM=(\d+)", path.read_text()) == expected
+
+
+@pytest.mark.parametrize(
+    "experiment,expected",
+    [("01", [2, 4, 4]), ("02", [2, 1]), ("03", [1] * 6), ("04", [2, 1]), ("05", [1] * 6), ("06", [1] * 6)],
+)
+def test_suite_h800_gemm_margin(tmp_path: Path, experiment: str, expected: list[int]) -> None:
+    """Each H800 worker command reserves the peak concurrent SM count."""
+    entry = next((CASES.parent / "03-qwen-27b").glob(f"run_h800_{experiment}_*.sh"))
+    output = _run(tmp_path, 8, "--dry-run", entry=str(entry))
+    assert re.findall(r"TE GEMM NVTE_EXT_MARGIN_SM=(\d+)", output) == list(map(str, expected))

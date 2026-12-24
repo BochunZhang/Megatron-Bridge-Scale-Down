@@ -111,8 +111,6 @@ if [[ $gemm_backend == triton ]]; then
 fi
 if [[ -n $gemm_margin ]]; then
     schedule=("01-placeholder:0:0:0:$gemm_margin")
-    export NVTE_EXT_MARGIN_SM=$gemm_margin
-    echo "TE GEMM NVTE_EXT_MARGIN_SM=$gemm_margin"
 fi
 unset FSDP3_PLACEHOLDER_CLUSTER_SIZE
 if [[ $compare_clusters == true ]]; then
@@ -154,6 +152,11 @@ configure_qwen_case() {
     esac
     flags+=(--fsdp "$level")
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
+    # TE uses one GEMM target per process. Backward has the peak concurrent CTA count.
+    if [[ $device == H800 && $gemm_backend == te ]]; then
+        export NVTE_EXT_MARGIN_SM=$bwd
+        echo "TE GEMM NVTE_EXT_MARGIN_SM=$NVTE_EXT_MARGIN_SM"
+    fi
     if [[ -n $gemm_margin ]]; then mode="te-margin-$gemm_margin-$mode"; fi
     if [[ $gemm_backend == triton ]]; then mode="triton-$mode"; fi
     label="$mode-ag$cycles-rs$rs"

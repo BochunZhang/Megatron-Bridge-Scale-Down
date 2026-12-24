@@ -47,3 +47,9 @@ gb200/00_fsdp_no_overlap_baseline_simplify/dp4-cta1-00-YYMMDD-HHMMSS/<case>/
 ### H800 双 CTA 放置对照
 
 使用 MCore 3b02cefe3 或兼容版本，运行 `bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --gemm-margin 2 --compare-clusters`（Slurm `profile-qwen 4 cluster:2`）。固定 GEMM 和正反向 RMSNorm margin 为 2、NCCL_CGA_CLUSTER_SIZE=2、no-overlap、full_iteration、comm-first、strong sync。依次无占位、两个 CTA 组成一个 cluster、两个独立 CTA。最后一组仅用 FSDP3_PLACEHOLDER_CLUSTER_SIZE=1 覆盖占位扩展。验收时核对 Nsys 的占位 grid、cluster、GEMM 配置和重叠区间。
+
+### H800 默认 GEMM margin
+
+TE 的 `NVTE_EXT_MARGIN_SM` 对整个训练进程生效，每个 case 取上表前反向并发 SM 数的最大值。00 无占位为 0，指定 `--placeholder-sms N` 时占位组为 N。01 串行为 C，并发及并发加 pause 为 2C。02–05 为 C，06 为 1。因而 01 并发和 02、03 的前向 GEMM 也按反向峰值预留。RMSNorm 仍分前反向设置。可在 node0/command.txt 核对三个环境变量。SM target 是给 TE GEMM 的调度目标，实际 grid 需通过 Nsys 核实。
+
+00 的 `--gemm-margin 1|2` 只跑对应占位组，配合 `--compare-clusters` 时三组固定为 2。显式 Triton 对照不使用 TE GEMM margin。
