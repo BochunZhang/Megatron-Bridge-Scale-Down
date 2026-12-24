@@ -6,6 +6,11 @@ umask 077
 job=$PWD
 unset LD_PRELOAD NCCL_ALGO NCCL_PROTO NCCL_SYM_KERNEL NCCL_SYM_CTAS CUDA_LAUNCH_BLOCKING
 prefix=$(realpath "${NCCL_PREFIX:?}")
+# Pair build-qwen with profile-qwen. The default venv may lack Apex CUDA extensions.
+if [[ $2 == build-qwen || $2 == profile-qwen ]]; then
+    : "${SCALE_DOWN_ENV_NAME:?Select the Qwen environment with fused weight-gradient support}"
+    export CHECK_QWEN_WGRAD=1
+fi
 source "$1"
 set -u
 while read -r repo branch sha; do
@@ -31,6 +36,7 @@ trap 'if [[ -f "$core/build/build.ninja" ]]; then cp "$core/build/build.ninja" "
 initialize() {
     LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - <<'PY' 2>&1 | tee "$job/$SLURM_JOB_ID-$1.log"
 import os
+import sys
 from pathlib import Path
 from megatron.core import nccl_allocator
 import megatron.bridge
@@ -38,6 +44,17 @@ import megatron.bridge
 root = Path(os.environ["MEGATRON_LM_DIR"]).resolve()
 assert Path(nccl_allocator.__file__).resolve() == root / "megatron/core/nccl_allocator.py"
 assert Path(megatron.bridge.__file__).resolve().is_relative_to(Path.cwd() / "src")
+if os.environ.get("CHECK_QWEN_WGRAD") == "1":
+    import fused_weight_gradient_mlp_cuda as wgrad
+    from megatron.core.tensor_parallel import layers
+
+    env = Path(os.environ["UV_PROJECT_ENVIRONMENT"]).resolve()
+    extension = Path(wgrad.__file__).resolve()
+    if Path(sys.prefix).resolve() != env or not extension.is_relative_to(env):
+        raise RuntimeError(f"Unexpected Qwen environment {sys.prefix}, extension {extension}")
+    if not layers._grad_accum_fusion_available or not callable(wgrad.wgrad_gemm_accum_fp32):
+        raise RuntimeError("MCore cannot use fused FP32 weight-gradient accumulation")
+    sys.stderr.write(f"Qwen fused wgrad verified: {extension}\n")
 nccl_allocator.init()
 libs = {Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines()
         if "/libnccl.so" in line}
@@ -55,7 +72,7 @@ if [[ $2 == build-proxy ]]; then
     bash install/build-persistent-ce-proxy.sh "$job/proxy"
     sha256sum "$job/proxy/"{libnccl_ce_proxy.so,nccl-ce-worker} > "$job/proxy.sha256"
 fi
-if [[ $2 == build || $2 == build-proxy ]]; then
+if [[ $2 == build || $2 == build-proxy || $2 == build-qwen ]]; then
     make -C "$core/datasets" LIBEXT="$(uv run --no-sync python -c 'import sys,sysconfig;sys.stdout.write(sysconfig.get_config_var("EXT_SUFFIX"))')"
     initialize build
     sha256sum "$core/build/nccl_allocator.so" "$core"/datasets/helpers_cpp*.so > "$job/extensions.sha256"
