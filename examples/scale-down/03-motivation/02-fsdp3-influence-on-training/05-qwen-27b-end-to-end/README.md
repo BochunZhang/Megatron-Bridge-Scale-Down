@@ -1,4 +1,4 @@
-# Qwen3.5 27B · GB200 64 层全注意力端到端测试
+# Qwen3.5 27B · GB200 全注意力端到端测试
 
 在本目录执行。支持 8、16、32、64 张 GB200。多节点时每个节点运行相同命令，指定总卡数和 `--nnode`，设置各自的 `NODE_RANK`、共同的 `MASTER_ADDR` 和共享结果目录。所有 GPU 需在同一个 NVLS 域内。沿用 [03 的 NCCL 和 MCore 环境](../03-qwen-27b/README.md)。dry-run 也检查本机可见 GPU。
 
@@ -20,7 +20,9 @@ bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 16 --nnode 2 --sync
 
 ## 实验矩阵
 
-沿用 03 的 CTA 和 pause 参数。64 层全部使用 Full Attention，head dim 256，BF16，序列长度 4096，MBS 1，GBS 4×DP，TP/PP/CP/EP 均为 1。使用 mock 数据，关闭重计算和卸载。每次训练 10 步，Nsys 采集第 7–8 步。保持 full_iteration CUDA Graph、persistent 通信和通信优先启动。C 表示每方向配置的 CTA 数。
+00–08 各组在 DP8 下均使用 48 层，DP16、DP32 和 DP64 使用 64 层。开启 `--sync` 时层数不变。DP8 与其他规模的模型深度不同，不能直接用迭代时间计算扩展效率。
+
+沿用 03 的 CTA 和 pause 参数。所有层均使用 Full Attention，head dim 256，BF16，序列长度 4096，MBS 1，GBS 4×DP，TP/PP/CP/EP 均为 1。使用 mock 数据，关闭重计算和卸载。每次训练 10 步，Nsys 采集第 7–8 步。保持 full_iteration CUDA Graph、persistent 通信和通信优先启动。C 表示每方向配置的 CTA 数。
 
 | 组 | 内容 | RMSNorm 前向 / 反向 SM margin |
 |---|---|---|

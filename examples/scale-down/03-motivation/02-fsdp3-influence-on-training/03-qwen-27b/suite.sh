@@ -2,9 +2,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-layers=8 strong_sync=true result_suite=03-qwen-27b
+end_to_end=false layers=8 strong_sync=true result_suite=03-qwen-27b
 if [[ $1 == end-to-end ]]; then
-    layers=64 strong_sync=false result_suite=05-qwen-27b-end-to-end
+    end_to_end=true strong_sync=false result_suite=05-qwen-27b-end-to-end
     shift
 fi
 platform=$1 experiment=$2
@@ -22,8 +22,8 @@ extra=()
 while (( $# )); do
     case $1 in
         --help|-h)
-            if [[ $layers == 64 ]]; then
-                echo "GB200 64 layers: --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+            if [[ $end_to_end == true ]]; then
+                echo "GB200 (DP8: 48 layers, DP16/32/64: 64 layers): --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
                 echo "00: --placeholder-sms N   00/01/02/04/07/08: --cta N"
                 echo "01/06: --pause N   03/05: --pause N,...   08: --pauses F_AG,B_AG,B_RS"
                 exit 0
@@ -34,7 +34,7 @@ while (( $# )); do
             echo "GB200 07/08: --cta N (backward per direction); 08: --pauses F_AG,B_AG,B_RS"
             exit ;;
         --sync)
-            [[ $layers == 64 ]] || fail "--sync requires the end-to-end suite"
+            [[ $end_to_end == true ]] || fail "--sync requires the end-to-end suite"
             strong_sync=true; shift; continue ;;
         --compare-clusters) compare_clusters=true; shift; continue ;;
         --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
@@ -63,8 +63,9 @@ while (( $# )); do
     shift 2
 done
 [[ $sms =~ ^[1-9][0-9]*$ ]] || fail "Expected positive --placeholder-sms"
-if [[ $layers == 64 ]]; then
+if [[ $end_to_end == true ]]; then
     [[ $gpu =~ ^(8|16|32|64)$ ]] || fail "Expected --gpu 8/16/32/64"
+    if [[ $gpu == 8 ]]; then layers=48; else layers=64; fi
     if [[ $strong_sync == true ]]; then result_suite+=-sync; fi
 fi
 case $device/$gpu in
@@ -271,7 +272,7 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
 fi
 source "$(dirname "$0")/../script/profile_fsdp3.sh"
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$result_suite"
-if [[ $layers == 64 && -n ${RESULTS_ROOT:-} ]]; then
+if [[ $end_to_end == true && -n ${RESULTS_ROOT:-} ]]; then
     RESULTS_ROOT="${RESULTS_ROOT%/}/$result_suite"
 fi
 entries=("$(dirname "$0")"/run_"${platform}_${experiment}"_*.sh)

@@ -455,12 +455,14 @@ def test_publish_each_end_to_end_case(tmp_path: Path, sync: bool) -> None:
 @pytest.mark.parametrize("gpu,widths", [(8, [4, 2, 1]), (16, [2, 1]), (32, [1]), (64, [1])])
 @pytest.mark.parametrize("sync", [False, True])
 def test_end_to_end_baseline_and_split(tmp_path: Path, gpu: int, widths: list[int], sync: bool) -> None:
-    """Check the 64-layer baseline and zero-pause overlap sweep at the worker boundary."""
+    """Check the DP-specific baseline and zero-pause overlap sweep at the worker boundary."""
     suite = "05-qwen-27b-end-to-end"
     args = ["--dry-run", "--sync"] if sync else ["--dry-run"]
     for name in ("00_fsdp_no_overlap_baseline", "07_fsdp_ag_rs_reduce_sm"):
         output = _run(tmp_path, gpu, *args, entry=f"../{suite}/run_gb200_{name}.sh")
-        workers = [line.split() for line in output.splitlines() if "model.num_layers=64" in line]
+        layers = 48 if gpu == 8 else 64
+        workers = [line.split() for line in output.splitlines() if f"model.num_layers={layers}" in line]
+        assert f"qwen35-27b-{layers}L-" in output
         baseline = name.startswith("00")
         cases = [0, 1] if baseline else widths
         assert len(workers) == len(cases)
