@@ -1494,7 +1494,7 @@ index 091805e4..3d36aa9d 100644
  template <bool EnableProfiler, typename T, typename Red, typename EltType>
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b..0af08e27 100644
+index 1392971b..b0f2b2d7 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1522,7 +1522,7 @@ index 1392971b..0af08e27 100644
  int64_t ncclParamMinCTAs();
  int64_t ncclParamMaxCTAs();
  int64_t ncclParamNvlsChannels();
-@@ -2635,6 +2639,360 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+@@ -2635,6 +2639,376 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
  
@@ -1538,12 +1538,19 @@ index 1392971b..0af08e27 100644
 +// Translate a task into the native symmetric kernel's single-work layout.
 +// This path never registers or allocates memory after launching the grid.
 +static ncclResult_t multimemWork(ncclComm_t comm, const ncclMultimemTask_t* t, MultimemTask* out) {
++  auto invalid = [&](const char* reason) {
++    WARN("multimemWork: %s rank=%d nranks=%d kind=%d type=%d op=%d count=%zu send=%p recv=%p",
++         reason, comm ? comm->rank : -1, comm ? comm->nRanks : 0, t ? int(t->kind) : -1,
++         t ? int(t->type) : -1, t ? int(t->op) : -1, t ? t->count : size_t(0),
++         t ? t->send : nullptr, t ? t->recv : nullptr);
++    return ncclInvalidArgument;
++  };
 +  if (!comm || !t || !t->send || !t->recv || !t->count ||
-+      (t->kind != ncclMultimemAG && t->kind != ncclMultimemRS)) return ncclInvalidArgument;
++      (t->kind != ncclMultimemAG && t->kind != ncclMultimemRS)) return invalid("invalid communicator or task");
 +  bool rs = t->kind == ncclMultimemRS;
 +  if (rs) {
 +    bool minmax = t->op == ncclMin || t->op == ncclMax;
-+    if (!minmax && t->op != ncclSum && t->op != ncclAvg) return ncclInvalidArgument;
++    if (!minmax && t->op != ncclSum && t->op != ncclAvg) return invalid("invalid RS op");
 +    switch (t->type) {
 +    case ncclBfloat16: case ncclFloat16: break;
 +    case ncclFloat32:
@@ -1552,23 +1559,32 @@ index 1392971b..0af08e27 100644
 +    case ncclFloat8e4m3: case ncclFloat8e5m2:
 +      if (minmax || !ncclMultimemHasFp8() || comm->minCompCap < 100) return ncclInvalidUsage;
 +      break;
-+    default: return ncclInvalidArgument;
++    default: return invalid("invalid RS dtype");
 +    }
 +  }
 +  int width = ncclTypeSize(t->type);
 +  size_t n = comm->nRanks;
-+  if (width <= 0 || !n || t->count > SIZE_MAX / width / n) return ncclInvalidArgument;
++  if (width <= 0 || !n || t->count > SIZE_MAX / width / n) return invalid("invalid width, group size or count");
 +  size_t bytes = t->count * width;
 +  uintptr_t src = (uintptr_t)t->send, dst = (uintptr_t)t->recv;
 +  size_t srcBytes = rs ? n * bytes : bytes, dstBytes = rs ? bytes : n * bytes;
-+  if (n * bytes >= (1ull << 36) || (bytes | src | dst) % 4 ||
-+      srcBytes > UINTPTR_MAX - src || dstBytes > UINTPTR_MAX - dst ||
-+      (src < dst + dstBytes && dst < src + srcBytes)) return ncclInvalidArgument;
++  if (n * bytes >= (1ull << 36)) return invalid("full buffer >= 64 GiB");
++  if ((bytes | src | dst) % 4) return invalid("unaligned shard size or pointer");
++  if (srcBytes > UINTPTR_MAX - src || dstBytes > UINTPTR_MAX - dst) return invalid("address overflow");
++  if (src < dst + dstBytes && dst < src + srcBytes) return invalid("overlapping buffers");
 +  ncclDevrWindow* window;
 +  NCCLCHECK(ncclDevrFindWindow(comm, rs ? t->send : t->recv, &window));
-+  if (!window) return ncclInvalidArgument;
++  if (!window) return invalid("no window for full buffer on this communicator");
 +  size_t offset = (rs ? src : dst) - (uintptr_t)window->userPtr;
-+  if (offset % 4 || !persistentWindowFits(window, offset, n * bytes)) return ncclInvalidArgument;
++  if (offset % 4 || !persistentWindowFits(window, offset, n * bytes)) {
++    WARN("multimemWork: symmetric=%d lsa=%d sysmem=%d offset=%zu fullBytes=%zu windowSize=%zu "
++         "windowStart=%zu lsaMinSize=%zu",
++         !!(window->winFlags & NCCL_WIN_COLL_SYMMETRIC),
++         ncclDevrWinRegEnabled(window->winFlags, ncclDevrRegisterLsa),
++         ncclDevrWindowHasSysmemSegment(window), offset, n * bytes, size_t(window->size),
++         ncclDevrGetWinOffset(window), size_t(window->memory->lsaMinSize));
++    return invalid("invalid symmetric window or range");
++  }
 +  out->kind = t->kind;
 +  out->type = t->type;
 +  out->op = t->op;
@@ -1883,7 +1899,7 @@ index 1392971b..0af08e27 100644
  ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
    struct ncclKernelPlanner* planner = &comm->planner;
    if (info->stream != planner->streamRecent || planner->streams == nullptr) {
-@@ -2938,6 +3282,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
+@@ -2938,6 +3312,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
    t->sendWin = sendWin;
    t->recvWin = recvWin;
  
@@ -1891,7 +1907,7 @@ index 1392971b..0af08e27 100644
    ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
    ncclProfilerStopCollApiEvent();
  
-@@ -3395,6 +3740,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+@@ -3395,6 +3770,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
        int perCall = info->collConfig.CTAPolicy;
        bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
        info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
