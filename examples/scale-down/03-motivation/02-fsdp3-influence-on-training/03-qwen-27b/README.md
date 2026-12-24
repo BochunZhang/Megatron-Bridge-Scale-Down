@@ -4,6 +4,8 @@
 
 每个占位 CTA 使用 512 个线程和 128 KiB 动态共享内存。计算流先清零计数和退出标志，独立流发射占位 kernel。所有 CTA 到达后计算流才能继续。前向和反向各自在层计算结束时写退出标志并等待占位 kernel 退出。每个 SM 最多驻留一个占位 CTA，其他资源需求较小的 kernel 仍可能与它共享 SM。验证时在 Nsys 中检查 `fsdpPlaceholder` 的时序和驻留，确认没有跨层残留。
 
+00 组双 SM 占位（`--placeholder-sms 2` 或 H800 的 `--gemm-margin 2`）自动导出 `NCCL_CGA_CLUSTER_SIZE=2`。需配合读取此变量的 MCore `sm_placeholder.cu`，旧版独立占位扩展不会自动继承 NCCL 的启动属性。检查 Nsys 中 `fsdpPlaceholder` 的 grid 和 cluster 均为 `(2,1,1)`，与历史两个独立 CTA 的结果分开统计。
+
 01 组的 6+6 CTA 另需带 `ncclMultimemMaxSplitCtas` 标记的 NCCL。早期补丁即使支持 6+6 CTA 也可能没有标记。仅在需要更新通信库时，在仓库根目录选择新的空目录编译，保留已有安装。
 
 ```bash
@@ -41,3 +43,7 @@ gb200/00_fsdp_no_overlap_baseline_simplify/dp4-cta1-00-YYMMDD-HHMMSS/<case>/
 ```
 
 验收检查第 10 步无跳步、无 NaN，并在 Nsys 核对逐层等待、方向、CTA 数、占位就绪和生命周期。先验证这些条件再比较相同规模的反向耗时。
+
+### H800 双 CTA 放置对照
+
+使用 MCore 3b02cefe3 或兼容版本，运行 `bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --gemm-margin 2 --compare-clusters`（Slurm `profile-qwen 4 cluster:2`）。固定 GEMM 和正反向 RMSNorm margin 为 2、NCCL_CGA_CLUSTER_SIZE=2、no-overlap、full_iteration、comm-first、strong sync。依次无占位、两个 CTA 组成一个 cluster、两个独立 CTA。最后一组仅用 FSDP3_PLACEHOLDER_CLUSTER_SIZE=1 覆盖占位扩展。验收时核对 Nsys 的占位 grid、cluster、GEMM 配置和重叠区间。

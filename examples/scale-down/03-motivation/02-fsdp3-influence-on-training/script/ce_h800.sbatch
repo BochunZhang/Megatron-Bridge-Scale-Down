@@ -105,6 +105,10 @@ if [[ $2 == profile-qwen ]]; then
                 [[ $cta == 00 ]] || exit 2
                 args+=(--gemm-backend triton)
                 entry=../03-qwen-27b/run_h800_00_fsdp_no_overlap_baseline.sh ;;
+            cluster)
+                [[ $cta == 2 ]] || exit 2
+                args+=(--gemm-margin 2 --compare-clusters)
+                entry=../03-qwen-27b/run_h800_00_fsdp_no_overlap_baseline.sh ;;
             margin)
                 [[ $cta == 1 || $cta == 2 ]] || exit 2
                 args+=(--gemm-margin "$cta")

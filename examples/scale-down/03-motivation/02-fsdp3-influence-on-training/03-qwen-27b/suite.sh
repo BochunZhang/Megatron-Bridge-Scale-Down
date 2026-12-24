@@ -12,6 +12,7 @@ case $platform in
 esac
 gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
 dry_run=false gemm_margin= gemm_backend=te
+compare_clusters=false
 extra=()
 while (( $# )); do
     case $1 in
@@ -19,6 +20,7 @@ while (( $# )); do
             echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
             echo "00: --placeholder-sms N   00/01/02/04: --cta N   03/05: --pause 0,1024,2048   01/06: --pause N"
             exit ;;
+        --compare-clusters) compare_clusters=true; shift; continue ;;
         --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
@@ -112,6 +114,12 @@ if [[ -n $gemm_margin ]]; then
     export NVTE_EXT_MARGIN_SM=$gemm_margin
     echo "TE GEMM NVTE_EXT_MARGIN_SM=$gemm_margin"
 fi
+unset FSDP3_PLACEHOLDER_CLUSTER_SIZE
+if [[ $compare_clusters == true ]]; then
+    [[ $gemm_margin == 2 && $gemm_backend == te ]] || fail "Cluster comparison requires --gemm-margin 2"
+    export NCCL_CGA_CLUSTER_SIZE=2
+    schedule=(00-no-overlap:0:0:0:0 01-placeholder:0:0:0:2 independent:0:0:0:2)
+fi
 configure_qwen_case() {
     local warps rs_warps idle fwd=$ctas bwd=$ctas
     IFS=: read -r mode cycles rs warps idle <<< "$1"
@@ -119,9 +127,21 @@ configure_qwen_case() {
     flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first --fsdp3-strong-sync
         --fsdp3-ag-pause-cycles "$cycles" --fsdp3-rs-pause-cycles "$rs")
     case $mode in
-        00-no-overlap|01-placeholder)
+        00-no-overlap|01-placeholder|independent)
             flags+=(--override ddp.fsdp3_no_overlap=true --override "ddp.fsdp3_placeholder_sms=$idle")
+            if (( idle == 2 )); then
+                export NCCL_CGA_CLUSTER_SIZE=2
+                echo "Two-SM placeholder: NCCL_CGA_CLUSTER_SIZE=$NCCL_CGA_CLUSTER_SIZE"
+            fi
             fwd=$idle bwd=$idle
+            if [[ $compare_clusters == true ]]; then
+                fwd=2 bwd=2
+                unset FSDP3_PLACEHOLDER_CLUSTER_SIZE
+                if [[ $mode == independent ]]; then
+                    export FSDP3_PLACEHOLDER_CLUSTER_SIZE=1
+                fi
+            fi
+            if [[ $mode == 01-placeholder && $idle == 2 ]]; then mode="clustered"; fi
             if (( idle )); then mode+="-$idle"; fi ;;
         02-overlap|03-overlap-ag-pause)
             flags+=(--fsdp3-ag-rs-overlap); bwd=$((2 * ctas)) ;;
