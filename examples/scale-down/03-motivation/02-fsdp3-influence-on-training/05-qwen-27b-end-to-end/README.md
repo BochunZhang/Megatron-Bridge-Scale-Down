@@ -3,9 +3,11 @@
 在本目录执行。支持 8、16、32、64 张 GB200。多节点时每个节点运行相同命令，指定总卡数和 `--nnode`，设置各自的 `NODE_RANK`、共同的 `MASTER_ADDR` 和共享结果目录。所有 GPU 需在同一个 NVLS 域内。沿用 [03 的 NCCL 和 MCore 环境](../03-qwen-27b/README.md)。dry-run 也检查本机可见 GPU。
 
 ```bash
+bash run_gb200_00_fsdp_no_overlap_baseline.sh --gpu 8 --nnode 2
 bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 8 --dry-run
 bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 8
 bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 8 --sync
+bash run_gb200_07_fsdp_ag_rs_reduce_sm.sh --gpu 16 --nnode 4 --sync
 bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 16 --nnode 2 --sync
 ```
 
@@ -22,10 +24,12 @@ bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 16 --nnode 2 --sync
 
 | 组 | 内容 | RMSNorm 前向 / 反向 SM margin |
 |---|---|---|
+| 00 | 无重叠基线和占位对照，默认占用 1 个 SM，可用 `--placeholder-sms N` 调整 | 基线 0 / 0，占位 N / N |
 | 01 | AG/RS 串行、并发、并发加 AG pause | C / C，并发时用 C / 2C |
 | 02、03 | FSDP2 RS-only，分别扫描 CTA 和 pause | 0 / C |
 | 04、05 | FSDP3 AG-only，分别扫描 CTA 和 pause | C / C |
 | 06 | 共享 CTA 的 AG/RS warp 划分 | C / C |
+| 07 | 零 pause 并发扫描，反向每方向 CTA 数 C 在 8、16、32、64 卡下分别取 4/2/1、2/1、1、1。前向取 C，8 卡时至少为 2 | 前向 AG 实际 CTA 数 / 2C |
 | 08 | 分开设置前向 AG、反向 AG 和 RS 的 pause | 前向 AG 实际 CTA 数 / 2C |
 
 检查每个 case 的 config.yaml、train.log 和 Nsys 报告。确认 10 步完成、loss 有限、图回放和通信启动依赖符合配置。按相同卡数、组别和同步模式比较稳定迭代时间、吞吐与显存峰值，单列采集窗口。02、03 保留完整参数副本，需单独检查显存余量。遇到 OOM 保留失败记录，不自动降层或切换执行模式。

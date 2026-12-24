@@ -24,7 +24,8 @@ while (( $# )); do
         --help|-h)
             if [[ $layers == 64 ]]; then
                 echo "GB200 64 layers: --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
-                echo "01/02/04/08: --cta N   01/06: --pause N   03/05: --pause N,...   08: --pauses F_AG,B_AG,B_RS"
+                echo "00: --placeholder-sms N   00/01/02/04/07/08: --cta N"
+                echo "01/06: --pause N   03/05: --pause N,...   08: --pauses F_AG,B_AG,B_RS"
                 exit 0
             fi
             echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"

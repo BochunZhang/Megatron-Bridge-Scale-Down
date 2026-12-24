@@ -2,8 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-[[ ${1:-} == gb200 && ${2:-} =~ ^0[1-68]$ ]] || {
-    echo "Expected gb200 and experiment 01-06 or 08" >&2
+[[ ${1:-} == gb200 && ${2:-} =~ ^0[0-8]$ ]] || {
+    echo "Expected gb200 and experiment 00-08" >&2
     exit 2
 }
 # Source the shared matrix so launcher discovery via $0 uses this directory.

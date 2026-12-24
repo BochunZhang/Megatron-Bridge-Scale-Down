@@ -419,5 +419,46 @@ def test_publish_each_end_to_end_case(tmp_path: Path, sync: bool) -> None:
         logs = root / f"{name}_log" / case
         assert f"Download: {compact}\n" in launch and f"Download: {logs}\n" in launch
         assert [p.relative_to(logs) for p in logs.rglob("*") if p.is_file()] == [Path("node0/train.log")]
-        assert raw.read_bytes() == (logs / "node0/train.log").read_bytes() == (compact / "node0/train.log").read_bytes()
+        assert (
+            raw.read_bytes() == (logs / "node0/train.log").read_bytes() == (compact / "node0/train.log").read_bytes()
+        )
         assert len(list(compact.rglob("*.nsys-rep"))) == 1
+
+
+@pytest.mark.parametrize("gpu,widths", [(8, [4, 2, 1]), (16, [2, 1]), (32, [1]), (64, [1])])
+@pytest.mark.parametrize("sync", [False, True])
+def test_end_to_end_baseline_and_split(tmp_path: Path, gpu: int, widths: list[int], sync: bool) -> None:
+    """Check the 64-layer baseline and zero-pause overlap sweep at the worker boundary."""
+    suite = "05-qwen-27b-end-to-end"
+    args = ["--dry-run", "--sync"] if sync else ["--dry-run"]
+    for name in ("00_fsdp_no_overlap_baseline", "07_fsdp_ag_rs_reduce_sm"):
+        output = _run(tmp_path, gpu, *args, entry=f"../{suite}/run_gb200_{name}.sh")
+        workers = [line.split() for line in output.splitlines() if "model.num_layers=64" in line]
+        baseline = name.startswith("00")
+        cases = [0, 1] if baseline else widths
+        assert len(workers) == len(cases)
+        parent = tmp_path / (suite + ("-sync" if sync else "")) / "gb200"
+        for suffix in ("log", "simplify"):
+            assert output.count(f"Planned download: {parent}/{name}_{suffix}/") == len(cases)
+        for worker, count in zip(workers, cases):
+            forward = count if baseline else max(count, 2 if gpu == 8 else 1)
+            assert {
+                "model.linear_attention_freq=1",
+                "model.cuda_graph_impl=full_iteration",
+                "ddp.fsdp3_launch_comm_first=true",
+                f"ddp.fsdp3_strong_sync={str(sync).lower()}",
+                f"NVTE_FWD_LAYERNORM_SM_MARGIN={forward}",
+                f"NVTE_BWD_LAYERNORM_SM_MARGIN={count if baseline else 2 * count}",
+            } <= set(worker)
+            if baseline:
+                assert "ddp.fsdp3_no_overlap=true" in worker
+                assert f"ddp.fsdp3_placeholder_sms={count}" in worker
+            else:
+                assert {
+                    "ddp.fsdp3_ag_rs_overlap=true",
+                    f"NCCL_SYM_CTAS={count}",
+                    f"MCORE_FSDP_FWD_CTAS={forward}",
+                    "MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0",
+                    "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
+                    "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
+                } <= set(worker)
