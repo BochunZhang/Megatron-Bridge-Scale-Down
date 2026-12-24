@@ -561,4 +561,8 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    if os.environ.get("Q27_TRITON_GEMM") == "1":
+        from q27_triton_gemm import install
+
+        install()
     main()

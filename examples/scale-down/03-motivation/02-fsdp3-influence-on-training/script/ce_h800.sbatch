@@ -84,6 +84,10 @@ if [[ $2 == profile-qwen ]]; then
                 entries=("$base"/../04-qwen-27b-pause-sweep/run_h800_"${cta}"_*.sh)
                 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
                 entry="../04-qwen-27b-pause-sweep/${entries[0]##*/}" ;;
+            triton)
+                [[ $cta == 00 ]] || exit 2
+                args+=(--gemm-backend triton)
+                entry=../03-qwen-27b/run_h800_00_fsdp_no_overlap_baseline.sh ;;
             margin)
                 [[ $cta == 1 || $cta == 2 ]] || exit 2
                 args+=(--gemm-margin "$cta")

@@ -11,7 +11,7 @@ case $platform in
     *) fail "Expected gb200 or h800" ;;
 esac
 gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
-dry_run=false gemm_margin=
+dry_run=false gemm_margin= gemm_backend=te
 extra=()
 while (( $# )); do
     case $1 in
@@ -27,6 +27,9 @@ while (( $# )); do
         --nnode|--nnodes) NNODES=$2 ;;
         --cta) cta=$2 ;;
         --pause) pause=$2 ;;
+        --gemm-backend)
+            [[ $device == H800 && $experiment == 00 && $2 == triton ]] || fail "Expected H800 00 triton"
+            gemm_backend=$2 ;;
         --gemm-margin)
             [[ $device == H800 && $experiment == 00 && $2 =~ ^[12]$ ]] || fail "Expected H800 00 margin 1 or 2"
             gemm_margin=$2 ;;
@@ -98,6 +101,12 @@ case $experiment in
         done ;;
     *) fail "Unknown experiment" ;;
 esac
+unset Q27_TRITON_GEMM
+if [[ $gemm_backend == triton ]]; then
+    [[ -z $gemm_margin && $sms == 1 ]] || fail "Triton requires default 0/1 pair without TE margin"
+    unset NVTE_EXT_MARGIN_SM
+    export Q27_TRITON_GEMM=1
+fi
 if [[ -n $gemm_margin ]]; then
     schedule=("01-placeholder:0:0:0:$gemm_margin")
     export NVTE_EXT_MARGIN_SM=$gemm_margin
@@ -126,6 +135,7 @@ configure_qwen_case() {
     flags+=(--fsdp "$level")
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
     if [[ -n $gemm_margin ]]; then mode="te-margin-$gemm_margin-$mode"; fi
+    if [[ $gemm_backend == triton ]]; then mode="triton-$mode"; fi
     label="$mode-ag$cycles-rs$rs"
     report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
