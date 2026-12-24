@@ -11,7 +11,7 @@ case $platform in
     *) fail "Expected gb200 or h800" ;;
 esac
 gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
-dry_run=false
+dry_run=false gemm_margin=
 extra=()
 while (( $# )); do
     case $1 in
@@ -27,6 +27,9 @@ while (( $# )); do
         --nnode|--nnodes) NNODES=$2 ;;
         --cta) cta=$2 ;;
         --pause) pause=$2 ;;
+        --gemm-margin)
+            [[ $device == H800 && $experiment == 00 && $2 =~ ^[12]$ ]] || fail "Expected H800 00 margin 1 or 2"
+            gemm_margin=$2 ;;
         --placeholder-sms) [[ $experiment == 00 ]] || fail "Placeholder requires 00"; sms=$2 ;;
         --results-root) RESULTS_ROOT=$2 ;;
         --nsys) [[ $2 == all ]] || fail "Expected --nsys all"; nsys_scope=all ;;
@@ -95,6 +98,11 @@ case $experiment in
         done ;;
     *) fail "Unknown experiment" ;;
 esac
+if [[ -n $gemm_margin ]]; then
+    schedule=("01-placeholder:0:0:0:$gemm_margin")
+    export NVTE_EXT_MARGIN_SM=$gemm_margin
+    echo "TE GEMM NVTE_EXT_MARGIN_SM=$gemm_margin"
+fi
 configure_qwen_case() {
     local warps rs_warps idle fwd=$ctas bwd=$ctas
     IFS=: read -r mode cycles rs warps idle <<< "$1"
@@ -117,6 +125,7 @@ configure_qwen_case() {
     esac
     flags+=(--fsdp "$level")
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
+    if [[ -n $gemm_margin ]]; then mode="te-margin-$gemm_margin-$mode"; fi
     label="$mode-ag$cycles-rs$rs"
     report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
