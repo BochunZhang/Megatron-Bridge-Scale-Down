@@ -352,3 +352,72 @@ def test_suite_h800_gemm_margin(tmp_path: Path, experiment: str, expected: list[
     entry = next((CASES.parent / "03-qwen-27b").glob(f"run_h800_{experiment}_*.sh"))
     output = _run(tmp_path, 8, "--dry-run", entry=str(entry))
     assert re.findall(r"TE GEMM NVTE_EXT_MARGIN_SM=(\d+)", output) == list(map(str, expected))
+
+
+@pytest.mark.parametrize(
+    "gpu,widths,forward,cycles",
+    [
+        (4, [6, 4, 2], 4, (1024, 1024, 512)),
+        (8, [4, 2, 1], 2, (1024, 1536, 1024)),
+        (16, [2, 1], 1, (2560, 3072, 1536)),
+        (32, [1], 1, (6144, 7168, 3584)),
+        (64, [1], 1, (8192, 8192, 4096)),
+    ],
+)
+def test_suite_gb200_full_overlap(
+    tmp_path: Path, gpu: int, widths: list[int], forward: int, cycles: tuple[int, int, int]
+) -> None:
+    """Verify actual worker arguments, including the independent forward settings."""
+    for name in ("07_fsdp_ag_rs_reduce_sm", "08_fsdp_ag_rs_slow_down"):
+        output = _run(tmp_path, gpu, "--dry-run", entry=f"../03-qwen-27b/run_gb200_{name}.sh")
+        workers = [line for line in output.splitlines() if "ddp.fsdp3_ag_rs_overlap=true" in line]
+        fa, ba, br = cycles
+        expected = [(max(forward, c), c, 0, 0, 0) for c in widths]
+        if name.startswith("08"):
+            expected = [
+                (forward, widths[-1], *triple) for triple in [(0, 0, 0), (fa, 0, 0), (fa, ba, 0), (fa, ba, br)]
+            ]
+        assert len(workers) == len(expected)
+        for line, (f, b, af, ab, rs) in zip(workers, expected):
+            assert {
+                "ddp.data_parallel_sharding_strategy=optim_grads_params",
+                "model.cuda_graph_impl=full_iteration",
+                "ddp.fsdp3_launch_comm_first=true",
+                "ddp.fsdp3_strong_sync=true",
+                f"NVTE_FWD_LAYERNORM_SM_MARGIN={f}",
+                f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * b}",
+                f"MCORE_FSDP_FWD_CTAS={f}",
+                f"MCORE_FSDP_FWD_AG_PAUSE_CYCLES={af}",
+                f"NCCL_SYM_CTAS={b}",
+                f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={ab}",
+                f"NCCL_SYM_RS_LDMC_PAUSE_CYCLES={rs}",
+            } <= set(line.split())
+            assert "fsdp_all_gather_only=true" not in line
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_publish_each_end_to_end_case(tmp_path: Path, sync: bool) -> None:
+    """Publish both node0 views before starting the next training."""
+    suite = "05-qwen-27b-end-to-end"
+    name = "01_fsdp_ag_rs_overlap_benefit"
+    entry = f"../{suite}/run_gb200_{name}.sh"
+    args = ["--nsys", "all"]
+    if sync:
+        args.append("--sync")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [pool.submit(_run, tmp_path, 8, *args, entry=entry, node=node) for node in range(2)]
+        output, peer = [run.result() for run in runs]
+    assert "Download:" not in peer
+    root = tmp_path / (suite + ("-sync" if sync else "")) / "gb200"
+    run = "dp8-cta4-01-261220-123456"
+    launches = output.split("Training log: ")[1:]
+    assert len(launches) == 3
+    for launch in launches:
+        raw = Path(launch.splitlines()[0])
+        case = Path(run) / raw.relative_to(root / name / run).parts[0]
+        compact = root / f"{name}_simplify" / case
+        logs = root / f"{name}_log" / case
+        assert f"Download: {compact}\n" in launch and f"Download: {logs}\n" in launch
+        assert [p.relative_to(logs) for p in logs.rglob("*") if p.is_file()] == [Path("node0/train.log")]
+        assert raw.read_bytes() == (logs / "node0/train.log").read_bytes() == (compact / "node0/train.log").read_bytes()
+        assert len(list(compact.rglob("*.nsys-rep"))) == 1

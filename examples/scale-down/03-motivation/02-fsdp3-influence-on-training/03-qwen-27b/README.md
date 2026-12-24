@@ -53,3 +53,32 @@ gb200/00_fsdp_no_overlap_baseline_simplify/dp4-cta1-00-YYMMDD-HHMMSS/<case>/
 TE 的 `NVTE_EXT_MARGIN_SM` 对整个训练进程生效，每个 case 取上表前反向并发 SM 数的最大值。00 无占位为 0，指定 `--placeholder-sms N` 时占位组为 N。01 串行为 C，并发及并发加 pause 为 2C。02–05 为 C，06 为 1。因而 01 并发和 02、03 的前向 GEMM 也按反向峰值预留。RMSNorm 仍分前反向设置。可在 node0/command.txt 核对三个环境变量。SM target 是给 TE GEMM 的调度目标，实际 grid 需通过 Nsys 核实。
 
 00 的 `--gemm-margin 1|2` 只跑对应占位组，配合 `--compare-clusters` 时三组固定为 2。显式 Triton 对照不使用 TE GEMM margin。
+
+### GB200 07 / 08 · 完整 FSDP-3
+
+两组都启用参数、梯度、优化器分片，BF16 梯度通信，persistent multimem，反向 AG/RS 分 CTA 并发，full_iteration、comm-first、逐层 strong sync。沿用 8 层配置。前向只有 AG，反向混合批次 AG 和 RS 各用 B 个 CTA。RMSNorm 的前向和反向 margin 分别为 F 和 2B。CTA 数是启动配置，实际驻留以时间线为准。
+
+使用包含本次前向配置改动的 MCore `core_v0.19.0_scale_down`，显式设置 `MEGATRON_LM_DIR`。原版 e41927b00 不够。启动前检查 `fsdp3_communication.py` 中的 `MCORE_FSDP_FWD_CTAS` 和 `MCORE_FSDP_FWD_AG_PAUSE_CYCLES`。前者控制纯前向 AG 宽度，后者允许它单独限速。原有 overlap 路径只对混合批次的 AG 应用 pause。反向仍使用 `NCCL_SYM_CTAS` 和 NCCL 两个方向的 pause。尾部独立 RS 沿用 B 和 RS pause，独立反向 AG 沿用 B 和零 pause。6+6 仍需支持 split 6 的 NCCL。
+
+| DP | 07 零 pause 顺序 F / (AG+RS) | 08 默认 F / (AG+RS) | RMSNorm F/B（08） | 08 前向 AG、反向 AG、反向 RS（SM cycles） |
+|---:|---|---|---|---|
+| 4 | 6/(6+6) → 4/(4+4) → 4/(2+2) | 4/(2+2) | 4/4 | 1024,1024,512 |
+| 8 | 4/(4+4) → 2/(2+2) → 2/(1+1) | 2/(1+1) | 2/2 | 1024,1536,1024 |
+| 16 | 2/(2+2) → 1/(1+1) | 1/(1+1) | 1/2 | 2560,3072,1536 |
+| 32 | 1/(1+1) | 1/(1+1) | 1/2 | 6144,7168,3584 |
+| 64 | 1/(1+1) | 1/(1+1) | 1/2 | 8192,8192,4096 |
+
+依据为 2026-12-23 本地 `gb200/analysis/cases.csv`，每方向 node0 四卡共 96 个内层窗口。01 并发零 pause 在各 DP 的首档均观测到前反向 0/96 暴露。04 中 DP4 前向 2 CTA 暴露 71/96，4 CTA 为 0/96。DP8 前向 1 CTA 暴露 75/96，2 CTA 为 0/96。02 中 DP4 反向 RS 1 CTA 暴露 96/96，2 CTA 为 0/96。DP8 反向 AG、RS 独立各 1 CTA 均为 0/96。DP16 及以上单方向 1 CTA 均为 0/96。32、64 卡已达每方向 1 CTA 下限，07 仅复测。
+
+08 固定宽度，依次跑全零、仅前向 AG、再加反向 AG、最后加 RS。05 中 DP16/32/64 在 2560/6144/8192 时前向均为 0/96，中位余量约 626/707/897 µs。03 中同规模的表列 RS 值均为 0/96。4、8 卡的 03、05 固定 1 CTA，与完整组合宽度或负载不同，表中周期为试探值。所有组合都需实测，独立测量不能证明并发时零暴露。
+
+```bash
+bash run_gb200_07_fsdp_ag_rs_reduce_sm.sh --gpu 8 --nnode 2 --nsys all
+bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 8 --nnode 2 --nsys all
+# 若 07 的 1+1 暴露，改用通过验收的 2+2，单独试反向 AG
+bash run_gb200_08_fsdp_ag_rs_slow_down.sh --gpu 8 --nnode 2 --cta 2 --pauses 0,1024,0 --nsys all
+```
+
+两组的 `--cta B` 指定反向每方向宽度，F 取表中最低前向宽度与 B 的较大值。08 的 `--pauses` 按表列顺序覆盖三个周期，重复组合自动合并。结果目录中 `cta` 表示 B，case 名记录 F、B 和三个周期。多节点环境与上文相同。
+
+先验收 07，再用通过的最小宽度运行 08。核对 command.txt、config.yaml、图启动等待和 Nsys grid，检查第 10 步 skipped/nan 为 0/0。按每个 rank、microbatch、执行序第 2–7 层检查通信结束不晚于计算结束，前反向 exposed_count 均须为 0。反向使用混合 kernel 的结束时间覆盖两个方向，另查梯度累加和消费者等待。首尾层、层外通信、强同步单列。只采 node0 时仅能报告该节点。若零 pause 已暴露，增加宽度。若限速后才暴露，回退对应周期。仅在通过的组合间比较同 DP 层耗时和非采集步耗时。

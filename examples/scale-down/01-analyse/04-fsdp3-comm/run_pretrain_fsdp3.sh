@@ -1137,7 +1137,8 @@ for setting in NVTE_FWD_LAYERNORM_SM_MARGIN NVTE_BWD_LAYERNORM_SM_MARGIN NVTE_EX
     [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
 done
 if [[ "${SYMMETRIC_KERNEL_FLAG}" == --multimem ]]; then
-    for setting in NCCL_SYM_CTAS NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS \
+    for setting in MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES \
+        NCCL_SYM_CTAS NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS \
         NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES; do
         [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
     done

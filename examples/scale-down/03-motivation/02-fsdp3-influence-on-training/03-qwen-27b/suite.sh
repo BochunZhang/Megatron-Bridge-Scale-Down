@@ -2,6 +2,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
+layers=8 strong_sync=true result_suite=03-qwen-27b
+if [[ $1 == end-to-end ]]; then
+    layers=64 strong_sync=false result_suite=05-qwen-27b-end-to-end
+    shift
+fi
 platform=$1 experiment=$2
 shift 2
 fail() { echo "$*" >&2; exit 2; }
@@ -10,16 +15,25 @@ case $platform in
     h800) device=H800 ;;
     *) fail "Expected gb200 or h800" ;;
 esac
-gpu= pause= cta= sms=1 legacy=false strong_sync=true launch_comm_first=true
+gpu= pauses= pause= cta= sms=1 legacy=false launch_comm_first=true
 dry_run=false gemm_margin= gemm_backend=te
 compare_clusters=false
 extra=()
 while (( $# )); do
     case $1 in
         --help|-h)
+            if [[ $layers == 64 ]]; then
+                echo "GB200 64 layers: --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                echo "01/02/04/08: --cta N   01/06: --pause N   03/05: --pause N,...   08: --pauses F_AG,B_AG,B_RS"
+                exit 0
+            fi
             echo "Experiment $experiment on $device --gpu N [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
             echo "00: --placeholder-sms N   00/01/02/04: --cta N   03/05: --pause 0,1024,2048   01/06: --pause N"
+            echo "GB200 07/08: --cta N (backward per direction); 08: --pauses F_AG,B_AG,B_RS"
             exit ;;
+        --sync)
+            [[ $layers == 64 ]] || fail "--sync requires the end-to-end suite"
+            strong_sync=true; shift; continue ;;
         --compare-clusters) compare_clusters=true; shift; continue ;;
         --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
     esac
@@ -29,6 +43,7 @@ while (( $# )); do
         --nnode|--nnodes) NNODES=$2 ;;
         --cta) cta=$2 ;;
         --pause) pause=$2 ;;
+        --pauses) [[ $experiment == 08 ]] || fail "--pauses requires 08"; pauses=$2 ;;
         --gemm-backend)
             [[ $device == H800 && $experiment == 00 && $2 == triton ]] || fail "Expected H800 00 triton"
             gemm_backend=$2 ;;
@@ -43,6 +58,10 @@ while (( $# )); do
     shift 2
 done
 [[ $sms =~ ^[1-9][0-9]*$ ]] || fail "Expected positive --placeholder-sms"
+if [[ $layers == 64 ]]; then
+    [[ $gpu =~ ^(8|16|32|64)$ ]] || fail "Expected --gpu 8/16/32/64"
+    if [[ $strong_sync == true ]]; then result_suite+=-sync; fi
+fi
 case $device/$gpu in
     GB200/4) widths=(6 4 2 1); period=23552 ;;
     GB200/8) widths=(4 2 1); period=28672 ;;
@@ -54,7 +73,7 @@ case $device/$gpu in
     *) fail "Expected --gpu 4/8 on H800 or 4/8/16/32/64 on GB200" ;;
 esac
 if [[ -n $cta ]]; then
-    [[ $experiment =~ ^0[0124]$ && $cta =~ ^(1|2|4|6)$ ]] || fail "Invalid --cta for $experiment"
+    [[ $experiment =~ ^0[012478]$ && $cta =~ ^(1|2|4|6)$ ]] || fail "Invalid --cta for $experiment"
     widths=("$cta")
 fi
 if [[ -n $pause ]]; then
@@ -85,6 +104,26 @@ elif [[ $experiment == 01 ]]; then
     widths=("${widths[0]}")
 fi
 
+if [[ $experiment == 07 || $experiment == 08 ]]; then
+    [[ $platform == gb200 ]] || fail "07/08 require GB200"
+    # FWD AG floor, BWD per-direction floor, then exploratory SM cycles.
+    case $gpu in
+        4)  fmin=4 bmin=2 preset=1024,1024,512 ;;
+        8)  fmin=2 bmin=1 preset=1024,1536,1024 ;;
+        16) fmin=1 bmin=1 preset=2560,3072,1536 ;;
+        32) fmin=1 bmin=1 preset=6144,7168,3584 ;;
+        64) fmin=1 bmin=1 preset=8192,8192,4096 ;;
+    esac
+    if [[ -n $cta ]]; then
+        (( cta >= bmin )) || fail "Below measured RS floor for DP=$gpu"
+    elif [[ $experiment == 08 ]]; then
+        widths=("$bmin")
+    elif [[ $gpu == 4 ]]; then
+        widths=(6 4 2)
+    fi
+    unset MCORE_FSDP_BWD_AG_PAUSE_CYCLES
+fi
+
 # Each entry contains mode, AG cycles, RS cycles, AG warps, and idle SMs.
 schedule=()
 case $experiment in
@@ -101,6 +140,20 @@ case $experiment in
         for w in 8 6 4; do
             schedule+=("warp:0:0:$w:0" "warp:$period:0:$w:0")
         done ;;
+    07|08)
+        schedule=(split:0:0:0:0)
+        if [[ $experiment == 08 ]]; then
+            pauses=${pauses:-$preset}
+            [[ $pauses =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || fail "Expected F_AG,B_AG,B_RS"
+            IFS=, read -r fa ba br <<< "$pauses"
+            for value in "$fa" "$ba" "$br"; do
+                [[ $value =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( value <= 4294967295 )) || fail "Invalid pause cycles"
+            done
+            # Keep the zero control and avoid duplicate single-axis cases.
+            if (( fa && (ba || br) )); then schedule+=("split:0:0:0:0:$fa"); fi
+            if (( ba && br )); then schedule+=("split:$ba:0:0:0:$fa"); fi
+            if (( fa || ba || br )); then schedule+=("split:$ba:$br:0:0:$fa"); fi
+        fi ;;
     *) fail "Unknown experiment" ;;
 esac
 unset Q27_TRITON_GEMM
@@ -119,11 +172,16 @@ if [[ $compare_clusters == true ]]; then
     schedule=(00-no-overlap:0:0:0:0 01-placeholder:0:0:0:2 independent:0:0:0:2)
 fi
 configure_qwen_case() {
-    local warps rs_warps idle fwd=$ctas bwd=$ctas
-    IFS=: read -r mode cycles rs warps idle <<< "$1"
+    local warps rs_warps idle forward_pause fwd=$ctas bwd=$ctas
+    IFS=: read -r mode cycles rs warps idle forward_pause <<< "$1"
     level=3
-    flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first --fsdp3-strong-sync
+    flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first
         --fsdp3-ag-pause-cycles "$cycles" --fsdp3-rs-pause-cycles "$rs")
+    if [[ $strong_sync == true ]]; then
+        flags+=(--fsdp3-strong-sync)
+    else
+        flags+=(--override ddp.fsdp3_strong_sync=false)
+    fi
     case $mode in
         00-no-overlap|01-placeholder|independent)
             flags+=(--override ddp.fsdp3_no_overlap=true --override "ddp.fsdp3_placeholder_sms=$idle")
@@ -143,6 +201,12 @@ configure_qwen_case() {
             if (( idle )); then mode+="-$idle"; fi ;;
         02-overlap|03-overlap-ag-pause)
             flags+=(--fsdp3-ag-rs-overlap); bwd=$((2 * ctas)) ;;
+        split)
+            flags+=(--fsdp3-ag-rs-overlap)
+            if (( fwd < fmin )); then fwd=$fmin; fi
+            bwd=$((2 * ctas))
+            export MCORE_FSDP_FWD_CTAS=$fwd MCORE_FSDP_FWD_AG_PAUSE_CYCLES=${forward_pause:-0}
+            mode="split-f${fwd}ag${forward_pause:-0}-b${ctas}x2" ;;
         rs-only) level=2; fwd=0 ;;
         ag-only) flags+=(--override ddp.fsdp_all_gather_only=true) ;;
         warp)
@@ -160,11 +224,17 @@ configure_qwen_case() {
     if [[ -n $gemm_margin ]]; then mode="te-margin-$gemm_margin-$mode"; fi
     if [[ $gemm_backend == triton ]]; then mode="triton-$mode"; fi
     label="$mode-ag$cycles-rs$rs"
-    report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
+    report="qwen35-27b-${layers}L-full-bf16-fsdp$level-persistent-$device-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
 }
 # v4-wait builds share a version string but differ in split CTA support.
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
+if [[ $dry_run == false && $experiment =~ ^0[78]$ ]]; then
+    comm="${MEGATRON_LM_DIR:-$root/../megatron-lm}/megatron/core/distributed/fsdp/src/megatron_fsdp/fsdp3_communication.py"
+    for key in MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES; do
+        grep -q "$key" "$comm" || fail "Set MEGATRON_LM_DIR to MCore supporting $key"
+    done
+fi
 build=build
 [[ $device != H800 ]] || build=build-sm_90
 sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
@@ -172,7 +242,7 @@ lib="${sdk}-qwen03/$build/lib/libnccl.so.2"
 if [[ ! -f $lib ]]; then lib="$sdk/$build/lib/libnccl.so.2"; fi
 export FSDP3_PERSISTENT_NCCL_LIB="${FSDP3_PERSISTENT_NCCL_LIB:-$lib}"
 if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
-      ( $experiment == 01 && ${widths[0]} == 6 ) ) ]]; then
+      ( $experiment =~ ^0[178]$ && ${widths[0]} == 6 ) ) ]]; then
     lib=$FSDP3_PERSISTENT_NCCL_LIB
     hint="Run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 from the repo root and check FSDP3_PERSISTENT_NCCL_LIB"
     [[ -r $lib ]] || fail "Cannot read $lib. $hint"
@@ -181,7 +251,7 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
     required=(ncclMultimemStartEx ncclMultimemPlanRecordFirst)
     if [[ $experiment == 06 ]]; then
         required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp)
-    elif [[ $experiment == 01 ]]; then
+    elif [[ ${widths[0]} == 6 ]]; then
         required=(ncclMultimemMaxSplitCtas "${required[@]}")
     fi
     for symbol in "${required[@]}"; do
@@ -190,15 +260,18 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
     echo "Qwen 03 NCCL: $lib"
 fi
 source "$(dirname "$0")/../script/profile_fsdp3.sh"
-default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b"
+default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$result_suite"
+if [[ $layers == 64 && -n ${RESULTS_ROOT:-} ]]; then
+    RESULTS_ROOT="${RESULTS_ROOT%/}/$result_suite"
+fi
 entries=("$(dirname "$0")"/run_"${platform}_${experiment}"_*.sh)
 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || fail "Expected one launcher for $platform $experiment"
 name=${entries[0]##*/}
 name=${name#run_${platform}_}
 qwen_result_path="$platform/${name%.sh}"
 sweep_suffix="-$experiment"
-if [[ $device == H800 ]]; then extra+=(--override model.kv_channels=128); fi
+if [[ $device == H800 ]]; then extra+=(--override model.kv_channels=256); fi
 for width in "${widths[@]}"; do
-    profile_fsdp3 "$device" "$gpu" "$width" --model 27b --num-layers 8 --full \
+    profile_fsdp3 "$device" "$gpu" "$width" --model 27b --num-layers "$layers" --full \
         --seq 4096 --mbs 1 --gbs "$((4 * gpu))" --precision bf16 ${extra[@]+"${extra[@]}"}
 done

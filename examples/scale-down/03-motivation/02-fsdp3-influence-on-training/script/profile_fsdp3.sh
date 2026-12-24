@@ -1,9 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Publish only the current run's node0 reports, logs and run configuration.
+# Publish node0 artifacts by rename. An empty report name selects train.log only.
 collect_fsdp3_results() {
     local dest=$1 stage label source report target file
+    local -a files
     shift
     if [[ -e $dest || -L $dest ]]; then
         echo "Refusing to overwrite $dest" >&2
@@ -15,12 +16,16 @@ collect_fsdp3_results() {
         label=$1 source=$2 report=$3
         shift 3
         target="$stage/$label/${source##*/}"
-        if [[ ! -s $source/$report.nsys-rep || ! -s $source/train.log ]]; then
+        if [[ ! -s $source/train.log || ( -n $report && ! -s $source/$report.nsys-rep ) ]]; then
             echo "Missing report or training log in $source" >&2
             return 1
         fi
         mkdir -p "$target" || return 1
-        for file in "$report.nsys-rep" train.log run_info.txt command.txt launch.json config.yaml nvlink.config; do
+        files=(train.log)
+        if [[ -n $report ]]; then
+            files+=("$report.nsys-rep" run_info.txt command.txt launch.json config.yaml nvlink.config)
+        fi
+        for file in "${files[@]}"; do
             if [[ -f $source/$file ]]; then
                 cp "$source/$file" "$target/" || return 1
             fi
@@ -150,11 +155,12 @@ profile_fsdp3() {
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
-    local compact="$out-simplify"
+    local compact="$out-simplify" logs="$out-log"
     if [[ -n ${qwen_result_path:-} ]]; then
         local parent="${out%/*}/$qwen_result_path" run="${out##*/}"
         out="$parent/$run"
         compact="${parent}_simplify/$run"
+        logs="${parent}_log/$run"
     fi
     local scope=${nsys_scope:-node0} capture_nodes=1
     if [[ $scope == all ]]; then
@@ -243,18 +249,31 @@ profile_fsdp3() {
         echo "Training log: $result/train.log"
         if (( rank < capture_nodes )); then echo "Nsys: $result/$report.nsys-rep"; fi
         "${command[@]}" || status=$?
+        # Keep a failed training's log too, even if the group stops at the barrier.
+        if [[ ${publish_each_case:-false} == true && $rank == 0 && $dry == false ]]; then
+            if [[ -s $result/train.log ]]; then
+                collect_fsdp3_results "$logs/$label" . "$result" "" || failed=1
+            fi
+        fi
         if [[ -n $sync ]]; then
             fsdp3_barrier "$sync/$index-after" "$rank" "$nodes" "$status" "$timeout" "$label" || return 1
         fi
         if (( status == 0 )); then
-            if (( rank == 0 )); then
+            if [[ ${publish_each_case:-false} == true && $rank == 0 ]]; then
+                if [[ $dry == true ]]; then
+                    echo "Planned download: $logs/$label"
+                    echo "Planned download: $compact/$label"
+                else
+                    collect_fsdp3_results "$compact/$label" . "$result" "$report" || failed=1
+                fi
+            elif (( rank == 0 )); then
                 artifacts+=("$label" "$result" "$report")
             fi
         else
             failed=1
         fi
     done
-    if [[ $rank == 0 && $legacy_output == false && $failed == 0 ]]; then
+    if [[ ${publish_each_case:-false} != true && $rank == 0 && $legacy_output == false && $failed == 0 ]]; then
         if [[ $dry == true ]]; then
             echo "Planned download: $compact"
         else
