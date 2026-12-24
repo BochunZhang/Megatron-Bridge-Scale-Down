@@ -15,7 +15,7 @@ case $platform in
     h800) device=H800 ;;
     *) fail "Expected gb200 or h800" ;;
 esac
-gpu= pauses= pause= cta= sms=1 legacy=false launch_comm_first=true
+gpu= pauses= pause= cta= sms= legacy=false launch_comm_first=true
 kv_channels=256 dry_run=false gemm_margin= gemm_backend=te
 compare_clusters=false
 extra=()
@@ -23,8 +23,12 @@ while (( $# )); do
     case $1 in
         --help|-h)
             if [[ $end_to_end == true ]]; then
-                echo "GB200 (DP8: 48 layers, DP16/32/64: 64 layers): --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
-                echo "00: --placeholder-sms N   00/01/02/04/07/08: --cta N"
+                if [[ $device == H800 ]]; then
+                    echo "H800 (DP4: 6 layers, DP8: 10 layers): --gpu 4|8 [--sync] [--dry-run] [--results-root DIR] [--nsys all]"
+                else
+                    echo "GB200 (DP8: 48 layers, DP16/32/64: 64 layers): --gpu 8|16|32|64 [--sync] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                fi
+                echo "00: baseline only by default, --sync adds the placeholder control [--placeholder-sms N]   00/01/02/04/07/08: --cta N"
                 echo "01/06: --pause N   03/05: --pause N,...   08: --pauses F_AG,B_AG,B_RS"
                 exit 0
             fi
@@ -45,7 +49,7 @@ while (( $# )); do
         --nnode|--nnodes) NNODES=$2 ;;
         --cta) cta=$2 ;;
         --kv-channels)
-            [[ $platform == h800 && $experiment == 07 && $2 =~ ^(128|256)$ ]] || fail "Expected H800 07 kv_channels 128 or 256"
+            [[ $end_to_end == false && $platform == h800 && $experiment == 07 && $2 =~ ^(128|256)$ ]] || fail "Expected H800 03 suite 07 kv_channels 128 or 256"
             kv_channels=$2 ;;
         --pause) pause=$2 ;;
         --pauses) [[ $experiment == 08 ]] || fail "--pauses requires 08"; pauses=$2 ;;
@@ -62,10 +66,20 @@ while (( $# )); do
     esac
     shift 2
 done
+if [[ -n $sms && $strong_sync == false ]]; then
+    fail "--placeholder-sms requires --sync for layer synchronization"
+fi
+sms=${sms:-1}
 [[ $sms =~ ^[1-9][0-9]*$ ]] || fail "Expected positive --placeholder-sms"
 if [[ $end_to_end == true ]]; then
-    [[ $gpu =~ ^(8|16|32|64)$ ]] || fail "Expected --gpu 8/16/32/64"
-    if [[ $gpu == 8 ]]; then layers=48; else layers=64; fi
+    case $device/$gpu in
+        H800/4) layers=6 kv_channels=128 ;;
+        H800/8) layers=10 kv_channels=128 ;;
+        GB200/8) layers=48 ;;
+        GB200/16|GB200/32|GB200/64) layers=64 ;;
+        *) fail "Expected H800 --gpu 4/8 or GB200 --gpu 8/16/32/64" ;;
+    esac
+    [[ $gemm_backend == te && -z $gemm_margin && $compare_clusters == false ]] || fail "GEMM controls require the 03 suite"
     if [[ $strong_sync == true ]]; then result_suite+=-sync; fi
 fi
 case $device/$gpu in
@@ -110,10 +124,15 @@ elif [[ $experiment == 01 ]]; then
     widths=("${widths[0]}")
 fi
 
-if [[ $platform == h800 && $experiment == 07 ]]; then
+if [[ $platform == h800 && ( $experiment == 07 || ( $end_to_end == true && $experiment == 08 ) ) ]]; then
     # Keep forward AG at or above the H800 AG-only sweep floor.
     fmin=$((8 / gpu))
-    (( widths[0] <= 2 * fmin )) || fail "Unsupported H800 07 CTA count for DP=$gpu"
+    (( widths[0] <= 2 * fmin )) || fail "Unsupported H800 $experiment CTA count for DP=$gpu"
+    if [[ $experiment == 08 ]]; then
+        # Start from the fastest zero-pause split in the 03 H800 run.
+        widths=("${cta:-$fmin}")
+        if [[ $gpu == 4 ]]; then preset=512,1024,512; else preset=3584,3072,1024; fi
+    fi
     unset MCORE_FSDP_BWD_AG_PAUSE_CYCLES
 elif [[ $experiment == 07 || $experiment == 08 ]]; then
     [[ $platform == gb200 ]] || fail "08 requires GB200"
@@ -138,7 +157,13 @@ fi
 # Each entry contains mode, AG cycles, RS cycles, AG warps, and idle SMs.
 schedule=()
 case $experiment in
-    00) schedule=(00-no-overlap:0:0:0:0 "01-placeholder:0:0:0:$sms") ;;
+    00)
+        schedule=(00-no-overlap:0:0:0:0)
+        if [[ $strong_sync == true ]]; then
+            schedule+=("01-placeholder:0:0:0:$sms")
+        else
+            echo "Running baseline only. Use --sync for the matched baseline and SM placeholder control."
+        fi ;;
     01) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 "03-overlap-ag-pause:$period:0:0:0") ;;
     02) schedule=(rs-only:0:0:0:0) ;;
     04) schedule=(ag-only:0:0:0:0) ;;

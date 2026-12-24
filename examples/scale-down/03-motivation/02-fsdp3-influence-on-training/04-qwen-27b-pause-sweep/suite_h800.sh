@@ -7,6 +7,8 @@ shift 2
 fail() { echo "$*" >&2; exit 2; }
 [[ $platform == h800 ]] || fail "H800 only"
 gpu= pause= phase= warp= legacy=false strong_sync=true launch_comm_first=true
+publish_each_case=true
+unset MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES Q27_TRITON_GEMM
 extra=(--override model.kv_channels=128)
 while (( $# )); do
     case $1 in
@@ -106,6 +108,9 @@ configure_qwen_case() {
     esac
     flags+=(--fsdp "$level" --fsdp3-ag-pause-cycles "$cycles" --fsdp3-rs-pause-cycles "$rs")
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
+    # TE has one GEMM target for both directions. BWD is the peak for every layout here.
+    export NVTE_EXT_MARGIN_SM=$bwd
+    echo "TE GEMM NVTE_EXT_MARGIN_SM=$NVTE_EXT_MARGIN_SM"
     report="qwen35-27b-8L-full-bf16-fsdp$level-persistent-H800-gpu$dp-cta$ctas-$experiment-$label-seq4096-mbs1-gbs$((4*dp))-node$rank$stamp"
     echo "DP=$dp CTA=$ctas $label margin=$fwd/$bwd"
 }

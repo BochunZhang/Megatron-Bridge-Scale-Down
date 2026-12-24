@@ -96,6 +96,12 @@ if [[ $2 == profile-qwen ]]; then
         cta=${spec#*:}
         args=(--gpu "$dp" --results-root "$out")
         case $mode in
+            e2e|e2e-sync)
+                [[ $cta =~ ^0[0-8]$ ]] || exit 2
+                if [[ $mode == e2e-sync ]]; then args+=(--sync); fi
+                entries=("$base"/../05-qwen-27b-end-to-end/run_h800_"${cta}"_*.sh)
+                [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
+                entry="../05-qwen-27b-end-to-end/${entries[0]##*/}" ;;
             sweep)
                 [[ $cta =~ ^0[1356]$ ]] || exit 2
                 entries=("$base"/../04-qwen-27b-pause-sweep/run_h800_"${cta}"_*.sh)
@@ -137,7 +143,8 @@ if [[ $2 == profile-qwen ]]; then
         (( rc == 0 )) || exit "$rc"
     done
     shopt -s nullglob
-    nodes=("$out"/*-simplify/*/node0 "$out"/h800/*_simplify/*/*/node0)
+    nodes=("$out"/*-simplify/*/node0 "$out"/h800/*_simplify/*/*/node0
+        "$out"/05-qwen-27b-end-to-end*/h800/*_simplify/*/*/node0)
     shopt -u nullglob
     (( ${#nodes[@]} > 0 )) || exit 1
     reports=()

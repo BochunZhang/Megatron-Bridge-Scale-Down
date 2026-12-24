@@ -464,7 +464,7 @@ def test_end_to_end_baseline_and_split(tmp_path: Path, gpu: int, widths: list[in
         workers = [line.split() for line in output.splitlines() if f"model.num_layers={layers}" in line]
         assert f"qwen35-27b-{layers}L-" in output
         baseline = name.startswith("00")
-        cases = [0, 1] if baseline else widths
+        cases = ([0, 1] if sync else [0]) if baseline else widths
         assert len(workers) == len(cases)
         parent = tmp_path / (suite + ("-sync" if sync else "")) / "gb200"
         for suffix in ("log", "simplify"):
@@ -491,3 +491,90 @@ def test_end_to_end_baseline_and_split(tmp_path: Path, gpu: int, widths: list[in
                     "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
                     "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
                 } <= set(worker)
+
+
+def test_end_to_end_placeholder_requires_sync(tmp_path: Path) -> None:
+    """Reject explicit SM reservations before launching even the baseline."""
+    entry = "../05-qwen-27b-end-to-end/run_gb200_00_fsdp_no_overlap_baseline.sh"
+    args = ("--dry-run", "--placeholder-sms", "2")
+    result = subprocess.run(
+        ["bash", str(CASES / entry), "--gpu", "8", *args], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 2
+    assert "--placeholder-sms requires --sync" in result.stderr
+    output = _run(tmp_path, 8, *args, "--sync", entry=entry)
+    assert "ddp.fsdp3_placeholder_sms=2" in output
+    assert output.count("ddp.fsdp3_strong_sync=true") == 2
+
+
+@pytest.mark.parametrize("gpu,counts", [(4, (5, 5, 9, 8)), (8, (5, 5, 11, 12))])
+def test_h800_pause_margin(tmp_path: Path, gpu: int, counts: tuple[int, ...]) -> None:
+    """Check all 60 workers including isolated forward and backward AG pacing."""
+    directory = CASES.parent / "04-qwen-27b-pause-sweep"
+    for group, count in zip(("01", "03", "05", "06"), counts):
+        entry = next(directory.glob(f"run_h800_{group}_*.sh"))
+        output = _run(tmp_path, gpu, "--dry-run", entry=str(entry))
+        workers = [line.split() for line in output.splitlines() if "model.num_layers=" in line]
+        assert len(workers) == count
+        fwd = 16 // gpu if group == "01" else int(group != "03")
+        bwd = 2 * fwd if group == "01" else 1
+        for worker in workers:
+            assert {
+                "model.num_layers=8",
+                "model.kv_channels=128",
+                "model.cuda_graph_impl=full_iteration",
+                "ddp.fsdp3_launch_comm_first=true",
+                "ddp.fsdp3_strong_sync=true",
+                f"NVTE_FWD_LAYERNORM_SM_MARGIN={fwd}",
+                f"NVTE_BWD_LAYERNORM_SM_MARGIN={bwd}",
+                f"NVTE_EXT_MARGIN_SM={bwd}",
+            } <= set(worker)
+            if group == "05":
+                forward, backward = re.search(r"ag-only-fwd(\d+)-bwd(\d+)", " ".join(worker)).groups()
+                assert "0" in (forward, backward)
+                assert f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={forward}" in worker
+                assert f"MCORE_FSDP_BWD_AG_PAUSE_CYCLES={backward}" in worker
+
+
+@pytest.mark.parametrize("gpu,layers,widths", [(4, 6, [4, 2, 1]), (8, 10, [2, 1])])
+@pytest.mark.parametrize("sync", [False, True])
+def test_h800_end_to_end(tmp_path: Path, gpu: int, layers: int, widths: list[int], sync: bool) -> None:
+    """Match both sync modes at the worker boundary and isolate the placeholder."""
+    suite = "05-qwen-27b-end-to-end"
+    args = ["--dry-run", "--sync"] if sync else ["--dry-run"]
+    floor = 8 // gpu
+    margins = {
+        "00": [(0, 0), (1, 1)] if sync else [(0, 0)],
+        "01": [(widths[0], widths[0])] + [(widths[0], 2 * widths[0])] * 2,
+        "02": [(0, c) for c in widths],
+        "03": [(0, 1)] * 6,
+        "04": [(c, c) for c in widths],
+        "05": [(1, 1)] * 6,
+        "06": [(1, 1)] * 6,
+        "07": [(max(floor, c), 2 * c) for c in widths],
+        "08": [(floor, 2 * floor)] * 4,
+    }
+    for group, pairs in margins.items():
+        entry = next((CASES.parent / suite).glob(f"run_h800_{group}_*.sh"))
+        output = _run(tmp_path, gpu, *args, entry=str(entry))
+        workers = [line.split() for line in output.splitlines() if "model.num_layers=" in line]
+        assert len(workers) == len(pairs)
+        parent = tmp_path / (suite + ("-sync" if sync else "")) / "h800"
+        assert output.count(f"Planned download: {parent}/") == 2 * len(pairs)
+        for worker, (fwd, bwd) in zip(workers, pairs):
+            assert {
+                f"model.num_layers={layers}",
+                "model.kv_channels=128",
+                "model.cuda_graph_impl=full_iteration",
+                "ddp.fsdp3_persistent_kernel_rs_ag=true",
+                "ddp.fsdp3_launch_comm_first=true",
+                f"ddp.fsdp3_strong_sync={str(sync).lower()}",
+                f"NVTE_FWD_LAYERNORM_SM_MARGIN={fwd}",
+                f"NVTE_BWD_LAYERNORM_SM_MARGIN={bwd}",
+                f"NVTE_EXT_MARGIN_SM={max(fwd, bwd)}",
+            } <= set(worker)
+            if group == "00":
+                assert f"ddp.fsdp3_placeholder_sms={fwd}" in worker
+            if group in ("07", "08"):
+                assert f"MCORE_FSDP_FWD_CTAS={fwd}" in worker
+                assert f"NCCL_SYM_CTAS={bwd // 2}" in worker
