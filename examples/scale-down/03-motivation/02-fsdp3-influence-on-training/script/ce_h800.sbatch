@@ -91,7 +91,9 @@ if [[ $2 == profile-qwen ]]; then
     [[ $dp == 4 || $dp == 8 ]] && (( $# > 0 )) || exit 2
     base=examples/scale-down/03-motivation/02-fsdp3-influence-on-training/02-qwen-27b
     unset FSDP3_CE_AG FSDP3_SERIAL_ONLY NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
+    spec_index=0
     for spec in "$@"; do
+        spec_index=$((spec_index + 1))
         mode=${spec%%:*}
         cta=${spec#*:}
         args=(--gpu "$dp" --results-root "$out")
@@ -103,6 +105,15 @@ if [[ $2 == profile-qwen ]]; then
                 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
                 entry="../05-qwen-27b-end-to-end/${entries[0]##*/}" ;;
             sweep)
+                # A short ordered list allows interleaving candidates with zero controls.
+                if [[ $cta == *:* ]]; then
+                    [[ $cta =~ ^(01|03|05:(fwd|bwd)|06:(4|6|8)):[0-9]+(,[0-9]+)*$ ]] || exit 2
+                    args+=(--pause "${cta##*:}")
+                    selection=${cta%:*}
+                    cta=${cta%%:*}
+                    if [[ $cta == 05 ]]; then args+=(--phase "${selection#*:}"); fi
+                    if [[ $cta == 06 ]]; then args+=(--ag-warps "${selection#*:}"); fi
+                fi
                 [[ $cta =~ ^0[1356]$ ]] || exit 2
                 entries=("$base"/../04-qwen-27b-pause-sweep/run_h800_"${cta}"_*.sh)
                 [[ ${#entries[@]} == 1 && -f ${entries[0]} ]] || exit 2
@@ -135,7 +146,11 @@ if [[ $2 == profile-qwen ]]; then
             *) exit 2 ;;
         esac
         echo "DP=$dp spec=$spec" | tee -a "$out/settings.txt"
-        check_reuse "$mode-$cta"
+        if [[ $mode == sweep ]]; then
+            check_reuse "$mode-$cta-$spec_index"
+        else
+            check_reuse "$mode-$cta"
+        fi
         rc=0
         bash "$base/$entry" "${args[@]}" || rc=$?
         sha256sum -c "$job/extensions.sha256"
