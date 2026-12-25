@@ -98,6 +98,10 @@ if [[ $2 == profile-qwen ]]; then
         cta=${spec#*:}
         args=(--gpu "$dp" --results-root "$out")
         case $mode in
+            matched)
+                [[ $dp == 8 && $spec == matched && $# == 1 ]] || exit 2
+                entry=run_h800.sh
+                args=(--matched "${args[@]}") ;;
             e2e|e2e-sync)
                 [[ $cta =~ ^0[0-8]$ ]] || exit 2
                 if [[ $mode == e2e-sync ]]; then args+=(--sync); fi
@@ -162,6 +166,10 @@ if [[ $2 == profile-qwen ]]; then
         "$out"/05-qwen-27b-end-to-end*/h800/*_simplify/*/*/node0)
     shopt -u nullglob
     (( ${#nodes[@]} > 0 )) || exit 1
+    if [[ $mode == matched ]]; then
+        planned=$(wc -l < "$out"/dp8-matched-*/plan.txt)
+        [[ ${#nodes[@]} == "$planned" ]] || exit 1
+    fi
     reports=()
     for node in "${nodes[@]}"; do
         reports+=("$node"/*.nsys-rep)

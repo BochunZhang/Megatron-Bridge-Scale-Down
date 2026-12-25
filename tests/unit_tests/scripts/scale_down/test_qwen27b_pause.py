@@ -52,6 +52,9 @@ echo training
     (root / "mock.so").touch()
     nodes = max(1, gpu // local_gpus)
     command = ["bash", str(CASES / entry)]
+    if args[:1] == ("--matched",):
+        command.append(args[0])
+        args = args[1:]
     if args and args[0].isdigit():
         env["RESULTS_ROOT"] = str(root)
     else:
@@ -59,6 +62,48 @@ echo training
     result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout + result.stderr
+
+
+def test_h800_matched_sweep(tmp_path: Path) -> None:
+    """Keep the two budget controls and verify actual 02 worker commands and per-case packages."""
+    output = _run(tmp_path, 8, "--matched", entry="run_h800.sh")
+    assert output.count("Matched ") == 21
+    run = tmp_path / "dp8-matched-261220-123456"
+    plan = (run / "plan.txt").read_text().splitlines()
+    assert len((run / "devices.csv").read_text().splitlines()) == 8
+    assert plan[:4] == ["serial:2:2:0", "overlap:1:2:0", "serial:2:4:0", "overlap:2:4:0"]
+    assert plan[-1] == "serial:1:1:0"
+    assert len(set(plan)) == len(plan) == 21
+    assert [s.split(":")[1] for s in plan[4:-1]] == ["1", "2"] * 8
+    assert {"overlap:1:2:6144", "overlap:2:4:11776", "overlap:2:4:14336"} <= set(plan)
+    for spec in plan:
+        mode, width, margin, pause = spec.split(":")
+        overlap = mode == "overlap"
+        fwd = "2" if overlap else width
+        if overlap:
+            assert int(margin) == 2 * int(width)
+        label = f"{mode}-f{fwd}-b{width}-m{margin}-ag{pause}-rs0"
+        node = tmp_path / f"{run.name}-simplify" / label / "node0"
+        command = (node / "command.txt").read_text()
+        assert len(list(node.glob("*.nsys-rep"))) == 1
+        assert ("ddp.fsdp3_ag_rs_overlap=true" in command) == overlap
+        assert ("MCORE_FSDP_FWD_CTAS=2" in command) == overlap
+        assert ("MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0" in command) == overlap
+        assert {
+            f"NCCL_SYM_CTAS={width}",
+            f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={pause}",
+            "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
+            f"NVTE_FWD_LAYERNORM_SM_MARGIN={fwd}",
+            f"NVTE_BWD_LAYERNORM_SM_MARGIN={margin}",
+            f"NVTE_EXT_MARGIN_SM={margin}",
+            "ddp.fsdp3_strong_sync=true",
+            "ddp.fsdp3_launch_comm_first=true",
+            "ddp.fsdp3_persistent_kernel_rs_ag=true",
+            "model.cuda_graph_impl=full_iteration",
+            "model.num_layers=8",
+            "model.kv_channels=128",
+            "train.global_batch_size=32",
+        } <= set(command.split())
 
 
 @pytest.mark.parametrize("gpu,center", [(4, 3072), (8, 3072), (16, 3072), (32, 7168), (64, 16384)])

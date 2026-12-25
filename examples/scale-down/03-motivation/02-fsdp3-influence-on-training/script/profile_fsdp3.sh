@@ -154,6 +154,7 @@ profile_fsdp3() {
         fi
     fi
     local out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-cta$ctas${sweep_suffix:-}$stamp"
+    if [[ ${sweep_suffix:-} == -matched ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-matched$stamp"; fi
     if [[ ${sweep_suffix:-} == -ddp ]]; then out="${RESULTS_ROOT:-$root/$default_results_dir}/dp$dp-ddp$stamp"; fi
     local compact="$out-simplify" logs="$out-log"
     if [[ -n ${qwen_result_path:-} ]]; then
@@ -272,6 +273,7 @@ profile_fsdp3() {
         else
             failed=1
         fi
+        if [[ ${sweep_suffix:-} == -matched && $failed == 1 ]]; then return 1; fi
     done
     if [[ ${publish_each_case:-false} != true && $rank == 0 && $legacy_output == false && $failed == 0 ]]; then
         if [[ $dry == true ]]; then

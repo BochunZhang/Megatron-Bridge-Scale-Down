@@ -8,7 +8,10 @@ shift
 dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 device_tag=$(echo "$device" | tr '[:upper:]' '[:lower:]')
 sweep_suffix=
-if [[ ${1:-} == --pause-sweep ]]; then
+if [[ ${1:-} == --matched ]]; then
+    sweep_suffix=-matched
+    shift
+elif [[ ${1:-} == --pause-sweep ]]; then
     sweep_suffix=-pause
     shift
 elif [[ ${1:-} == --ddp ]]; then
@@ -20,6 +23,9 @@ elif [[ ${1:-} == --no-overlap ]]; then
 fi
 default_results_dir="results/scale-down/03-motivation/02-fsdp3-influence-on-training/$device_tag"
 usage() {
+    if [[ $device == H800 && -z $sweep_suffix ]]; then
+        echo "  run_h800.sh --matched --gpu 8 [--results-root DIR] [--dry-run]   Serial and split CTA sweep"
+    fi
     echo "  --nsys all                 Profile every node (default: node0 only). simplify always contains node0 only"
     if [[ $sweep_suffix == -ddp ]]; then
         echo "Usage: bash run_${device_tag}_ddp.sh --gpu N [--nnode N] [--results-root DIR] [--dry-run]"
@@ -65,6 +71,12 @@ if [[ $sweep_suffix != -ddp && ${1:-} =~ ^[0-9]+$ && ${2:-} =~ ^[0-9]+$ ]]; then
     shift 2
 fi
 while (( $# )); do
+    if [[ $sweep_suffix == -matched ]]; then
+        case $1 in
+            --gpu|--gpus|--nnode|--nnodes|--results-root|--dry-run) ;;
+            *) fail "Matched sweep accepts only --gpu 8, --nnode 1, --results-root and --dry-run" ;;
+        esac
+    fi
     if [[ $sweep_suffix == -no-overlap ]]; then
         case $1 in
             --compare) selected=compare; shift; continue ;;
@@ -115,7 +127,10 @@ case "$gpu/$cta" in
 esac
 
 # Reuse the AG period across cases 3-5 and both periods across cases 4-5.
-if [[ $sweep_suffix == -ddp ]]; then
+if [[ $sweep_suffix == -matched ]]; then
+    [[ $device == H800 && $gpu == 8 && ${NNODES:-1} == 1 ]] || fail "Matched sweep requires one 8-GPU H800 node"
+    source "$dir/../02-qwen-27b/matched_h800.sh"
+elif [[ $sweep_suffix == -ddp ]]; then
     schedule=(ddp)
 elif [[ $sweep_suffix == -no-overlap ]]; then
     schedule=(no-overlap)

@@ -12,7 +12,23 @@ H20 每节点用 4 卡时，如果有 8 卡可见，脚本按 `CUDA_VISIBLE_DEVI
 
 `--cta` 为每方向 CTA 数，默认 1。串行共用一组 CTA，并行分两组。每个节点启动一次脚本。加 `--dry-run` 可预览每项命令和日志路径，仍需 nvidia-smi。加 `--help` 查看参数。
 
-GB200、H20 和 H800 的 FSDP3 测试清除前向 margin（`NVTE_FWD_LAYERNORM_SM_MARGIN`），仅按通信模式设置 RMSNorm 反向 margin（`NVTE_BWD_LAYERNORM_SM_MARGIN`）。no-overlap 清除反向 margin，串行预留 `--cta` 个 SM，并行预留 `2 × --cta` 个 SM。pause 不改变预留数量。可在各 case 的 `command.txt` 中核对。
+除 H800 的 `--matched` 外，GB200、H20 和 H800 的 FSDP3 测试清除前向 margin（`NVTE_FWD_LAYERNORM_SM_MARGIN`），仅按通信模式设置 RMSNorm 反向 margin（`NVTE_BWD_LAYERNORM_SM_MARGIN`）。no-overlap 清除反向 margin，串行预留 `--cta` 个 SM，并行预留 `2 × --cta` 个 SM。pause 不改变预留数量。可在各 case 的 `command.txt` 中核对。
+
+### H800 单节点 8 卡同设备对照
+
+运行 `bash run_h800.sh --matched --gpu 8 --dry-run` 预览。Slurm 使用 `ce_h800.sbatch` 的 `build-qwen` 和 `profile-qwen 8 matched`，两阶段使用同一独立检出。MCore 需支持独立前向 CTA 和 pause（已核对 b5c7b6db8）。同一个 GPU 作业依次运行 [21 例](matched_h800.sh)，每例检查 GPU UUID 列表，按计划顺序保存日志和 Nsys。重试整组，保留失败批次。
+
+固定 8 层全注意力、kv_channels 128、BF16、序列 4096、MBS 1、GBS 32、full_iteration CUDA Graph、comm-first 和逐层 strong sync。图内通信先记录启动事件，计算流等待该事件。串行指 AG 与 RS 复用 CTA，两者仍可与计算重叠。前向 AG 和 RS 均不限速，只有反向混合批次的 AG 扫描 SM cycles。
+
+| 反向方式 | 前向 AG CTA | RMSNorm 前向 / 反向 margin | TE GEMM margin | 反向 AG pause |
+|---|---:|---:|---:|---|
+| 串行 2 CTA | 2 | 2 / 2 | 2 | 0 |
+| 并行 1+1 | 2 | 2 / 2 | 2 | 0、3072、4096、5120、5632、6144、6656、7168、8192 |
+| 串行 2 CTA，额外预留 2 SM | 2 | 2 / 4 | 4 | 0 |
+| 并行 2+2 | 2 | 2 / 4 | 4 | 0、6144、8960、10240、11264、11776、12288、13312、14336 |
+| 串行 1 CTA，独立参考 | 1 | 1 / 1 | 1 | 0 |
+
+按相同 margin 配对。1+1 与串行 2 的峰值通信 CTA 相同，每路宽度不同。2+2 与串行 2 的每路宽度相同。串行 1 的前向宽度也改变，需单列。核对每例 10 步 loss、跳步、NaN、实际 grid 和图回放，按各卡每个微批次反向第 2–7 层统计通信、计算跨度、层周期及 NVLink 分向带宽。整步采用第 5、6、7、10 步中位数。每档只跑一次，层窗口不当作独立训练重复。
 
 单节点按可见 GPU 数选择一条执行。
 
