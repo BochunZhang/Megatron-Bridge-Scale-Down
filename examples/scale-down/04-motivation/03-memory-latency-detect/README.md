@@ -59,6 +59,10 @@ bash "$d/run_gb200_memory_latency_gemm_more_wave_with_margin.sh" --gpu 4 --pause
 
 所有工作负载以整轮 CUDA Graph 捕获。计算、Multimem 和占位均在 150 SM 分区的流上捕获。并跑时 `bind_multimem_plan(..., launch_first=True)` 和 `compute.wait_event(started)` 先等通信 cluster 就绪，最后一个计算之后再等通信完成。当前实验没有 FSDP3 训练层边界，训练的 `fsdp3_strong_sync` 开关不适用。不会降级到 eager。探针在工作图外，四个 warp 均完成第一批后才允许回放，计算流在图和末尾时间戳完成后通知探针退出。
 
+**计算逐次完成。** 所有 GEMM 和 RMSNorm 入口都在每对相邻计算之间插入独立的 `torch.cuda.Event(external=True)`。图中顺序为 `计算 i → record → wait → 计算 i+1`。默认 10 次计算有 9 个边界。事件仅操作计算流，不等待通信或探针结束。预热和 `--probe-off` 对照沿用相同顺序。仅有一个计算或纯通信时不加边界。
+
+新结果的 rank JSON 和 CSV 标记 `compute_sync=external_event`。分析器要求每次计算的开始时间不早于前一次的结束时间，发现交叠会报告回放、位置和纳秒数并停止分析。时间线交叠本身不能证明硬件指令同时执行。旧数据缺少此标记时记为 `legacy`，不与新数据混合分析。`latency-kernels.csv` 的 `gap_before_ns` 是前一次结束到本次开始的间隔，首个位置留空。`span_per_call_us` 包含间隔，`compute_us` 和探针的计算窗口排除间隔。
+
 ## 对比两种 RMSNorm 的 RS 干扰
 
 原入口按 24 个 Q head 分别归一化，行宽 256。新增 [rmsnorm_hidden](rmsnorm_hidden.py) 对每个 token 的完整 5120 维隐状态做归一化，形状依据 [Qwen3.5-27B 配置](../../../../src/megatron/bridge/recipes/qwen/gb200/qwen35.py#L493)。两者都用 TE BF16 `rmsnorm_fwd`、`eps=1e-6`、zero-centered gamma 和每次独立的输入输出。单份输入分别为 48 MiB 和 40 MiB。行宽、行数和总访存量同时变化，不能把二者的差异全部归因于行宽。

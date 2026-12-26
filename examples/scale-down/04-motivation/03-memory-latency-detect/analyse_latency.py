@@ -12,6 +12,7 @@ import sqlite3
 import sys
 from collections import defaultdict
 from contextlib import closing
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 
@@ -159,7 +160,9 @@ def _summary(rows):
         groups[row["rank"], row["mode"], row["pause"]].append(row)
     summary = {}
     for key, runs in groups.items():
-        record = {f: runs[0][f] for f in ("rank", "variant", "mode", "pause", "compute_kernel", "grid")}
+        record = {
+            f: runs[0][f] for f in ("rank", "variant", "mode", "pause", "compute_sync", "compute_kernel", "grid")
+        }
         for field in (*_STATS, "compute_us", "span_per_call_us", "comm_us"):
             record[field] = median(r[field] for r in runs) if runs[0][field] is not None else None
         record.update(
@@ -208,6 +211,10 @@ def analyse(path: Path) -> None:
         cfgs[cfg["rank"]] = cfg
         records.update(read_index(out, cfg))
 
+    sync_modes = {cfg.get("compute_sync", "legacy") for cfg in cfgs.values()}
+    if sync_modes not in ({"legacy"}, {"external_event"}):
+        raise ValueError(f"Unknown or inconsistent compute synchronization: {sync_modes}")
+    compute_sync = sync_modes.pop()
     replays, windows = {}, defaultdict(list)
     contexts, geometry = {}, {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -229,6 +236,11 @@ def analyse(path: Path) -> None:
             if any(n["deviceId"] != device for n in nodes):
                 raise ValueError("Graph device does not match rank UUID")
             ops, bg, spans, stamps, ids = _intervals(nodes, cfg, mode)
+            if compute_sync == "external_event":
+                for i, (prev, current) in enumerate(pairwise(ops), 1):
+                    overlap = prev["end"] - current["start"]
+                    if overlap > 0:
+                        raise ValueError(f"Replay {key}: compute kernels {i} and {i + 1} overlap by {overlap} ns")
             if contexts.setdefault(rank, ids) != ids:
                 raise ValueError(f"Green Context changed for {key}")
             if ops:
@@ -245,7 +257,9 @@ def analyse(path: Path) -> None:
         for key, (ops, bg, spans, stamps) in replays.items():
             rank, mode, pause, repeat = key
             cfg, item = cfgs[rank], records[key]
-            label = dict(rank=rank, variant=cfg["variant"], mode=mode, pause=pause, repeat=repeat)
+            label = dict(
+                rank=rank, variant=cfg["variant"], mode=mode, pause=pause, repeat=repeat, compute_sync=compute_sync
+            )
             metric_ops = ops or [dict(start=spans[0][0], end=spans[-1][1])]
             rows = base._metrics(metrics.pop(key, []), metric_ops, 1e9 / cfg["metric_hz"])
             if writer is None:
@@ -274,7 +288,15 @@ def analyse(path: Path) -> None:
                 cycles = [np.concatenate(parts) for parts in zip(*per_warp, strict=True)]
             for i, ((lo, hi), values) in enumerate(zip(spans, cycles, strict=True)):
                 kernels.append(
-                    dict(**label, index=i, start_ns=lo, end_ns=hi, duration_us=(hi - lo) / 1000, **_stats(values))
+                    dict(
+                        **label,
+                        index=i,
+                        start_ns=lo,
+                        end_ns=hi,
+                        duration_us=(hi - lo) / 1000,
+                        gap_before_ns=lo - spans[i - 1][1] if i else None,
+                        **_stats(values),
+                    )
                 )
             groups.append(
                 dict(

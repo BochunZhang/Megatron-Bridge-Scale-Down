@@ -178,6 +178,7 @@ launch() {
     echo "GB200 $variant DP=$gpu nodes=$nodes GPU/node=$per_node 1800 MHz CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"
     echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin groups=$groups kernels=$kernels full=$size MiB"
     echo "Green Context probe=2 SM, work=150 SM, recording=$probe, capacity=$capacity per warp"
+    echo "compute_sync=external_event, compute boundaries per graph=$((kernels - 1))"
     case $variant in
         rmsnorm) echo "Q RMSNorm 98304x256, target=$((152 - margin)) SM" ;;
         rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((152 - margin)) SM" ;;
@@ -254,6 +255,7 @@ launch() {
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
         echo "NVTE_BWD_LAYERNORM_SM_MARGIN=$margin PROBE_SMS=2 WORK_SMS=150"
+        echo "compute_sync=external_event"
         "$nvcc_bin" --version
         sha256sum "$dir"/probe.cu "$out"/*.so "$green"/green_context.{cc,py} "$ref"/{benchmark,analyse}.py
         git -C "$root" rev-parse HEAD

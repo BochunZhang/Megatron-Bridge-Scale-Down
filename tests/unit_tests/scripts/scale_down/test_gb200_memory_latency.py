@@ -1,6 +1,7 @@
 """Host-only checks for the GB200 Edro recorder, launch matrix and trace join."""
 
 import csv
+import importlib.util
 import json
 import os
 import shlex
@@ -56,6 +57,7 @@ def test_schedule(variant, margin):
     assert f"GEMM margin={margin} RMSNorm margin=6" in result.stdout
     assert "probe=2 SM, work=150 SM, recording=on" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
+    assert "compute_sync=external_event, compute boundaries per graph=9" in result.stdout
     assert "--probe-capacity 1048576" in result.stdout
     assert "AG only + overlap (0,512)" in result.stdout
     assert "03-memory-latency-detect" in result.stdout
@@ -76,6 +78,73 @@ def test_dp32_default_pause_sweep(variant):
     rs = command[command.index("--rs-pause") + 1]
     assert list(map(int, ag.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
     assert list(map(int, rs.split(","))) == [*range(0, 2049, 256), 3072, 3584, 4096, 4608]
+
+
+@pytest.mark.parametrize("mode", ["solo", "placeholder", "ag", "rs"])
+def test_compute_completion_inside_graph(modules, monkeypatch, mode):
+    torch = MagicMock()
+    monkeypatch.setenv("MEGATRON_LM_DIR", "unused")
+    for name in (
+        "torch.distributed",
+        "transformer_engine",
+        "transformer_engine.pytorch",
+        "transformer_engine.pytorch.cpp_extensions.gemm",
+        "transformer_engine_torch",
+        "ce_multicast",
+        "multimem",
+        "sm_placeholder",
+        "green_context",
+    ):
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    ref = importlib.util.spec_from_file_location(
+        "benchmark", SUITE.parent / "02-comm-influence-on-kernels/benchmark.py"
+    )
+    base = importlib.util.module_from_spec(ref)
+    monkeypatch.setitem(sys.modules, "benchmark", base)
+    ref.loader.exec_module(base)
+    spec = importlib.util.spec_from_file_location("latency_worker", SUITE / "measure.py")
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    trace = []
+    compute, background, placeholder = MagicMock(), MagicMock(), MagicMock()
+    ready = background.record_event.return_value
+    events = [MagicMock(), MagicMock()]
+    torch.cuda.Event.side_effect = events
+    for i, event in enumerate(events):
+        event.record.side_effect = lambda stream, i=i: trace.append(("record", i, stream))
+    compute.wait_event.side_effect = lambda event: trace.append(("wait", event))
+    placeholder.start.side_effect = lambda: trace.append("start")
+    placeholder.stop.side_effect = lambda: trace.append("stop")
+    base.MultimemGraphBatch.return_value.wait.side_effect = lambda ticket, stream: trace.append("join")
+    calls = [lambda i=i: trace.append(i) for i in range(3)]
+    assert worker._serial_calls([], compute) == []
+    assert worker._serial_calls(calls[:1], compute) == calls[:1]
+    steps = worker._serial_calls(calls, compute)
+    torch.cuda.Event.assert_called_with(external=True)
+    assert torch.cuda.Event.call_count == 2
+    base._capture(
+        calls=steps,
+        mode=mode,
+        pause=0,
+        ctas=1,
+        placeholder=placeholder,
+        lib=MagicMock(),
+        entry_bytes=32,
+        group=MagicMock(),
+        comm=1,
+        tasks={"ag": 1, "rs": 2},
+        compute=compute,
+        background=background,
+    )
+    expected = [0, ("record", 0, compute), ("wait", events[0]), 1, ("record", 1, compute), ("wait", events[1]), 2]
+    if mode in ("ag", "rs"):
+        expected = [("wait", ready), *expected, "join"]
+    elif mode == "placeholder":
+        expected = ["start", *expected, "stop"]
+    assert trace == expected
+    torch.cuda.synchronize.assert_not_called()
+    compute.synchronize.assert_not_called()
 
 
 def test_hidden_rmsnorm_calls(modules, monkeypatch):
@@ -245,6 +314,7 @@ def test_full_replay_analysis(modules, tmp_path, variant):
         rows = {r["mode"]: r for r in csv.DictReader(f)}
     assert len(rows) == 7
     assert rows["rs"]["variant"] == variant
+    assert rows["rs"]["compute_sync"] == "legacy"
     assert float(rows["rs"]["span_per_call_us"]) == pytest.approx(99)
     assert float(rows["rs"]["span_vs_solo_pct"]) == pytest.approx(10)
     assert float(rows["rs"]["vs_compute_pct"]) != pytest.approx(10)
@@ -260,6 +330,33 @@ def test_full_replay_analysis(modules, tmp_path, variant):
     (tmp_path / "rank0-warp1.bin").write_bytes(b"")
     with pytest.raises(ValueError, match="raw file length"):
         ana.analyse(path)
+
+
+def test_serial_compute_timing_and_legacy_reports(modules, tmp_path):
+    _, ana = modules
+    path = tmp_path / "trace.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        _fixture(tmp_path, db, ana.base._COMM)
+    meta = tmp_path / "rank0.json"
+    legacy = meta.read_text()
+    meta.write_text(json.dumps(json.loads(legacy) | {"compute_sync": "external_event"}))
+    ana.analyse(path)
+    with (tmp_path / "latency-kernels.csv").open() as f:
+        solo = [row for row in csv.DictReader(f) if row["mode"] == "solo"]
+    assert [r["gap_before_ns"] for r in solo] == ["", "20000"]
+    assert all(r["compute_sync"] == "external_event" for r in solo)
+    boundary = int(solo[0]["end_ns"])
+    node = int(solo[1]["start_ns"])
+    update = "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=? WHERE graphNodeId=2 AND start=?"
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute(update, (boundary, node)).rowcount == 1
+    ana.analyse(path)  # Touching intervals are valid.
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute(update, (boundary - 1, boundary)).rowcount == 1
+    with pytest.raises(ValueError, match="compute kernels 1 and 2 overlap by 1 ns"):
+        ana.analyse(path)
+    meta.write_text(legacy)
+    ana.analyse(path)
 
 
 def test_probe_off_and_failed_coverage(modules):

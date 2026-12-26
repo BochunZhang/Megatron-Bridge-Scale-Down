@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 import rmsnorm_hidden
@@ -28,6 +29,19 @@ from green_context import create_green_streams  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
+
+
+def _serial_calls(calls, compute):
+    """Put explicit graph event nodes only between adjacent compute launches."""
+    steps = []
+    for index, launch in enumerate(calls):
+        if index:
+            # Internal capture events can collapse into a direct kernel-to-kernel edge.
+            completed = torch.cuda.Event(external=True)
+            steps.append(partial(completed.record, compute))
+            steps.append(partial(compute.wait_event, completed))
+        steps.append(launch)
+    return steps
 
 
 def _run(args, device, cleanup):
@@ -92,6 +106,7 @@ def _run(args, device, cleanup):
         plan_entry_bytes=entry_bytes,
         cuda_graph=True,
         launch_comm_first=True,
+        compute_sync="external_event",
     )
     configs = [None] * cfg["world"]
     dist.all_gather_object(configs, cfg)
@@ -118,20 +133,21 @@ def _run(args, device, cleanup):
             shape, calls, checks = rmsnorm_hidden.build(args.kernels, device, margin=margin)
         else:
             shape, calls, checks = base._workload(args.variant, args.kernels, device, rmsnorm_margin=margin)
-        for call in calls:
-            call()
+        for step in _serial_calls(calls, compute):
+            step()
     torch.cuda.synchronize()
     sensor = None if args.probe_off else Sensor(args.out, rank, args.probe_capacity, streams["probe"], cleanup)
     graphs = {}
     cleanup.callback(graphs.clear)
     for mode, pause in cases:
         if mode == "idle":
-            graphs[mode, pause] = (None, None)
+            graphs[mode, pause] = (None, None, ())
             continue
         direction = mode.removesuffix("_only")
         only = mode.endswith("_only")
+        steps = [] if only else _serial_calls(calls, compute)
         graph, plan = base._capture(
-            calls=[] if only else calls,
+            calls=steps,
             mode=direction,
             pause=pause,
             ctas=widths.get(direction, 1),
@@ -144,7 +160,8 @@ def _run(args, device, cleanup):
             compute=compute,
             background=background,
         )
-        graphs[mode, pause] = graph, plan
+        # The bound record/wait methods keep this graph's events alive until graph.reset().
+        graphs[mode, pause] = graph, plan, steps
         cleanup.callback(graph.reset)
         if direction in tasks:
             tasks[direction].recv.fill_(-1)
@@ -177,7 +194,7 @@ def _run(args, device, cleanup):
         torch.cuda.profiler.start()
         try:
             dist.barrier()
-            for (mode, pause), (graph, _) in graphs.items():
+            for (mode, pause), (graph, _, _) in graphs.items():
                 for repeat in range(args.groups):
                     dist.all_reduce(token, group=group)
                     torch.cuda.current_stream().synchronize()
