@@ -1,10 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay a complete GB200 compute group with configurable AG and RS CTA counts."""
+"""Replay a GB200 compute group with SM pause sweeps and direct CE AllGather chunk sweeps."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ sys.path[:0] = [
     str(_MCORE / "megatron/core/distributed/fsdp/src/megatron_fsdp"),
     str(Path(__file__).resolve().parents[3] / "gb200/hbm-conflict"),
 ]
-from ce_multicast import _loaded_nccl  # noqa: E402
+from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
 from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan  # noqa: E402
 from sm_placeholder import SMPlaceholder  # noqa: E402
 
@@ -37,14 +38,19 @@ _LOG = logging.getLogger(__name__)
 
 
 def _workload(variant, count, device, *, rmsnorm_margin):
-    # Rotate disjoint operands within each replay, particularly for Q norm (48 MiB input).
-    rms = variant == "rmsnorm"
-    m, n, k = (4096 * 24, 256, 0) if rms else (4096, 17408 if variant == "gemm" else 6144, 5120)
+    # Q normalizes each head separately. The residual stream normalizes one full token per row.
+    if variant == "rmsnorm":
+        m, n, k = 4096 * 24, 256, 0
+    elif variant == "rmsnorm_hidden":
+        m, n, k = 4096, 5120, 0
+    else:
+        m, n, k = 4096, 17408 if variant == "gemm" else 6144, 5120
+    # Rotate disjoint operands within each replay.
     calls, checks = [], []
     for _ in range(count):
         x = torch.randn((m, k or n), dtype=torch.bfloat16, device=device)
         y = torch.empty((m, n), dtype=x.dtype, device=device)
-        if rms:
+        if k == 0:
             w = torch.zeros(n, dtype=x.dtype, device=device)
             call = partial(tex.rmsnorm_fwd, x, w, 1e-6, y, None, tex.DType.kBFloat16, rmsnorm_margin, True)
             rows = x[:8].float()
@@ -90,6 +96,68 @@ def _check_collective(task, group):
         expected = group.size() * (1 + group.rank() % 2) + group.size() // 2
         if not task.recv.eq(expected).all().item():
             raise RuntimeError("Invalid BF16 RS sum")
+
+
+def _bind_ce(lib):
+    if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1" or not hasattr(lib, "ncclMultimemCeAllGather"):
+        raise RuntimeError("CE AG requires persistent NCCL v4-wait and NCCL_CE_MC_SELF_IMPORT=1 before NCCL init")
+    ptr = ctypes.c_void_p
+    lib.ncclMultimemCeAllGather.argtypes = [ptr, ptr, ctypes.c_size_t, ctypes.c_size_t, ptr, ptr]
+    lib.ncclMultimemCeAllGather.restype = ctypes.c_int
+
+
+def _ce_ag(lib, comm, task, background, *, granularity):
+    # One direct V4 call per AG. Only NCCL splits the shard, inside one ready/complete pair.
+    _check_nccl(
+        lib,
+        lib.ncclMultimemCeAllGather(
+            task.send.data_ptr(), task.recv.data_ptr(), task.send.nbytes, granularity, comm, background.cuda_stream
+        ),
+        "ncclMultimemCeAllGather",
+    )
+
+
+def _init_ce(lib, comm, task, background):
+    from torch.utils.cpp_extension import CUDA_HOME, load
+
+    # The host helper edits capture dependencies only. It launches no kernel on the GPU.
+    edges = load(
+        name="gb200_ce_ready",
+        sources=[str(Path(__file__).with_name("ce_ready.cc"))],
+        extra_include_paths=[f"{CUDA_HOME}/include"],
+        extra_ldflags=[f"-L{CUDA_HOME}/lib64/stubs", "-lcuda"],
+    )
+    # Initialize the CE window outside capture. In NCCL 2.32.3 the first eager ready
+    # value is 1, identical to GRAPH_SYNC_VALUE. Advance both slots to 3/4 so the
+    # first graph replay cannot mistake a stale eager flag for a peer arrival.
+    _ce_ag(lib, comm, task, background, granularity=0)
+    _ce_ag(lib, comm, task, background, granularity=0)
+    background.synchronize()
+    return edges
+
+
+def _serial_calls(calls, compute):
+    # Materialize record/wait nodes in the graph. An ordinary captured event can
+    # collapse into a stream dependency and leave two GEMMs directly adjacent.
+    steps = []
+    for call in calls:
+        if steps:
+            done = torch.cuda.Event(external=True)
+            steps.extend((partial(done.record, compute), partial(compute.wait_event, done)))
+        steps.append(call)
+    return steps
+
+
+def _capture_ce(*, calls, lib, comm, task, compute, background, edges, granularity):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=compute):
+        background.wait_stream(compute)
+        _ce_ag(lib, comm, task, background, granularity=granularity)
+        edges.wait_ready(compute.cuda_stream, task.send.data_ptr(), task.send.nbytes, granularity)
+        for call in calls:
+            call()
+        compute.wait_stream(background)
+    return graph, None
 
 
 def _capture(*, calls, mode, pause, ctas, placeholder, lib, entry_bytes, group, comm, tasks, compute, background):
@@ -147,16 +215,23 @@ def _run(args, device, cleanup):
     os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ["FSDP3_PERSISTENT_NCCL_LIB"]
     lib = _loaded_nccl()
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
+    _bind_ce(lib)
     ctas = {"solo": 0, "placeholder": 1, "ag": args.ag_cta, "rs": args.rs_cta}
     rmsnorm_margin = max(args.ag_cta, args.rs_cta)
     cases = [("solo", 0), ("placeholder", 0)]
     for mode, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
         cases.extend((mode, int(cycles)) for cycles in values.split(","))
+    granularities = [int(value) for value in args.ce_granularity_bytes.split(",")]
+    shard_bytes = (args.size_mib << 20) // dist.get_world_size()
+    if len(set(granularities)) != len(granularities) or not all(0 <= n <= shard_bytes for n in granularities):
+        raise ValueError(f"Invalid or duplicate CE chunk sizes for {shard_bytes} bytes: {granularities}")
+    cases.extend(("ce_ag", n) for n in granularities)
     cfg = {
         "variant": args.variant,
         "cases": cases,
         "groups": args.groups,
         "kernels": args.kernels,
+        "compute_sync": "external_event",
         "full_bytes": args.size_mib << 20,
         "metric_hz": args.metric,
         "warmup": args.warmup,
@@ -165,7 +240,11 @@ def _run(args, device, cleanup):
         "gemm_sm_target": 151 if args.variant == "gemm_more_wave_with_margin" else None,
         "ag_ctas": args.ag_cta,
         "rs_ctas": args.rs_cta,
+        "ce_mc_self_import": int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
+        "ce_backend": "direct",
+        "ce_granularities_bytes": granularities,
         "rmsnorm_fwd_margin": rmsnorm_margin,
+        "rmsnorm_bwd_executed": False,
         "torch": torch.__version__,
         "te": transformer_engine.__version__,
         "nccl": torch.cuda.nccl.version(),
@@ -198,31 +277,48 @@ def _run(args, device, cleanup):
     torch.backends.cuda.matmul.allow_tf32 = False
     with torch.cuda.stream(compute):
         shape, calls, checks = _workload(args.variant, args.kernels, device, rmsnorm_margin=rmsnorm_margin)
-        for call in calls:
-            call()
+        for step in _serial_calls(calls, compute):
+            step()
     torch.cuda.synchronize()
     graphs = {}
     # Reset graphs before releasing the captured plan pointers, then unregister the pool.
     cleanup.callback(graphs.clear)
-    for mode, pause in cases:
-        graph, plan = _capture(
-            calls=calls,
-            mode=mode,
-            pause=pause,
-            ctas=ctas[mode],
-            placeholder=placeholder,
-            lib=lib,
-            entry_bytes=entry_bytes,
-            group=group,
-            comm=comm,
-            tasks=tasks,
-            compute=compute,
-            background=background,
-        )
-        graphs[mode, pause] = (graph, plan)  # Keep each device descriptor alive until graph destruction.
+    edges = _init_ce(lib, comm, tasks["ag"], background)
+    for mode, value in cases:
+        # Give every graph its own events. Only the compute branch waits on them.
+        steps = _serial_calls(calls, compute)
+        if mode == "ce_ag":
+            graph, plan = _capture_ce(
+                calls=steps,
+                lib=lib,
+                comm=comm,
+                task=tasks["ag"],
+                compute=compute,
+                background=background,
+                edges=edges,
+                granularity=value,
+            )
+        else:
+            graph, plan = _capture(
+                calls=steps,
+                mode=mode,
+                pause=value,
+                ctas=ctas[mode],
+                placeholder=placeholder,
+                lib=lib,
+                entry_bytes=entry_bytes,
+                group=group,
+                comm=comm,
+                tasks=tasks,
+                compute=compute,
+                background=background,
+            )
+        # Keep the plan descriptor and external events alive through graph.reset().
+        graphs[mode, value] = (graph, plan, steps)
         cleanup.callback(graph.reset)
-        if mode in tasks:
-            tasks[mode].recv.fill_(-1)
+        task = tasks.get("ag" if mode == "ce_ag" else mode)
+        if task is not None:
+            task.recv.fill_(-1)
         for output, _ in checks:
             output.fill_(float("nan"))
         torch.cuda.synchronize()
@@ -232,18 +328,18 @@ def _run(args, device, cleanup):
         torch.cuda.synchronize()
         for output, expected in checks:
             torch.testing.assert_close(output, expected, rtol=0.015, atol=0.02)
-        if mode in tasks:
-            _check_collective(tasks[mode], group)
+        if task is not None:
+            _check_collective(task, group)
 
     cfg.update(rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_clock(uuid))
     dist.barrier()
     torch.cuda.profiler.start()
     dist.barrier()
-    for (mode, pause), (graph, _) in graphs.items():
+    for (mode, value), (graph, _, _) in graphs.items():
         for repeat in range(args.groups):
             # GPU barrier before each replay, outside the graph and the measured kernel interval.
             dist.all_reduce(token, group=group)
-            with torch.cuda.nvtx.range(f"influence/{rank}/{mode}/{pause}/{repeat}"):
+            with torch.cuda.nvtx.range(f"influence/{rank}/{mode}/{value}/{repeat}"):
                 graph.replay()
                 torch.cuda.synchronize()
     dist.barrier()
@@ -262,7 +358,7 @@ def _run(args, device, cleanup):
 def main() -> None:
     """Launch one worker per GPU from suite.sh."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("variant", "ag-pause", "rs-pause"):
+    for name in ("variant", "ag-pause", "rs-pause", "ce-granularity-bytes"):
         parser.add_argument(f"--{name}", required=True)
     for name in ("size-mib", "kernels", "groups", "warmup", "metric"):
         parser.add_argument(f"--{name}", type=int, required=True)

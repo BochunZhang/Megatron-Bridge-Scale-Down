@@ -10,13 +10,15 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
-from itertools import pairwise
+from itertools import groupby, pairwise
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -25,6 +27,7 @@ from zipfile import BadZipFile, ZipFile
 
 # Share the byte conversions and normalization denominators with the GB200 HBM study.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "gb200/hbm-conflict"))
+from analyse_ce_hbm import _hardware_channels  # noqa: E402
 from analyse_ce_hbm_overlap import (  # noqa: E402
     _RAW_METRICS,
     _TRAFFIC_COUNTERS,
@@ -32,15 +35,16 @@ from analyse_ce_hbm_overlap import (  # noqa: E402
     _traffic_metrics,
     _weighted_metrics,
 )
-from analyse_hbm_conflict import Sample  # noqa: E402
+from analyse_hbm_conflict import Sample, merge_intervals, overlap_ns  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
 _TABLES = (
     "^NVTX_EVENTS$,^StringIds$,^CUPTI_ACTIVITY_KIND_RUNTIME$,^CUPTI_ACTIVITY_KIND_KERNEL$,"
-    "^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
+    "^CUPTI_ACTIVITY_KIND_MEMCPY$,^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
 )
 _COMM = "ncclSymkDevKernel_Persistent_Multimem_Plan"
+_RMSNORM_SHAPES = {"rmsnorm": (98304, 256, 0), "rmsnorm_hidden": (4096, 5120, 0)}
 _LAUNCHES = """
     SELECT COALESCE(v.text, t.value), r.globalTid >> 24, r.correlationId
     FROM NVTX_EVENTS v LEFT JOIN StringIds t ON v.textId=t.id
@@ -59,19 +63,145 @@ _NODES = """
 """
 
 
-def _replays(db, cfgs):
+def _memcpy_tracks(stream):
+    # With small CE chunks even a single track can be hundreds of MiB. Skip
+    # GenericLines and decode each ViewDataElements entry once, in bounded batches.
+    header = re.compile(r'"Path":\s*"([^"]+)"|"ViewDataElements":\s*\[')
+    separator = re.compile(r"[\s,]*")
+    decoder = json.JSONDecoder()
+    buf = path = ""
+    in_events = False
+    while block := stream.read(1 << 20):
+        buf += block
+        pos = 0
+        while pos < len(buf):
+            if not in_events:
+                match = header.search(buf, pos)
+                if not match:
+                    pos = max(pos, len(buf) - 4096)
+                    break
+                pos = match.end()
+                if match[1]:
+                    path = match[1]
+                elif "/Memory/Memcpy/" in path:
+                    in_events = True
+                continue
+            items = []
+            while len(items) < 1024:
+                pos = separator.match(buf, pos).end()
+                if buf.startswith("]", pos):
+                    pos += 1
+                    in_events = False
+                    break
+                try:
+                    item, pos = decoder.raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    break  # A single event straddles a block boundary.
+                items.append(item)
+            if items:
+                yield {"Path": path, "Rows": [{"ViewDataElements": items}]}
+            if in_events and len(items) < 1024:
+                break
+        buf = buf[pos:]
+    if in_events:
+        raise ValueError("Truncated DumpTimeline memcpy track")
+
+
+def _ce_channels(report, nsys):
+    if not report.is_file():
+        raise ValueError(f"CE AG hardware channel verification needs the original {report.name} beside the SQLite")
+    directory = Path(shutil.which(nsys) or nsys).resolve().parent
+    candidates = [directory / "DumpTimeline", *directory.parent.glob("host-linux-*/DumpTimeline")]
+    tool = os.getenv("DUMP_TIMELINE") or next((p for p in candidates if os.access(p, os.X_OK)), None)
+    tool = tool or shutil.which("DumpTimeline")
+    if not tool:
+        raise ValueError(
+            "Set DUMP_TIMELINE to verify CE AG hardware channels, or use --report-only and analyse locally"
+        )
+    cmd = [tool, "--input", str(report), "--full", "--format=n,d", "--show-all", "--correlation=0"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
+        channels = _hardware_channels({"GenericHierarchyRows": _memcpy_tracks(process.stdout)})
+        if process.wait():
+            raise ValueError(f"DumpTimeline failed for {report}")
+    return channels
+
+
+def _ce_payloads(db, launches, cfgs, channels):
+    payloads = {}
+    records = db.execute("""
+        SELECT globalPid >> 24 AS pid, correlationId, deviceId, graphId, graphNodeId, streamId,
+               start, end, bytes, copyKind, srcDeviceId
+        FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE graphId > 0
+        ORDER BY globalPid, correlationId, start, end
+    """)
+    for launch, rows in groupby(records, lambda r: (r["pid"], r["correlationId"])):
+        key = launches.get(launch)
+        if key is None or key[1] != "ce_ag":
+            continue
+        cfg = cfgs[key[0]]
+        shard = cfg["full_bytes"] // cfg["world"]
+        chunk = key[2] or shard
+        count = (shard + chunk - 1) // chunk
+        copies = list(rows)
+        first, last = copies[0], copies[-1]
+        # V4 emits one 4-byte ready write and one 4-byte complete write.
+        # A payload remainder can itself be 4 bytes. Identify flags by position.
+        if len(copies) <= 2:
+            raise ValueError(f"Missing or mismatched CE AG payload for replay {key}")
+        if (
+            len(copies) != count + 2
+            or first["bytes"] != 4
+            or last["bytes"] != 4
+            or len({c["graphNodeId"] for c in copies}) != len(copies)
+            or len({(c["deviceId"], c["graphId"], c["streamId"]) for c in copies}) != 1
+        ):
+            raise ValueError(f"Expected one V4 CE ready/complete pair and {count} payload chunks for replay {key}")
+        device = first["deviceId"]
+        intervals = []
+        for index, copy in enumerate(copies[1:-1]):
+            expected = min(chunk, shard - index * chunk)
+            if (
+                copy["bytes"] != expected
+                or copy["copyKind"] not in (8, 10)  # DtoD or PtoP
+                or copy["srcDeviceId"] not in (None, device)
+                or not copy["graphNodeId"]
+                or copy["end"] <= copy["start"]
+            ):
+                raise ValueError(f"Expected one V4 CE chunk of {expected} bytes at {key}/{index}, got {dict(copy)}")
+            # SQLite packs the timeline's OS PID into bits 24..47 of globalPid.
+            identity = (copy["pid"] & 0xFFFFFF, device, copy["start"], copy["end"], copy["bytes"])
+            observed = channels.pop(identity, None)
+            if observed != {"Async Memcpy"}:
+                raise ValueError(
+                    f"CE AG {key} chunk {index} GPU {device} requires Async Memcpy, observed {observed or 'unknown'}"
+                )
+            intervals.append((copy["start"], copy["end"]))
+        busy = merge_intervals(intervals)
+        payloads[key] = dict(
+            deviceId=device,
+            graphId=first["graphId"],
+            start=busy[0][0],
+            end=busy[-1][1],
+            bytes=shard,
+            chunks=count,
+            busy=busy,
+        )
+    return payloads
+
+
+def _replays(db, cfgs, channels):
     # Correlation IDs repeat across processes. NVTX describes the launch, not the GPU time span.
     launches = {}
     for label, pid, correlation in db.execute(_LAUNCHES):
-        _, rank, mode, pause, repeat = label.split("/")
-        key = (int(rank), mode, int(pause), int(repeat))
+        _, rank, mode, value, repeat = label.split("/")
+        key = (int(rank), mode, int(value), int(repeat))
         if (pid, correlation) in launches:
             raise ValueError(f"Duplicate graph launch {label}")
         launches[pid, correlation] = key
     expected = {
-        (rank, mode, pause, repeat)
+        (rank, mode, value, repeat)
         for rank, cfg in cfgs.items()
-        for mode, pause in cfg["cases"]
+        for mode, value in cfg["cases"]
         for repeat in range(cfg["groups"])
     }
     if set(launches.values()) != expected or len(launches) != len(expected):
@@ -83,7 +213,15 @@ def _replays(db, cfgs):
             replays[key].append(node)
     if set(replays) != expected:
         raise ValueError("Missing graph nodes. Use --cuda-graph-trace=node")
-    return replays
+    payloads = _ce_payloads(db, launches, cfgs, channels) if channels is not None else {}
+    for key, nodes in replays.items():
+        if key[1] == "ce_ag":
+            copy = payloads.get(key)
+            if copy is None or any(copy[k] != nodes[0][k] for k in ("deviceId", "graphId")):
+                raise ValueError(f"Missing or mismatched CE AG payload for replay {key}")
+            yield key, nodes, copy
+        else:
+            yield key, nodes, None
 
 
 def _split_nodes(nodes, mode, cfg):
@@ -106,8 +244,8 @@ def _split_nodes(nodes, mode, cfg):
         raise ValueError(
             f"Expected {cfg['kernels']} matching single-kernel calls, observed {[n['name'] for n in ops]}"
         )
-    # Successive NVJET intervals can intersect in Nsys even on one graph stream.
-    # Check the sequence directly and charge elapsed time only once per replay.
+    # Older NVJET captures can have intersecting intervals even on one graph
+    # stream. Their timestamps still have to be ordered in both directions.
     if (
         any(n["end"] <= n["start"] for n in nodes)
         or len({n["graphId"] for n in nodes}) != 1
@@ -116,7 +254,7 @@ def _split_nodes(nodes, mode, cfg):
         or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
     ):
         raise ValueError("Invalid node interval or unordered compute graph")
-    if ("rmsnorm_fwd" in ops[0]["name"].lower()) != (cfg["variant"] == "rmsnorm"):
+    if ("rmsnorm_fwd" in ops[0]["name"].lower()) != (cfg["variant"] in _RMSNORM_SHAPES):
         raise ValueError(f"Unexpected compute kernel {ops[0]['name']}")
     return ops, bg
 
@@ -212,7 +350,7 @@ def _write(path, rows):
 def _summarize(groups):
     rows, baselines = [], {}
     for key, records in groups.items():
-        rank, mode, pause = key
+        rank, mode, _ = key
         first = records[0]
         if len({(r["kernel"], r["grid"], r["cluster"]) for r in records}) != 1:
             raise ValueError(f"Kernel changed within case {key}")
@@ -220,6 +358,7 @@ def _summarize(groups):
             k: first[k]
             for k in (
                 "variant",
+                "compute_sync",
                 "world",
                 "full_bytes",
                 "gemm_sm_target",
@@ -227,6 +366,10 @@ def _summarize(groups):
                 "ag_ctas",
                 "rs_ctas",
                 "background_ctas",
+                "ce_channel",
+                "ce_payload_bytes",
+                "ce_granularity_bytes",
+                "ce_chunks",
                 "rank",
                 "mode",
                 "pause",
@@ -245,6 +388,8 @@ def _summarize(groups):
                 "us",
                 "tflops",
                 "comm_us",
+                "ce_gap_us",
+                "ce_payload_overlap_pct",
                 "overlap_pct",
                 "mean_kernel_us",
                 "intersection_us",
@@ -261,10 +406,37 @@ def _summarize(groups):
     return rows
 
 
-def _analyse_sqlite(path: Path, out: Path) -> None:
+def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
+    out = report.parent
     cfgs = {cfg["rank"]: cfg for cfg in (json.loads(p.read_text()) for p in out.glob("rank*.json"))}
     if not cfgs:
         raise ValueError("Missing rank*.json next to the report")
+    sync_modes = {cfg.get("compute_sync", "legacy") for cfg in cfgs.values()}
+    if sync_modes not in ({"legacy"}, {"external_event"}):
+        raise ValueError(f"Unknown or inconsistent compute synchronization: {sync_modes}")
+    compute_sync = sync_modes.pop()
+    for rank, cfg in cfgs.items():
+        expected = _RMSNORM_SHAPES.get(cfg["variant"])
+        if expected is not None and tuple(cfg["shape"]) != expected:
+            raise ValueError(f"Unexpected {cfg['variant']} shape on rank {rank}: {cfg['shape']}, expected {expected}")
+    channels = None
+    if any(mode == "ce_ag" for cfg in cfgs.values() for mode, _ in cfg["cases"]):
+        if out.name == "node0" and 0 not in cfgs:
+            raise ValueError("Missing rank 0 metadata for CE AG hardware channel verification")
+        # The first whole-shard reports only stored ["ce_ag", 0] in cases.
+        granularities = next(iter(cfgs.values())).get("ce_granularities_bytes", [0])
+        for cfg in cfgs.values():
+            if (
+                cfg.get("ce_mc_self_import") != 1
+                or cfg.get("ce_backend", "direct") != "direct"
+                or not granularities
+                or len(set(granularities)) != len(granularities)
+                or not all(0 <= n <= cfg["full_bytes"] // cfg["world"] for n in granularities)
+                or cfg.get("ce_granularities_bytes", [0]) != granularities
+                or [n for mode, n in cfg["cases"] if mode == "ce_ag"] != granularities
+            ):
+                raise ValueError("Expected identical direct CE AG granularities and rank 0 self-import on every rank")
+        channels = _ce_channels(report, nsys)
     windows, replays = defaultdict(list), {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -272,28 +444,37 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
             uuid.lower().removeprefix("gpu-"): (device, gpu)
             for uuid, device, gpu in db.execute("SELECT uuid,id,pwGpuId FROM TARGET_INFO_GPU")
         }
-        for key, nodes in _replays(db, cfgs).items():
+        for key, nodes, copy in _replays(db, cfgs, channels):
             rank, mode, _, _ = key
             cfg = cfgs[rank]
             device, gpu = devices[cfg["uuid"].lower()]
             if any(n["deviceId"] != device for n in nodes):
                 raise ValueError(f"GPU UUID and graph device disagree on rank {rank}")
             ops, bg = _split_nodes(nodes, mode, cfg)
+            if compute_sync == "external_event":
+                for index, (prev, current) in enumerate(pairwise(ops), 1):
+                    if current["start"] < prev["end"]:
+                        raise ValueError(
+                            f"Serial compute overlap in replay {key}: kernel {index + 1} started "
+                            f"{prev['end'] - current['start']} ns before kernel {index} finished"
+                        )
             windows[gpu].append((ops[0]["start"], ops[-1]["end"], key))
-            replays[key] = ops, bg
+            replays[key] = ops, copy or bg
         samples = _read_metrics(db, windows)
 
     kernels, groups = [], defaultdict(list)
     with (out / "samples.csv").open("w", newline="") as f:
         writer = None
         for key, (ops, bg) in replays.items():
-            rank, mode, pause, repeat = key
+            rank, mode, value, repeat = key
             cfg = cfgs[rank]
+            ce = mode == "ce_ag"
             label = dict(
                 variant=cfg["variant"],
+                compute_sync=compute_sync,
                 rank=rank,
                 mode=mode,
-                pause=pause,
+                pause=None if ce else value,
                 repeat=repeat,
                 world=cfg["world"],
                 full_bytes=cfg["full_bytes"],
@@ -301,7 +482,11 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
                 rmsnorm_fwd_margin=cfg.get("rmsnorm_fwd_margin", 1),
                 ag_ctas=cfg.get("ag_ctas", 1),
                 rs_ctas=cfg.get("rs_ctas", 1),
-                background_ctas=bg["grid"] if bg else 0,
+                background_ctas=bg["grid"] if bg and not ce else 0,
+                ce_channel="Async Memcpy" if ce else None,
+                ce_payload_bytes=bg["bytes"] if ce else None,
+                ce_granularity_bytes=value if ce else None,
+                ce_chunks=bg["chunks"] if ce else None,
             )
             rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"])
             if writer is None:
@@ -327,19 +512,24 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
                         start_ns=start,
                         end_ns=end,
                         overlap_pct=100 * covered / duration,
+                        ce_payload_overlap_pct=100 * overlap_ns(start, end, bg["busy"]) / duration if ce else None,
                         **_rates(cfg["shape"], duration),
                         **geometry,
                     )
                 )
-            comm_ns = bg["end"] - bg["start"] if mode in ("ag", "rs") else None
+            comm_ns = bg["end"] - bg["start"] if mode in ("ag", "rs", "ce_ag") else None
+            # Compare complete AG spans (including deliberate chunk gaps) just like SM pauses.
+            # Keep actual DMA activity separate so gaps do not inflate payload coverage.
+            ce_busy = overlap_ns(start_ns, end_ns, bg["busy"]) if ce else None
+            ce_gap = comm_ns - sum(end - start for start, end in bg["busy"]) if ce else None
             counters = _weighted_metrics(rows)
             sampled_ns = rows[-1]["end_ns"] - rows[0]["start_ns"]
             for channel in ("rx_requests", "tx_responses"):
                 counters[f"{channel}_gbps"] = sum(row[f"{channel}_bytes"] for row in rows) / sampled_ns
-            valid = bg is None or overlap == span
+            valid = bg is None or (overlap == span and (not ce or ce_busy > 0))
             direction_active_pct = None
             if comm_ns:
-                channel = "rx_requests" if mode == "ag" else "tx_responses"
+                channel = "tx_responses" if mode == "rs" else "rx_requests"
                 valid &= counters[f"{channel}_gbps"] > 0
                 # A resident Plan can be waiting at a barrier without moving payload.
                 # Show time with >10 GB/s separately from the kernel coverage test.
@@ -360,6 +550,8 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
                     gap_us=gaps / 1000,
                     intersection_us=(total + gaps - span) / 1000,
                     overlap_pct=100 * overlap / span,
+                    ce_payload_overlap_pct=100 * ce_busy / span if ce else None,
+                    ce_gap_us=ce_gap / 1000 if ce else None,
                     direction_active_pct=direction_active_pct,
                     background_start_ns=bg["start"] if bg else None,
                     background_end_ns=bg["end"] if bg else None,
@@ -386,15 +578,14 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
 
 def analyse(path: Path, *, nsys_bin: str | None = None) -> None:
     """Analyse an Nsys report or SQLite export using the rank JSONs next to it."""
-    if path.suffix != ".nsys-rep":
-        _analyse_sqlite(path, path.parent)
-        return
-
     candidates = (
         Path(__file__).resolve().parents[4] / "NsightSystems-2026.6.1/bin/nsys",
         Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
     )
     nsys = nsys_bin or os.environ.get("NSYS_BIN") or next((str(p) for p in candidates if p.is_file()), "nsys")
+    if path.suffix != ".nsys-rep":
+        _analyse_sqlite(path, path.with_suffix(".nsys-rep"), nsys)
+        return
     # Keep only one temporary export, even when processing a multi-node sweep.
     with TemporaryDirectory(prefix="gb200-nsys-") as staging:
         database = Path(staging) / "trace.sqlite"
@@ -402,7 +593,7 @@ def analyse(path: Path, *, nsys_bin: str | None = None) -> None:
             [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(path.resolve())],
             check=True,
         )
-        _analyse_sqlite(database, path.parent)
+        _analyse_sqlite(database, path, nsys)
 
 
 def _analyse_reports(source: Path, *, nsys_bin: str | None) -> None:

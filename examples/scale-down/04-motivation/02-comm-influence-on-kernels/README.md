@@ -1,8 +1,8 @@
-# GB200 · 通信 CTA 数量和带宽对 GEMM 和 RMSNorm 的影响
+# GB200 · SM 和 CE 通信对 GEMM 和 RMSNorm 的影响
 
-固定 SM 频率 1800 MHz。每个入口依次跑独跑、单 CTA 占位、AllGather 扫描、ReduceScatter 扫描。每组在同一张 CUDA Graph 内连续运行 10 次相同形状的计算，AG 或 RS 组只发一次大通信。默认每个配置预热 2 组、采集 5 组。
+固定 SM 频率 1800 MHz。五个入口都依次跑独跑、单 CTA 占位、SM AllGather 和 ReduceScatter 的 pause 扫描、**CE multicast AllGather 的分块粒度扫描**（`mode=ce_ag`）。每组在同一张 CUDA Graph 内串行运行 10 次相同形状的计算，前一个计算 kernel 结束后再启动下一个。AG 或 RS 组只发一次集合通信。默认每个配置预热 2 组、采集 5 组。
 
-## 为什么选这三个位置
+## Qwen3.5-27B 算子与对照
 
 从 [03 的 Qwen3.5 27B 实验](../../03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/README.md) 中选取。BF16、8 层全注意力、序列 4096、MBS 1、TP 1。下表是 **旧训练 trace 的中位数**，未锁频。各取 node0 的 4 张卡、4 个 microbatch、每方向执行序第 2–7 层，共 96 个相关观测，不能视为 96 次独立运行。
 
@@ -12,19 +12,21 @@
 | `gemm_more_wave` | B9，O dX，4096/6144/5120 | DP8 同一对照从 157.04 到 168.26 µs，+7.14% | 接近 wave 容量边界 |
 | `gemm_more_wave_with_margin` | 同一 B9，固定 `NVTE_EXT_MARGIN_SM=1` | 待实测 | 比较选核、grid、独跑代价与占位增量 |
 | `rmsnorm` | F4，Q RMSNorm 前向，98304 × 256 | DP64 单 CTA 占位 23.44 µs，AG pause 0 为 133.28 µs，8192 为 27.36 µs | 对 AG 带宽敏感，三组均为 1208 CTA |
+| `rmsnorm_hidden` | 主干 RMSNorm 前向，4096 × 5120 | 待实测 | 每个 token 沿完整隐状态归一化，与逐头 Q RMSNorm 对照 |
 
 核对依据为 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/` 下的 `placeholder-kernels.csv`、`placeholder-waves.csv`、`gb200/analysis/compute-kernels.csv` 和以下原始报告。B1/B9 用 00 组 `dp8-cta1-00-261223-150350` 两个 case，F4 用 00 组 `dp64-cta1-00-261223-150302` 占位和 05 组 `dp64-cta1-05-261223-125504` 的 AG 0、8192。配置中的 `num_attention_heads=24`、`kv_channels=256` 给出 O dX 输出宽度 6144 和 Q 的 4096×24 行。这里修正了旧分析文字中的 3072。位置由执行顺序、配置和几何推断。
 
-- 两个 GEMM 复用 TE `general_gemm(W, dY, layout="NN", grad=True)`。原 GB200 组不设置外部 margin。margin 组在独跑、占位和两种通信下都向 TE 请求 151 SM。TE 2.21.0 的 `pytorch/csrc/extensions/gemm.cpp` 和 `common/gemm/cublaslt_gemm.cu` 将该请求传给 cuBLASLt 的 `CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET`。选核可能保持不变，这个参数不强制限制实际驻留。
+- 两个 GEMM 复用 TE `general_gemm(W, dY, layout="NN", grad=True)`。原 GB200 组不设置外部 margin。margin 组在五种场景下都向 TE 请求 151 SM。TE 2.21.0 的 `pytorch/csrc/extensions/gemm.cpp` 和 `common/gemm/cublaslt_gemm.cu` 将该请求传给 cuBLASLt 的 `CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET`。选核可能保持不变，这个参数不强制限制实际驻留。
 - B1 的 `128x256_64x6_2x1_2cta_v_bz_NNT` 和 B9 的 `128x192_64x7_2x1_2cta_v_bz_NNT` 分别为 2176 和 1056 CTA。按双 CTA cluster、76→75 并发槽位的等长模型，1088 个 cluster 仍需 15 波，528 个由 7 波变 8 波，末波溢出 3 个。Nsys 未测量每个 cluster 的执行波次，动态调度也可能吸收尾部。
-- RMSNorm 用 TE `rmsnorm_fwd`，epsilon 为 1e-6，zero-centered gamma。四种场景的前向 margin 固定为 `max(AG CTA, RS CTA)`，默认为 1。AG 和 RS 分开扫描。反向未执行。跨运行改变最大 CTA 数也会改变 RMSNorm 的 SM 预算，比较时使用各自的独跑基线。每次计算使用独立输入和输出，避免连续复用单份 Q 数据。
+- 主干形状沿用 [03-memory-latency-detect](../03-memory-latency-detect/README.md) 的设置，取 [Qwen3.5-27B 配置](../../../../src/megatron/bridge/recipes/qwen/gb200/qwen35.py#L493) 的 `hidden_size=5120`。主干每个 token 一行，单份 BF16 输入为 40 MiB。Q 每个 token 有 24 行，单份输入为 48 MiB。比较时应同时考虑行数、行宽和总访存量的差异。
+- 两种 RMSNorm 共用 TE BF16 `rmsnorm_fwd`，epsilon 为 1e-6，zero-centered gamma，每次计算使用独立输入和输出。这里只测前向，未执行反向。本实验没有延迟探针，五种场景的前向 margin 固定为 `max(AG CTA, RS CTA)`，默认 1，不额外预留探针的 2 个 SM。比较时保持通信配置相同，分别计算相对各自独跑基线的耗时增幅。
 
 ## 启动
 
 沿用 [03 的环境](../../03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/README.md)，需要 152 SM GB200、PyTorch 2.13、TE 2.21、CUDA Toolkit、Ninja、锁频及 GPU metrics 权限。所有 rank 必须在同一个支持 NVLS 的域中，跨节点需要 IMEX。使用专用 GPU，退出时通过 `--reset-gpu-clocks` 解除本次参与卡的锁频，已有自定义锁频不会恢复。
 
 1. 使用包含 `SMPlaceholder`、`MultimemGraphBatch` 和 `bind_multimem_plan(..., launch_first=True)` 的 Megatron-LM，例如 `core_v0.19.0_scale_down` 的 `b5c7b6db81927c2bff48b41617f144f43564ce91`。未设置 `MEGATRON_LM_DIR` 时，脚本从 Bridge 仓库根目录依次检查 `../megatron-lm`、`3rdparty/Megatron-LM`、`../Megatron-LM-Scale-Down`，选择第一个包含所需文件和接口的目录。若明确设置了该变量，只检查指定目录。所有节点应使用相同版本。
-2. 使用[仓库的 NCCL 2.32.3 persistent 补丁](../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md)，须有 `ncclMultimemPlanRecordFirst`。优先使用 `FSDP3_PERSISTENT_NCCL_LIB`，其次为仓库内的 `-qwen03` 和默认安装路径。Nsight Systems 优先使用 `NSYS_BIN`，其次是仓库的 `NsightSystems-2026.6.1/bin/nsys` 和 PATH。
+2. 使用[仓库的 NCCL 2.32.3 persistent V4 补丁](../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md)，须同时导出 `ncclMultimemPlanRecordFirst` 和 `ncclMultimemCeAllGather`。在 Bridge 根目录执行 `bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --qwen03` 可构建这份库，已包含 rank 0 self-import，无需叠加其他补丁。优先使用 `FSDP3_PERSISTENT_NCCL_LIB`，其次为仓库内的 `-qwen03` 和默认安装路径。Nsight Systems 优先使用 `NSYS_BIN`，其次是仓库的 `NsightSystems-2026.6.1/bin/nsys` 和 PATH。
 3. 在本目录运行。每节点可见卡数应为总卡数除以节点数。多节点在每个节点设置相同的 `MASTER_ADDR`、`MASTER_PORT`、结果根目录和不同的 `NODE_RANK`，各自执行同一命令。默认仅 node0 采集 Nsys，`--nsys all` 逐节点采集。
 
 ```bash
@@ -33,23 +35,39 @@ bash run_gb200_comm_influence_on_gemm.sh --gpu 4
 bash run_gb200_comm_influence_on_gemm_more_wave.sh --gpu 4
 bash run_gb200_comm_influence_on_gemm_more_wave_with_margin.sh --gpu 4
 bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 4
+bash run_gb200_comm_influence_on_rmsnorm_hidden.sh --gpu 4
 
-# 8 节点，每节点 4 卡。逐节点执行
+# 保留独跑、占位、无 pause 的 SM AG 和 SM RS，扫描 CE 整片及三种分块粒度
+bash run_gb200_comm_influence_on_gemm.sh --gpu 4 --pause 0 \
+    --ce-granularity 0,1MiB,256KiB,64KiB --report-only
+
+# 8 节点，每节点 4 卡。逐节点执行，保留 DP32 默认的短、长 pause 扫描
 bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --nsys all \
-    --ag-cta 2 --rs-cta 4 --ag-pause 0,4096,6144,7168 --rs-pause 0,2048,3584
+    --ag-cta 2 --rs-cta 4
 ```
 
 - `--ag-cta N` 和 `--rs-cta N` 分别指定每张卡的通信 CTA 数，默认均为 1。也可用 `--cta N` 同时设置，单方向参数优先。当前 NCCL 单方向 Plan 支持 1、2、4、6、8。每个方向的所有 pause 共用该方向的 CTA 数。占位对照始终保留 1 SM，GEMM margin 组仍为 1 SM。
 - `--gpu` 支持总卡数 4、8、16、32、64。默认 pause 见 [suite.sh](suite.sh)，每方向包含 0，单位为 SM cycles。`--pause 0,1024,2048` 同时替换两个方向，或按方向分别替换。自定义列表需显式写入 0。
+- DP32 的 SM AG 从 0 到 4096 cycles 每 512 取一点，之后测 `5120,6144,7168,7680`。SM RS 从 0 到 2048 cycles 每 256 取一点，之后测 `3072,3584,4096,4608`。两个方向各 13 个配置，CE 分块扫描独立执行。
 - `--size-mib 8192` 是每个 rank 的 AG 完整输出、RS 完整输入大小，分片为其 1/DP。AG 与 RS 分配独立缓冲。`--kernels 10 --warmup 2 --groups 5 --metric 100000` 可调。采样频率单位 Hz。`--dry-run` 只预览计划和命令，不访问 GPU。
 - 每个 rank 使用 `register_mem_pool(..., symm=True)`，为 AG 和 RS 分别捕获 STMC 和 LDMC SUM 的 HBM Plan。每张图在捕获时指定 CTA 数和 pause。计算流等待整个通信 cluster 就绪，末尾等待通信完成。占位沿用 512 线程、128 KiB 动态共享内存的 `fsdpPlaceholder`，就绪后才开始计算，最后一个计算结束后释放。对轻量 kernel 仍可能同 SM 共驻。
-- 这是独立算子实验。用完整组捕获、Plan 的启动就绪边和每组前的单元素 GPU AllReduce 实现同步。AllReduce 在图外，计时排除同步、预热和通信尾部。没有调用训练层的 FSDP3 hooks。预热后逐配置检查 BF16 通信结果和计算输出抽样。通信注册失败或 Plan 不可用时停止。
+- 每对相邻计算之间在计算流上记录并等待一个独立的 `torch.cuda.Event(external=True)`，捕获为显式的 record 和 wait 节点。默认 10 个计算 kernel 有 9 个这样的间隔。`--kernels 1` 时没有额外事件。后台通信流不等待这些事件，仍可与整组计算重叠。
+- 这是独立算子实验。每组前在图外执行单元素 GPU AllReduce，计算计时排除组前同步、预热和通信尾部。没有训练层的 FSDP3 hooks 或层间强同步。预热后逐配置检查 BF16 通信结果和计算输出抽样。通信注册失败或 Plan 不可用时停止。
+
+### CE AllGather 分块与 GPU 0 验收
+
+- GB200 使用 V4 的直接路径。每个 rank 在自己的进程内调用 `ncclMultimemCeAllGather`，包括 GPU 0。无需 proxy 进程、额外的通信器或设备重排。CE 使用 ZERO CTA 策略，沿用 SM AG 的 BF16 源分片、完整输出、计算输入及 margin。
+- `--ce-granularity` 指定**每个 rank 单次拷贝的字节数**，逗号分隔，支持整数字节或 `KiB`、`MiB`、`GiB`。默认 `0,16MiB,4MiB,1MiB,256KiB,64KiB`，默认列表会跳过不小于本地分片的非零粒度。`0` 表示整片，单独指定 `--ce-granularity 0` 可只跑整片对照。自定义列表可以省略 0，粒度不得大于本地分片。`--pause`、`--ag-pause` 和 `--rs-pause` 只作用于 SM 对照。
+- 每种粒度单独捕获图，每次回放只有一次 AG。V4 在同一通信流中先做一次 ready，按粒度连续提交 multicast 拷贝，尾块只拷剩余字节，最后做一次 complete。**块间不插入同步、pause 或独立的集合通信**。例如 DP32、`--size-mib 8192` 时，每卡发送 256 MiB，64 KiB 对应 4096 个拷贝节点。更小的块会进一步增加图节点、Nsys 采集开销和报告体积。
+- 所有进程在创建通信器前设置 `NCCL_CE_MC_SELF_IMPORT=1`。multicast 创建者 rank 0 重新导入自己导出的句柄，再用导入的句柄建映射。node0 会在 `nccl-*.log` 中核对 `CE multicast rank 0 self-imported FABRIC handle` 或对应的 `POSIX_FD` 记录，并将匹配行保存在 `benchmark.log`。缺少接口、self-import 记录或 CE 调用失败时停止。
+- 扫描前只执行两次图外整片 CE AG，初始化同步窗口并将 ready/complete 序号推进到 3/4，避免第一次回放误读同步值 1。捕获时，[ce_ready.cc](ce_ready.cc) 在主机上核对所有块的源偏移、大小及两个同步节点。计算与第一块共享 ready 依赖，组末等待 complete。两个分支的实际启动先后由 GPU 调度。
+- **硬件通道逐卡验收**。分析器按进程、回放、图、设备和流关联 Nsys 记录，逐块核对数量、字节数和 DumpTimeline 的 `Channel type`。只剔除首尾两个 4 B 同步写，恰为 4 B 的尾块仍须验收。每张采集卡（含 node0 的 GPU 0）所有数据块都必须为 `Async Memcpy`。发现 `Compute`、缺少通道证据、出现额外通信 kernel 或没有 NVLink RX 请求流量时验收失败。`--report-only` 把通道验收推迟至本地分析。要验收整个多节点作业，请在运行和打包时都加 `--nsys all`。
 
 ## 压缩下载包，在本地分析
 
-已有 `.nsys-rep` 的实验无需重跑。以后只在本地分析时，四个测试入口都可加 `--report-only`，在 GPU 端保留 Nsys 报告，跳过 SQLite 导出和 CSV 分析。
+已有 `.nsys-rep` 的实验无需重跑。以后只在本地分析时，五个测试入口都可加 `--report-only`，在 GPU 端保留 Nsys 报告，跳过 SQLite 导出和 CSV 分析。
 
-**在 GPU 端压缩。** 等所有节点结束后，在共享结果目录所在的任一节点执行一次。以下命令从 Bridge 仓库根目录运行，打包四个入口中匹配 DP32、AG 1 CTA、RS 1 CTA 的所有批次。
+**在 GPU 端压缩。** 等所有节点结束后，在共享结果目录所在的任一节点执行一次。以下命令从 Bridge 仓库根目录运行，打包五个入口中匹配 DP32、AG 1 CTA、RS 1 CTA 的所有批次。
 
 ```bash
 d=examples/scale-down/04-motivation/02-comm-influence-on-kernels
@@ -67,7 +85,7 @@ d=examples/scale-down/04-motivation/02-comm-influence-on-kernels
 uv run --no-sync python "$d/analyse.py" ~/Downloads/gb200-comm-simplify-YYYYMMDD-HHMMSS.zip
 ```
 
-`analyse.py` 在 ZIP 旁解压到同名目录，按报告依次导出所需的 7 张表，分析后自动清理临时 SQLite。四张 CSV 写在各自的 `nodeN/`。再次运行时直接传解压目录，也支持单个 `.nsys-rep` 或 `.sqlite`。本机 CLI 按 `--nsys-bin`、`NSYS_BIN`、仓库的 2026.6.1、macOS 应用、PATH 的顺序查找。
+`analyse.py` 在 ZIP 旁解压到同名目录，按报告依次导出所需的表，分析后自动清理临时 SQLite。四张 CSV 写在各自的 `nodeN/`。再次运行时直接传解压目录，也支持单个 `.nsys-rep` 或 `.sqlite`。本机 CLI 按 `--nsys-bin`、`NSYS_BIN`、仓库的 2026.6.1、macOS 应用、PATH 的顺序查找。含 `ce_ag` 的 SQLite 须保留同目录同名的 `.nsys-rep`。若找不到 Nsight Systems 的 DumpTimeline，可用 `DUMP_TIMELINE` 指定可执行文件路径。旧报告无需通道检查。
 
 ## 结果与验收
 
@@ -81,11 +99,17 @@ uv run --no-sync python "$d/analyse.py" ~/Downloads/gb200-comm-simplify-YYYYMMDD
 |---|---|
 | `kernels.csv` | 每次计算的起止 ns、耗时 µs、TFLOP/s、逻辑 GB/s、实际 kernel、grid、cluster、共享内存和通信或占位覆盖率 |
 | `samples.csv` | 每卡从首个计算开始到末个计算结束之间的完整采样区间。跨算子边界的区间保留，index 留空。含 SM Active、DRAM 读写、NVLink RX/TX、C2C 的字节数、GB/s 和标称峰值占比 |
-| `groups.csv` | 每组计算 kernel 耗时之和除以次数、包含空档的跨度、采样时间加权带宽、通信全长、算法换算的 bus GB/s 和验收标记 |
+| `groups.csv` | 每组计算跨度除以次数（`us`）、单个 kernel 的平均耗时（`mean_kernel_us`）、采样时间加权带宽、后台时长、换算的 bus GB/s 和验收标记 |
 | `summary.csv` | 每个 rank 各配置的组中位数、相对同入口独跑的耗时增幅与吞吐损失。先按卡比较，跨 rank 不能当作独立重复 |
 
-GEMM 用 2MNK FLOP 和 2(MK+KN+MN) B。RMSNorm 的逻辑字节计 BF16 输入、权重、输出和 FP32 rsigma。物理带宽按 [GB200 计数器配置](../../../gb200/hbm-conflict/gb200-ce-hbm-metrics.config) 的区间计数除以实测间隔，DRAM 每 sector 32 B，读写共用 8000 GB/s 分母，NVLink 请求与响应的用户字节分 RX/TX 各 900 GB/s、双向合计 1800 GB/s。此处是设备总流量，无法按 kernel 精确分摊。看 AG 优先用 `rx_requests_gbps`，RS 用 `tx_responses_gbps`。全通信的 `comm_bus_gbps` 按完整字节数 × (DP−1)/DP ÷ 通信时长计算，包含等待和尾部。
+**计算顺序验收。** 新报告标记 `compute_sync=external_event`，逐次回放检查每个后继计算的 `start_ns >=` 前一个计算的 `end_ns`，有交叠就报错。`--report-only` 将检查推迟到本地分析。未记录该设置的旧报告标记为 `legacy`，保留原有的时间交叠统计。两种报告应分别比较。看单个 kernel 耗时用 `mean_kernel_us`，看包含事件间隙的平均耗时用 `us`。`gap_us` 为每组计算之间的空隙总时长，包含事件和调度开销。
 
-四张 CSV 都记录配置的 `ag_ctas`、`rs_ctas` 和 Nsys 观测到的 `background_ctas`。独跑为 0，占位为 1。通信的 grid 和 cluster 必须与该方向的配置一致。`waves_minus_one_slot_model` 只用于单槽位损失的敏感性分析，不能据此推断多 CTA 下的实际波次。
+GEMM 用 2MNK FLOP 和 2(MK+KN+MN) B。RMSNorm 的逻辑字节计 BF16 输入、权重、输出和 FP32 rsigma。物理带宽按 [GB200 计数器配置](../../../gb200/hbm-conflict/gb200-ce-hbm-metrics.config) 的区间计数除以实测间隔，DRAM 每 sector 32 B，读写共用 8000 GB/s 分母，NVLink 请求与响应的用户字节分 RX/TX 各 900 GB/s、双向合计 1800 GB/s。此处是设备总流量，无法按 kernel 精确分摊。看 AG 优先用 `rx_requests_gbps`，RS 用 `tx_responses_gbps`。`comm_bus_gbps` 按完整字节数 × (DP−1)/DP ÷ `comm_us` 换算，SM 与 CE 的时间区间见下文。
 
-**先检查覆盖，再比较速度。** 每组要求计算被对应后台 kernel 完整覆盖，AG 或 RS 主方向有流量，跨配置同一入口的选核和 grid 一致。缺回放、缺采样或采样间隙超过 1.5 个周期会报错。覆盖不足时保留明细、该配置汇总速度留空，可增大 `--size-mib` 后整组重跑。对照两个 B9 入口时，同时看独跑绝对耗时、占位增量、实测 kernel 名称和 `waves_model` / `waves_minus_one_slot_model`。模型不适用时留空。仅凭减速缩小无法确认波次变化。
+四张 CSV 都记录配置的 `ag_ctas`、`rs_ctas` 和 Nsys 观测到的 `background_ctas`。独跑和 CE 为 0，占位为 1。SM 通信的 grid 和 cluster 必须与该方向的配置一致。CE 行的 `pause` 留空，`ce_granularity_bytes`、`ce_chunks`、`ce_channel`、`ce_payload_bytes` 分别记录分块粒度、数据块数、实测通道和整片字节数。`waves_minus_one_slot_model` 只用于单槽位损失的敏感性分析，不能据此推断多 CTA 下的实际波次。
+
+**先检查覆盖，再比较速度。** 每组要求计算被对应后台 kernel 或 CE payload 完整覆盖，AG 或 RS 主方向有流量，跨配置同一入口的选核和 grid 一致。缺回放、缺采样或采样间隙超过 1.5 个周期会报错。覆盖不足时保留明细、该配置汇总速度留空。若通信提前结束，可增大 `--size-mib` 后整组重跑。对照两个 B9 入口时，同时看独跑绝对耗时、占位增量、实测 kernel 名称和 `waves_model` / `waves_minus_one_slot_model`。模型不适用时留空。仅凭减速缩小无法确认波次变化。
+
+比较同一 rank 的 `ce_ag` 和 `ag` 时，先看 `slowdown_pct` 与计算期间的 `rx_requests_gbps`。CE 的 `comm_us` 和 `comm_bus_gbps` 取本卡首块开始到末块结束的跨度，包含块间空隙，排除首尾同步。SM 的对应值包含整个 Plan 的同步和尾部。实际带宽不同时，计算耗时差还包含带宽争用的影响。
+
+CE 的 `overlap_pct` 按上述跨度验收完整覆盖。`ce_gap_us` 统计这次 AG 内的块间空隙总长，`ce_payload_overlap_pct` 用所有数据块时间区间的并集计算实际拷贝覆盖率。分块越小，两种覆盖率可能相差越大。计算窗口必须与实际数据拷贝有交集。

@@ -4,13 +4,18 @@
 """Host-only tests of the GB200 motivation launchers and SQLite processing."""
 
 import csv
+import importlib.util
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
@@ -18,6 +23,8 @@ import pytest
 
 pytestmark = pytest.mark.unit
 SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
+VARIANTS = ("gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden")
+NORMS = [("rmsnorm", 98304, 256), ("rmsnorm_hidden", 4096, 5120)]
 
 
 def _launch(variant, *args, rank="0"):
@@ -30,27 +37,37 @@ def _launch(variant, *args, rank="0"):
     )
 
 
-@pytest.mark.parametrize("variant", ["gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm"])
+@pytest.mark.parametrize("variant", VARIANTS)
 def test_schedule(variant):
     result = _launch(variant, "--gpu", "8", "--nnode", "2", "--pause", "0,512")
     assert result.returncode == 0, result.stderr
-    assert "solo -> placeholder -> AG(0,512) -> RS(0,512)" in result.stdout
+    assert "solo -> placeholder -> AG(0,512) -> RS(0,512) -> CE AG" in result.stdout
+    assert result.stdout.count("CE AG(0,16MiB,4MiB,1MiB,256KiB,64KiB)") == 1
+    assert "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1" in result.stdout
+    assert "granularity bytes=0,16777216,4194304,1048576,262144,65536" in result.stdout
     assert "--ag-cta 1 --rs-cta 1" in result.stdout
     assert "1800 MHz" in result.stdout
     assert "groups=5 kernels=10 full=8192" in result.stdout
+    assert "Serial compute: 9 external event boundaries per graph" in result.stdout
     assert "GEMM margin=" + ("1 " if variant.endswith("margin") else "unset ") in result.stdout
     assert "--nnodes=2 --nproc_per_node=4" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
     assert "gb200-ce-hbm-metrics.config" in result.stdout
+    assert f"--variant {variant} " in result.stdout
+    assert f"comm_influence_on_{variant}/" in result.stdout
 
 
-@pytest.mark.parametrize("variant", ["gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm"])
+@pytest.mark.parametrize("variant", VARIANTS)
 def test_asymmetric_ctas(variant):
     result = _launch(variant, "--gpu", "8", "--nnode", "2", "--ag-cta", "2", "--rs-cta", "4")
     assert result.returncode == 0, result.stderr
     assert "--ag-cta 2 --rs-cta 4" in result.stdout
     assert "dp8-ag2-rs4-" in result.stdout
     assert "RMSNorm margin=4" in result.stdout
+    if variant == "rmsnorm_hidden":
+        assert "Hidden RMSNorm 4096x5120, target=148 SM" in result.stdout
+    elif variant == "rmsnorm":
+        assert "Q RMSNorm 98304x256, target=148 SM" in result.stdout
     assert "GEMM margin=" + ("1 " if variant.endswith("margin") else "unset ") in result.stdout
 
 
@@ -61,12 +78,35 @@ def test_shared_cta_and_override():
     assert "RMSNorm margin=8" in result.stdout
 
 
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_dp32_default_pauses(variant):
+    result = _launch(variant, "--gpu", "32", "--nnode", "8")
+    assert result.returncode == 0, result.stderr
+    command = shlex.split(result.stdout.splitlines()[-1])
+    ag = command[command.index("--ag-pause") + 1]
+    rs = command[command.index("--rs-pause") + 1]
+    assert list(map(int, ag.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
+    assert list(map(int, rs.split(","))) == [*range(0, 2049, 256), 3072, 3584, 4096, 4608]
+    assert command[command.index("--ce-granularity-bytes") + 1] == "0,16777216,4194304,1048576,262144,65536"
+
+
 def test_per_direction_and_node_scope():
     args = ("--gpu", "32", "--nnode", "8", "--ag-pause", "0,4096", "--rs-pause", "0,2048")
     result = _launch("rmsnorm", *args, rank="1")
     assert "AG(0,4096) -> RS(0,2048)" in result.stdout and "--node_rank=1" in result.stdout
     assert "--cuda-graph-trace" not in result.stdout
     assert "--cuda-graph-trace=node" in _launch("gemm", *args, "--nsys", "all", rank="1").stdout
+
+
+def test_ce_granularity_independent_of_sm_pauses():
+    result = _launch("rmsnorm", "--gpu", "4", "--ce-granularity", "1GiB,3MiB,512KiB,4096", "--pause", "0")
+    assert result.returncode == 0, result.stderr
+    assert "AG(0) -> RS(0) -> CE AG(1GiB,3MiB,512KiB,4096)" in result.stdout
+    assert "--ce-granularity-bytes 1073741824,3145728,524288,4096" in result.stdout.replace("\\", "")
+    small = _launch("gemm", "--gpu", "4", "--size-mib", "1")
+    assert "CE AG(0,64KiB)" in small.stdout
+    whole = _launch("gemm", "--gpu", "32", "--ce-granularity", "0")
+    assert "CE AG(0)" in whole.stdout
 
 
 @pytest.mark.parametrize(
@@ -80,6 +120,12 @@ def test_per_direction_and_node_scope():
         ("--pause", "0,0"),
         ("--pause", "4294967296"),
         ("--pause", "1024", "--ag-pause", "0"),
+        ("--ce-granularity", "256KiB,262144"),
+        ("--ce-granularity", "0,"),
+        ("--ce-granularity", "0,,1MiB"),
+        ("--ce-granularity", "-64"),
+        ("--ce-granularity", "0,2GiB"),
+        ("--ce-granularity", "64K"),
         ("--size-mib", "65536"),
         ("--metric", "-1"),
     ],
@@ -126,6 +172,10 @@ def _startup(tmp_path, *args, **overrides):
         "nsys": """
             if [[ $1 == --version ]]; then echo fixture-nsys; exit; fi
             if [[ $1 == profile && " $* " == *" --export=none --stats=false "* ]]; then
+                [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 && -z $NCCL_CTA_POLICY ]] || exit 33
+                if [[ -z $SKIP_IMPORT ]]; then
+                    echo 'CE multicast rank 0 self-imported FABRIC handle' > "$NCCL_DEBUG_FILE"
+                fi
                 for arg in "$@"; do
                     if [[ $arg == --output=* ]]; then echo report > "${arg#--output=}.nsys-rep"; exit; fi
                 done
@@ -202,14 +252,170 @@ def test_submodule_fallback_and_failed_worker_log(tmp_path):
 
 def test_report_only_skips_remote_sqlite(tmp_path):
     _mcore_fixture(tmp_path / "megatron-lm")
-    result = _startup(tmp_path, "--report-only")
+    result = _startup(tmp_path, "--report-only", NCCL_CE_MC_SELF_IMPORT="0", NCCL_CTA_POLICY="EFFICIENCY")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "for local analysis" in result.stdout
     assert len(list((tmp_path / "results").rglob("*.nsys-rep"))) == 1
     assert not list((tmp_path / "results").rglob("*.sqlite"))
+    assert "rank 0 self-imported FABRIC handle" in result.stdout
 
 
-def _report(folder):
+def test_report_only_requires_creator_import(tmp_path):
+    _mcore_fixture(tmp_path / "megatron-lm")
+    result = _startup(tmp_path, "--report-only", SKIP_IMPORT="1")
+    assert result.returncode == 2 and "stage=ce-self-import" in result.stdout
+
+
+@pytest.fixture
+def benchmark(monkeypatch):
+    torch = Mock()
+    torch.cuda.graph.return_value = nullcontext()
+    monkeypatch.setenv("MEGATRON_LM_DIR", "unused")
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    for module in (
+        "torch.distributed",
+        "transformer_engine",
+        "transformer_engine.pytorch",
+        "transformer_engine_torch",
+        "transformer_engine.pytorch.cpp_extensions.gemm",
+        "multimem",
+        "sm_placeholder",
+    ):
+        monkeypatch.setitem(sys.modules, module, Mock())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    ce_spec = importlib.util.spec_from_file_location(
+        "ce_multicast", SUITE.parents[2] / "gb200/hbm-conflict/ce_multicast.py"
+    )
+    ce = importlib.util.module_from_spec(ce_spec)
+    monkeypatch.setitem(sys.modules, "ce_multicast", ce)
+    ce_spec.loader.exec_module(ce)
+    spec = importlib.util.spec_from_file_location("influence_bench", SUITE / "benchmark.py")
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    return bench
+
+
+@pytest.mark.parametrize("variant,m,n", NORMS)
+def test_rmsnorm_workloads(benchmark, variant, m, n):
+    torch, tex = benchmark.torch, benchmark.tex
+    torch.randn.side_effect = [MagicMock(), MagicMock()]
+    torch.empty.side_effect = [MagicMock(), MagicMock()]
+    shape, calls, checks = benchmark._workload(variant, 2, "cuda:0", rmsnorm_margin=4)
+    assert shape == (m, n, 0) and len(calls) == len(checks) == 2
+    assert calls[0].args[0] is not calls[1].args[0]
+    assert calls[0].args[3] is not calls[1].args[3]
+    torch.randn.assert_called_with((m, n), dtype=torch.bfloat16, device="cuda:0")
+    torch.empty.assert_called_with((m, n), dtype=calls[1].args[0].dtype, device="cuda:0")
+    torch.zeros.assert_called_with(n, dtype=calls[1].args[0].dtype, device="cuda:0")
+    for call in calls:
+        call()
+    assert tex.rmsnorm_fwd.call_count == 2
+    for invocation in tex.rmsnorm_fwd.call_args_list:
+        assert invocation.args[2] == 1e-6
+        assert invocation.args[4:] == (None, tex.DType.kBFloat16, 4, True)
+
+
+@pytest.mark.parametrize("mode", ["solo", "placeholder", "ag", "rs", "ce_ag"])
+def test_serial_compute_keeps_background_in_flight(benchmark, mode):
+    trace = []
+    compute, background, placeholder, edges, lib = (Mock() for _ in range(5))
+    events = [Mock(), Mock()]
+    benchmark.torch.cuda.Event.side_effect = events
+    for index, event in enumerate(events):
+        event.record.side_effect = lambda stream, i=index: trace.append(("record", i, stream))
+    started = background.record_event.return_value
+    compute.wait_event.side_effect = lambda event: trace.append(
+        "ready" if event is started else ("wait", events.index(event))
+    )
+    placeholder.start.side_effect = lambda: trace.append("ready")
+    placeholder.stop.side_effect = lambda: trace.append("join")
+    benchmark.MultimemGraphBatch.return_value.wait.side_effect = lambda ticket, stream: trace.append("join")
+    edges.wait_ready.side_effect = lambda *args: trace.append("ready")
+    compute.wait_stream.side_effect = lambda stream: trace.append("join")
+    lib.ncclMultimemCeAllGather.return_value = 0
+    calls = [lambda i=i: trace.append(i) for i in range(3)]
+    steps = benchmark._serial_calls(calls, compute)
+    common = dict(calls=steps, lib=lib, comm=33, compute=compute, background=background)
+    if mode == "ce_ag":
+        benchmark._capture_ce(**common, task=Mock(), edges=edges, granularity=4096)
+    else:
+        benchmark._capture(
+            **common,
+            mode=mode,
+            pause=0,
+            ctas=1,
+            placeholder=placeholder,
+            entry_bytes=112,
+            group=Mock(),
+            tasks={"ag": Mock(), "rs": Mock()},
+        )
+    sequence = [0, ("record", 0, compute), ("wait", 0), 1, ("record", 1, compute), ("wait", 1), 2]
+    assert trace == (sequence if mode == "solo" else ["ready", *sequence, "join"])
+    assert [call.kwargs for call in benchmark.torch.cuda.Event.call_args_list] == [{"external": True}] * 2
+    benchmark.torch.cuda.synchronize.assert_not_called()
+    compute.synchronize.assert_not_called()
+    background.synchronize.assert_not_called()
+
+
+def test_single_kernel_needs_no_boundary(benchmark):
+    calls = [Mock()]
+    assert benchmark._serial_calls(calls, Mock()) == calls
+    benchmark.torch.cuda.Event.assert_not_called()
+
+
+def test_v4_ce_capture(monkeypatch, benchmark):
+    bench = benchmark
+    events = []
+    edges = Mock()
+    edges.wait_ready.side_effect = lambda *args: events.append(("ready", *args))
+    monkeypatch.setitem(
+        sys.modules, "torch.utils.cpp_extension", SimpleNamespace(CUDA_HOME="cuda", load=lambda **kwargs: edges)
+    )
+    monkeypatch.setenv("NCCL_CE_MC_SELF_IMPORT", "1")
+    with pytest.raises(RuntimeError, match="v4-wait"):
+        bench._bind_ce(SimpleNamespace())
+    lib = Mock()
+    monkeypatch.setenv("NCCL_CE_MC_SELF_IMPORT", "0")
+    with pytest.raises(RuntimeError, match="SELF_IMPORT"):
+        bench._bind_ce(lib)
+    monkeypatch.setenv("NCCL_CE_MC_SELF_IMPORT", "1")
+    bench._bind_ce(lib)
+    lib.ncclMultimemCeAllGather.side_effect = lambda *args: events.append(("copy", *args)) or 0
+    compute, bg = Mock(cuda_stream=11), Mock(cuda_stream=22)
+    task = Mock()
+    task.send.data_ptr.return_value, task.recv.data_ptr.return_value, task.send.nbytes = 100, 200, 8192
+    bg.wait_stream.side_effect = lambda stream: events.append("fork")
+    bg.synchronize.side_effect = lambda: events.append("initialized")
+    compute.wait_stream.side_effect = lambda stream: events.append("join")
+    helper = bench._init_ce(lib, 33, task, bg)
+    copy = ("copy", 100, 200, 8192, 0, 33, 22)
+    assert events == [copy, copy, "initialized"]
+    for size in (0, 3000, 256):
+        events.clear()
+        bench._capture_ce(
+            calls=[lambda: events.append("gemm")],
+            lib=lib,
+            comm=33,
+            task=task,
+            compute=compute,
+            background=bg,
+            edges=helper,
+            granularity=size,
+        )
+        assert events == [
+            "fork",
+            ("copy", 100, 200, 8192, size, 33, 22),
+            ("ready", 11, 100, 8192, size),
+            "gemm",
+            "join",
+        ]
+    lib.ncclMultimemCeAllGather.side_effect = None
+    lib.ncclMultimemCeAllGather.return_value = 5
+    with pytest.raises(RuntimeError, match="ncclMultimemCeAllGather"):
+        bench._ce_ag(lib, 33, task, bg, granularity=4096)
+
+
+def _report(folder, *, ce=(), serial=True):
     path = folder / "trace.sqlite"
     db = sqlite3.connect(path)
     db.executescript("""
@@ -226,6 +432,10 @@ def _report(folder):
         CREATE TABLE GPU_METRICS(timestamp,typeId,metricId,value);
     """)
     cases = [["solo", 0], ["placeholder", 0], ["ag", 1024], ["rs", 2048]]
+    if ce:
+        cases.extend(["ce_ag", n] for n in ce)
+        db.execute("""CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,globalPid,deviceId,graphId,graphNodeId,
+                     correlationId,bytes,copyKind,srcDeviceId,streamId)""")
     names = [
         "SM Active [Throughput %]",
         "DRAM Read [Sectors]",
@@ -253,6 +463,12 @@ def _report(folder):
             world=4,
             full_bytes=8192 << 20,
         )
+        if serial:
+            cfg["compute_sync"] = "external_event"
+        if ce:
+            cfg["ce_mc_self_import"] = 1
+            if ce != (0,):
+                cfg.update(ce_backend="direct", ce_granularities_bytes=ce)
         (folder / f"rank{rank}.json").write_text(json.dumps(cfg))
         pid = (42 + rank) << 24
         gpu = 3 - rank
@@ -271,7 +487,21 @@ def _report(folder):
                     query,
                     (t + i * duration, t + (i + 1) * duration, pid, rank, i + 1, correlation, 2, 1056, 256, 2, 217400),
                 )
-            if mode != "solo":
+            if mode == "ce_ag":
+                shard = cfg["full_bytes"] // cfg["world"]
+                chunk = pause or shard
+                parts = [min(chunk, shard - pos) for pos in range(0, shard, chunk)]
+                copies = [(-200, -100, 4)]
+                for i, size in enumerate(parts):
+                    start = -1 if not i else i * 250000 // len(parts) + 100
+                    copies.append((start, (i + 1) * 250000 // len(parts), size))
+                copies.append((250001, 250010, 4))
+                for node, (offset, end, size) in enumerate(copies, 3):
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?,?,?,?,1,?,?,?,10,?,7)",
+                        (t + offset, t + end, pid, rank, node, correlation, size, rank),
+                    )
+            elif mode != "solo":
                 idle = mode == "placeholder"
                 width = {"placeholder": 1, "ag": 2, "rs": 4}[mode]
                 db.execute(
@@ -304,6 +534,177 @@ def _analyse(trace, *args):
     return subprocess.run([sys.executable, SUITE / "analyse.py", trace, *args], capture_output=True, text=True)
 
 
+def _ce_report(folder, monkeypatch, *, channel="Async Memcpy", ce=(0,), bad_index=0):
+    trace = _report(folder, ce=ce)
+    report = trace.with_suffix(".nsys-rep")
+    tracks = []
+    for rank in (0, 1):
+        items = []
+        with sqlite3.connect(trace) as db:
+            copies = db.execute(
+                "SELECT start,end,bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE deviceId=? AND graphNodeId>3 ORDER BY start",
+                (rank,),
+            )
+            for index, (start, end, size) in enumerate(copies):
+                observed = channel if rank == 0 and index == bad_index else "Async Memcpy"
+                items.append(
+                    dict(
+                        Start=start,
+                        Duration=end - start,
+                        Text="Memcpy PtoP (source)",
+                        Tooltip=f"memcpy {size}&nbsp;bytes<br>Channel type: {observed}<br>",
+                    )
+                )
+        items.append(dict(Start=4999999, Duration=250001, Text="Memcpy PtoP (destination)", Tooltip="Compute"))
+        tracks.append(
+            dict(
+                Path=f"/Processes/{42 + rank}/CudaDevices/{rank}/Contexts/1/Streams/7/Memory/Memcpy/10;",
+                Rows=[dict(ViewDataElements=items)],
+            )
+        )
+    # Split a track across a read boundary, as in the multi-GiB DumpTimeline output.
+    report.write_text(json.dumps({"padding": "x" * (2**20 - 155), "GenericHierarchyRows": tracks}))
+    tool = folder / "DumpTimeline"
+    tool.write_text('#!/usr/bin/env bash\n[[ $1 == --input ]] && cat "$2"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("DUMP_TIMELINE", str(tool))
+    return trace
+
+
+@pytest.mark.parametrize("variant,m,n", NORMS)
+def test_rmsnorm_analysis_with_ce(tmp_path, monkeypatch, variant, m, n):
+    trace = _ce_report(tmp_path, monkeypatch, ce=(0, 768 << 20))
+    for path in tmp_path.glob("rank*.json"):
+        cfg = json.loads(path.read_text())
+        cfg.update(variant=variant, shape=[m, n, 0])
+        path.write_text(json.dumps(cfg))
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE StringIds SET value='rmsnorm_fwd_general_kernel' WHERE id=2")
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert {r["mode"] for r in rows} == {"solo", "placeholder", "ag", "rs", "ce_ag"}
+    assert all(r["variant"] == variant and r["tflops"] == "" for r in rows)
+    assert {r["ce_chunks"] for r in rows if r["mode"] == "ce_ag"} == {"1", "3"}
+    solo = next(r for r in rows if r["mode"] == "solo")
+    assert float(solo["logical_gbps"]) == pytest.approx((4 * m * n + 2 * n + 4 * m) / 100000)
+    path = tmp_path / "rank0.json"
+    cfg = json.loads(path.read_text())
+    cfg["variant"] = "rmsnorm" if variant == "rmsnorm_hidden" else "rmsnorm_hidden"
+    path.write_text(json.dumps(cfg))
+    result = _analyse(trace)
+    assert result.returncode != 0 and "shape on rank" in result.stderr
+
+
+def test_ce_ag_channel_and_payload_overlap(tmp_path, monkeypatch):
+    trace = _ce_report(tmp_path, monkeypatch)
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    for name in ("kernels", "groups", "samples", "summary"):
+        with (tmp_path / f"{name}.csv").open() as f:
+            rows = [row for row in csv.DictReader(f) if row["mode"] == "ce_ag"]
+        assert {r["rank"] for r in rows} == {"0", "1"}
+        for row in rows:
+            assert row["background_ctas"] == "0" and row["ag_ctas"] == "2"
+            assert row["ce_channel"] == "Async Memcpy" and int(row["ce_payload_bytes"]) == 2 << 30
+            if name in ("groups", "summary"):
+                assert float(row["comm_us"]) == 250.001
+                assert float(row["overlap_pct"]) == 100
+                assert float(row["comm_bus_gbps"]) == pytest.approx((6 << 30) / 250001)
+            if name == "summary":
+                assert float(row["slowdown_pct"]) == pytest.approx(10)
+
+
+def test_ce_sweep_keeps_chunk_gaps_and_tail_bytes(tmp_path, monkeypatch):
+    sizes = (0, 768 << 20, (2 << 30) - 4, 1 << 20)
+    trace = _ce_report(tmp_path, monkeypatch, ce=sizes)
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    for name in ("kernels", "samples", "groups", "summary"):
+        with (tmp_path / f"{name}.csv").open() as f:
+            rows = [r for r in csv.DictReader(f) if r["mode"] == "ce_ag" and r["rank"] == "0"]
+        assert {int(r["ce_granularity_bytes"]) for r in rows} == set(sizes)
+        assert all(r["pause"] == "" and int(r["ce_payload_bytes"]) == 2 << 30 for r in rows)
+        if name in ("groups", "summary"):
+            assert [int(r["ce_chunks"]) for r in rows] == [1, 3, 2, 2048]
+            assert float(rows[1]["comm_us"]) == 250.001
+            assert float(rows[1]["ce_gap_us"]) == pytest.approx(0.2)
+            assert float(rows[1]["overlap_pct"]) == 100
+            assert float(rows[1]["ce_payload_overlap_pct"]) == pytest.approx(100 * (220000 - 200) / 220000)
+
+
+@pytest.mark.parametrize("size,index", [(768 << 20, 1), ((2 << 30) - 4, 1)])
+def test_ce_reject_compute_in_middle_or_four_byte_tail(tmp_path, monkeypatch, size, index):
+    trace = _ce_report(tmp_path, monkeypatch, ce=(size,), channel="Compute", bad_index=index)
+    result = _analyse(trace)
+    assert result.returncode != 0 and f"chunk {index} GPU 0 requires Async Memcpy" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE graphNodeId=5",
+        "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=4 WHERE graphNodeId=5",
+        "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=bytes+1 WHERE graphNodeId=6",
+        "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET streamId=9 WHERE graphNodeId=5",
+        "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=8 WHERE graphNodeId=3",
+        "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=8 WHERE graphNodeId=7",
+    ],
+)
+def test_ce_reject_invalid_chunk_or_barrier(tmp_path, monkeypatch, change):
+    trace = _ce_report(tmp_path, monkeypatch, ce=(768 << 20,))
+    with sqlite3.connect(trace) as db:
+        db.execute(change)
+    result = _analyse(trace)
+    assert result.returncode != 0 and "Expected one V4 CE" in result.stderr
+
+
+@pytest.mark.parametrize("channel", ["Compute", "unknown"])
+def test_ce_reject_rank_zero_non_ce(tmp_path, monkeypatch, channel):
+    result = _analyse(_ce_report(tmp_path, monkeypatch, channel=channel))
+    assert result.returncode != 0 and "GPU 0 requires Async Memcpy" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE deviceId=0 AND bytes>4", "Missing or mismatched"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET graphId=2 WHERE deviceId=0", "Missing or mismatched"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=1024 WHERE deviceId=0 AND bytes>4", "one V4 CE"),
+        ("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY SELECT * FROM CUPTI_ACTIVITY_KIND_MEMCPY", "one V4 CE"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=4 WHERE correlationId=5", "Unexpected background"),
+        (
+            "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start-2 WHERE correlationId=5 AND graphNodeId=1",
+            "Incomplete overlap",
+        ),
+        ("UPDATE GPU_METRICS SET value=0 WHERE metricId=5 AND timestamp>=5000000", "no directional NVLink"),
+    ],
+)
+def test_ce_reject_invalid_graph(tmp_path, monkeypatch, change, error):
+    trace = _ce_report(tmp_path, monkeypatch)
+    with sqlite3.connect(trace) as db:
+        db.execute(change)
+    result = _analyse(trace)
+    assert result.returncode != 0 and error in result.stderr
+
+
+def test_ce_reject_sqlite_alone(tmp_path, monkeypatch):
+    trace = _ce_report(tmp_path, monkeypatch)
+    trace.with_suffix(".nsys-rep").unlink()
+    result = _analyse(trace)
+    assert result.returncode != 0 and "original trace.nsys-rep" in result.stderr
+
+
+def test_ce_node0_requires_creator_metadata(tmp_path, monkeypatch):
+    node = tmp_path / "node0"
+    node.mkdir()
+    trace = _ce_report(node, monkeypatch)
+    (node / "rank0.json").unlink()
+    result = _analyse(trace)
+    assert result.returncode != 0 and "Missing rank 0 metadata" in result.stderr
+
+
 def test_counter_units_graph_correlation_and_waves(tmp_path):
     result = _analyse(_report(tmp_path))
     assert result.returncode == 0, result.stderr
@@ -324,8 +725,46 @@ def test_counter_units_graph_correlation_and_waves(tmp_path):
     assert len((tmp_path / "kernels.csv").read_text().splitlines()) == 17
 
 
-def test_replay_time_counts_intersections_and_gaps_once(tmp_path):
+@pytest.mark.parametrize("correlation", [1, 2, 3, 4, 5])
+def test_serial_rejects_one_ns_compute_overlap(tmp_path, monkeypatch, correlation):
+    trace = _ce_report(tmp_path, monkeypatch)
+    with sqlite3.connect(trace) as db:
+        db.execute(
+            "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start-1 WHERE graphNodeId=2 AND correlationId=?",
+            (correlation,),
+        )
+    result = _analyse(trace)
+    assert result.returncode != 0
+    assert "Serial compute overlap" in result.stderr and "1 ns before kernel 1 finished" in result.stderr
+
+
+def test_serial_timing_separates_event_gaps(tmp_path):
     trace = _report(tmp_path)
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start+5000 WHERE graphNodeId=2 AND correlationId=4")
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert all(row["compute_sync"] == "external_event" and float(row["intersection_us"]) == 0 for row in rows)
+    rs = next(row for row in rows if row["mode"] == "rs")
+    assert float(rs["gap_us"]) == 5
+    assert float(rs["mean_kernel_us"]) == 107.5
+    assert float(rs["us"]) == 110
+
+
+def test_reject_mixed_compute_sync(tmp_path):
+    trace = _report(tmp_path)
+    path = tmp_path / "rank0.json"
+    cfg = json.loads(path.read_text())
+    del cfg["compute_sync"]
+    path.write_text(json.dumps(cfg))
+    result = _analyse(trace)
+    assert result.returncode != 0 and "inconsistent compute synchronization" in result.stderr
+
+
+def test_legacy_replay_time_counts_intersections_and_gaps_once(tmp_path):
+    trace = _report(tmp_path, serial=False)
     with sqlite3.connect(trace) as db:
         db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start-15000 WHERE graphNodeId=2 AND correlationId=3")
         db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start+5000 WHERE graphNodeId=2 AND correlationId=4")
@@ -333,6 +772,7 @@ def test_replay_time_counts_intersections_and_gaps_once(tmp_path):
     assert result.returncode == 0, result.stderr
     with (tmp_path / "groups.csv").open() as f:
         groups = {r["mode"]: r for r in csv.DictReader(f)}
+    assert groups["ag"]["compute_sync"] == "legacy"
     assert float(groups["ag"]["intersection_us"]) == 15
     assert float(groups["ag"]["mean_kernel_us"]) == 117.5
     assert float(groups["rs"]["gap_us"]) == 5
@@ -372,9 +812,9 @@ def _simplify(*args):
     return subprocess.run([sys.executable, SUITE / "simplify.py", *args], capture_output=True, text=True)
 
 
-def test_simplify_four_variants_and_retries(tmp_path):
+def test_simplify_all_variants_and_retries(tmp_path):
     nodes = []
-    for variant in ("gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm"):
+    for variant in VARIANTS:
         for attempt in ("120000", "130000"):
             node = tmp_path / f"gb200/comm_influence_on_{variant}/dp32-ag1-rs1-20261226-{attempt}/node0"
             node.mkdir(parents=True)
@@ -384,7 +824,7 @@ def test_simplify_four_variants_and_retries(tmp_path):
     result = _simplify(tmp_path, "--gpu", "32", "--ag-cta", "1", "--rs-cta", "1")
     assert result.returncode == 0, result.stderr
     with ZipFile(next(tmp_path.glob("*.zip"))) as archive:
-        assert len(json.loads(archive.read("manifest.json"))["reports"]) == 8
+        assert len(json.loads(archive.read("manifest.json"))["reports"]) == 2 * len(VARIANTS)
         assert archive.testzip() is None
         assert all(item.compress_type == ZIP_DEFLATED for item in archive.infolist())
     assert not list(tmp_path.rglob("*.sqlite"))

@@ -51,7 +51,8 @@ finish_launch() {
 }
 
 gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
-cta=1 ag_cta= rs_cta=
+cta=1 ag_cta= rs_cta= ce=
+ce_default=0,16MiB,4MiB,1MiB,256KiB,64KiB
 size=8192 groups=5 kernels=10 warmup=2 freq=100000
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/02-comm-influence-on-kernels"}
 while (( $# )); do
@@ -61,6 +62,8 @@ while (( $# )); do
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
+            echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
+            echo "  Direct V4 CE multicast with rank 0 self-import. Pause options only affect SM sweeps."
             exit ;;
         --dry-run) dry=true; shift; continue ;;
         --report-only|--nsys-report-only) report_only=true; shift; continue ;;
@@ -75,6 +78,7 @@ while (( $# )); do
         --pause) pause=$2 ;;
         --ag-pause) ag=$2 ;;
         --rs-pause) rs=$2 ;;
+        --ce-granularity|--ce-ag-granularity) ce=$2 ;;
         --size-mib) size=$2 ;;
         --groups) groups=$2 ;;
         --kernels) kernels=$2 ;;
@@ -100,7 +104,10 @@ launch() {
         4)  ag_default=0,512,1024,2048,4096; rs_default=0,256,512,1024,2048 ;;
         8)  ag_default=0,512,1024,1536,3072; rs_default=0,1024,2048,2560,3072 ;;
         16) ag_default=0,2048,2560,3072,3584; rs_default=0,1280,1536,3072,4096,5120 ;;
-        32) ag_default=0,4096,5120,6144,7168,7680; rs_default=0,2048,3072,3584,4096,4608 ;;
+        32)
+            ag_default=0,512,1024,1536,2048,2560,3072,3584,4096,5120,6144,7168,7680
+            rs_default=0,256,512,768,1024,1280,1536,1792,2048,3072,3584,4096,4608
+            ;;
         64) ag_default=0,4096,6144,8192,10240,12288,13312; rs_default=0,6144,7168,7680,8192,8704 ;;
         *) fail "Expected --gpu 4|8|16|32|64 (total GPUs in one NVLS domain)" ;;
     esac
@@ -119,6 +126,28 @@ launch() {
         [[ $val =~ ^[1-9][0-9]{0,8}$ ]] || fail "Expected a positive integer, got $val"
     done
     (( size < 65536 )) || fail "Multimem requires --size-mib < 65536"
+    # Normalize before torchrun so dry-run and the rank manifests describe the same sweep.
+    local shard=$((size * 1048576 / gpu)) part number unit scale bytes ce_bytes= ce_labels=
+    local -a parts
+    [[ $ce != *, ]] || fail "Invalid CE granularity list"
+    IFS=, read -ra parts <<< "${ce:-$ce_default}"
+    for part in "${parts[@]}"; do
+        [[ $part =~ ^(0|[1-9][0-9]{0,10})(KiB|MiB|GiB)?$ ]] || fail "Invalid CE granularity '$part'"
+        number=${BASH_REMATCH[1]}
+        unit=${BASH_REMATCH[2]:-}
+        case $unit in
+            KiB) scale=1024 ;;
+            MiB) scale=1048576 ;;
+            GiB) scale=1073741824 ;;
+            '') scale=1 ;;
+        esac
+        if [[ -z $ce ]] && (( number * scale >= shard )); then continue; fi
+        (( number <= shard / scale )) || fail "CE granularity $part exceeds the $shard byte local shard"
+        bytes=$((number * scale))
+        [[ ,$ce_bytes, != *",$bytes,"* ]] || fail "Duplicate CE granularity $part"
+        ce_bytes+=${ce_bytes:+,}$bytes
+        ce_labels+=${ce_labels:+,}$part
+    done
     (( freq >= 10000 && freq <= 200000 )) || fail "Expected --metric 10000..200000 Hz"
     [[ -z $pause || -z $ag$rs ]] || fail "Choose --pause or per-direction lists"
     ag=${pause:-${ag:-$ag_default}}
@@ -136,13 +165,17 @@ launch() {
     unset NCCL_SYM_CTAS NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0
     case $variant in
-        gemm|gemm_more_wave|rmsnorm) ;;
+        gemm|gemm_more_wave|rmsnorm|rmsnorm_hidden) ;;
         gemm_more_wave_with_margin) export NVTE_EXT_MARGIN_SM=1 ;;
         *) fail "Unknown variant $variant" ;;
     esac
     export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_CUMEM_ENABLE=1
     export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC'
     export NCCL_SYM_CE_THRESHOLD=9223372036854775807 CUDA_DEVICE_MAX_CONNECTIONS=32
+    # V4 requests ZERO per call, bypassing the automatic threshold. Keep the Plan controls on SMs.
+    export NCCL_CE_MC_SELF_IMPORT=1 NCCL_ENQUEUE_REARCH_ENABLE=0
+    export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT
+    unset NCCL_DEBUG_FILE
     export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
     stage=node-config
     if (( nodes > 1 )); then
@@ -163,7 +196,13 @@ launch() {
     if [[ $scope == all || $NODE_RANK == 0 ]]; then profile=true; fi
     echo "GB200 $variant DP=$gpu nodes=$nodes GPU/node=$per_node 1800 MHz CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"
     echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin groups=$groups kernels=$kernels full=$size MiB"
-    echo "solo -> placeholder -> AG($ag) -> RS($rs)"
+    echo "Serial compute: $((kernels - 1)) external event boundaries per graph"
+    case $variant in
+        rmsnorm) echo "Q RMSNorm 98304x256, target=$((152 - margin)) SM" ;;
+        rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((152 - margin)) SM" ;;
+    esac
+    echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
+    echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
     if ! $dry; then
         stage=mcore
         resolve_mcore
@@ -200,7 +239,7 @@ launch() {
     command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
         "$dir/benchmark.py" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
-        --ag-cta "$ag_cta" --rs-cta "$rs_cta"
+        --ag-cta "$ag_cta" --rs-cta "$rs_cta" --ce-granularity-bytes "$ce_bytes"
         --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --metric "$freq" --out "$out")
     if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
     stage=results
@@ -216,15 +255,18 @@ launch() {
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
     export TORCH_EXTENSIONS_DIR="$out/extensions"
+    export NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
     {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
+        echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
         git -C "$root" rev-parse HEAD
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD
         sha256sum "$FSDP3_PERSISTENT_NCCL_LIB" "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} \
-            "$metrics" "$dir"/*.py "$dir"/*.sh "$root/examples/gb200/hbm-conflict"/{analyse_ce_hbm_overlap,ce_multicast}.py
+            "$metrics" "$dir"/*.py "$dir"/*.sh "$dir"/*.cc \
+            "$root/examples/gb200/hbm-conflict"/{analyse_ce_hbm,analyse_ce_hbm_overlap,ce_multicast}.py
         if $profile; then stage=nsys-version; "$nsys" --version; fi
     } > "$out/command.txt"
     # CUDA ordinals may differ from nvidia-smi indices. Lock only this allocation.
@@ -254,6 +296,11 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     stage=clock-reset
     release_clocks
     locked=false
+    if (( NODE_RANK == 0 )); then
+        stage=ce-self-import
+        grep -hE 'CE multicast rank 0 self-imported (FABRIC|POSIX_FD) handle' "$out"/nccl-*.log ||
+            fail "Missing rank 0 multicast self-import evidence. Check persistent NCCL v4-wait and nccl-*.log"
+    fi
     if $profile; then
         stage=nsys-report
         [[ -s $report.nsys-rep ]] || fail "Missing or empty Nsys report: $report.nsys-rep"
