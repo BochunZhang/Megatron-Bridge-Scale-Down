@@ -1,4 +1,4 @@
-# GB200 上 fake AG / RS 对 GEMM 和 RMSNorm 的影响
+# GB200 和 H800 上 fake AG / RS 对 GEMM 和 RMSNorm 的影响
 
 沿用 [02 的算子、调度和采样](../02-comm-influence-on-kernels/README.md)。各 rank 依次运行独跑、单 CTA 占位、fake AG 和 fake RS，所有 rank 采用相同的 pause。每组只运行一个方向的 persistent Plan，不执行 CE AG。
 
@@ -9,7 +9,43 @@
 
 每轮每个 warp 处理 4096 B。pause 为 0 时仍保留这些读写依赖，检查结束后直接进入下一轮。前后零散字节也采用 fake 路径，沿用原来的尾部节奏。AG 仍会写入 multicast 目标，RS 仍会读取参与归约的输入，Plan 描述符和同步标志也有访存。寄存器依赖可以从 SASS 核对，实际 scoreboard stall 和 HBM 流量需要在目标 GPU 上测量。
 
-## 构建与运行
+## H800 单机 4 卡或 8 卡
+
+默认 8 卡。四个算子都预留 1 SM，覆盖独跑、占位、AG 和 RS。两个 GEMM 设置 `NVTE_EXT_MARGIN_SM=1`，向 TE 请求 131 SM。RMSNorm 的前后向 margin 均为 1，只执行前向。O dX 只测带 margin 的版本。保留完整 CUDA Graph 和通信先启动的依赖，独立算子没有训练层间同步。
+
+| 入口后缀 | 形状 | 算子 |
+|---|---|---|
+| `gemm_with_margin` | 4096 × 17408 × 5120 | FC2 dX |
+| `gemm_more_wave_with_margin` | 4096 × 6144 × 5120 | O dX |
+| `rmsnorm` | 98304 × 256 | Q RMSNorm |
+| `rmsnorm_hidden` | 4096 × 5120 | Hidden RMSNorm |
+
+默认扫描在原有短周期基础上补齐 4096、8192、16384，单位为 SM cycles。DP8 的 AG 为 `0,512,1024,1536,3072,4096,8192,16384`，RS 为 `0,1024,2048,2560,3072,4096,8192,16384`。每个算子共 18 个配置。所有 rank 同步切换 pause，RS 固定在寄存器检查后暂停。可用 `--pause` 或 `--ag-pause` 和 `--rs-pause` 自定义。
+
+```bash
+d=examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels
+bash "$d/h800.sbatch" --dry-run profile
+bash "$d/run_h800_fake_comm_influence_on_gemm_with_margin.sh" --gpu 8 --dry-run
+```
+
+H800 使用 V6 的 `build-sm_90`，在环境中通过 `NCCL_PREFIX` 指定 SDK。只监测频率，GPU 节点只采集报告。沿用 [04 的 GH100 计数器](../04-rank0-pause-influence/h800-user-data.config)，在所有可见卡上采集 DRAM sector 和 NVLink 用户字节。用 `bash "$d/simplify.sh" "$RESULTS_ROOT/h800"` 打包，在本地用 `uv run --no-sync python "$d/analyse.py" REPORT.zip` 分析。H800 数据不计算 GB200 峰值百分比。
+
+### SuperPOD
+
+每次使用新的共享作业目录和独立 Git 工作树。按 [04 的 SuperPOD 说明](../04-rank0-pause-influence/README.md#superpod) 准备 `bridge/`、`mcore/`、`sources.txt` 和环境变量。另从 NVIDIA NCCL 的 origin 检出干净的 `v2.32.3-1` 到 `nccl/`，将 Bridge 与 NCCL 两行来源写入 `sdk-sources.txt`，格式为绝对路径、分支或标签、完整 SHA。提交前核实来源和独立的 MCore 构建路径。
+
+```bash
+job=bridge/examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/h800.sbatch
+sdk=$(sbatch --parsable -A "$HPC_ACCOUNT" -p cpu -N1 -n1 -c8 -t 01:00:00 "$job" "$HOPPER_ENV" sdk)
+cpu=$(sbatch --parsable -A "$HPC_ACCOUNT" -p cpu -N1 -n1 -c8 -t 00:30:00 \
+    --dependency="afterok:$sdk" --kill-on-invalid-dep=yes "$job" "$HOPPER_ENV" build)
+sbatch -A "$HPC_ACCOUNT" -p normal -N1 -n1 -c32 --gpus-per-node=8 --mem=256G -t 00:30:00 \
+    --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "$job" "$HOPPER_ENV" profile
+```
+
+`sdk` 编译并校验 V6，`build` 编译并检查两次扩展加载，`profile` 在 GPU 上复核后跑完整扫描。若只需要四档 `0,4096,8192,16384`，把最后一个参数换成 `profile-margin1`。
+
+## GB200 构建与运行
 
 从 Bridge 根目录执行。使用与 02 相同的 GB200、NVLS、PyTorch、TE、Nsys 和锁频环境。MCore 需要带 `MultimemGraphBatch` 和 `ncclMultimemPlanRecordFirst` 的分支，例如 `core_v0.19.0_scale_down` 的 `b5c7b6db81927c2bff48b41617f144f43564ce91`。可用 `MEGATRON_LM_DIR` 指定。
 

@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compress GB200 Nsys reports and run metadata into a single ZIP for download."""
+"""Compress GB200 or H800 Nsys reports and run metadata for download."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ def _runs(source: Path, args: argparse.Namespace) -> list[Path]:
     elif source.name.startswith("comm_influence_on_"):
         candidates = source.glob("dp*")
     else:
-        base = source / "gb200" if (source / "gb200").is_dir() else source
-        candidates = base.glob("comm_influence_on_*/dp*")
+        platforms = [source / p for p in ("gb200", "h800") if (source / p).is_dir()]
+        candidates = (run for base in platforms or [source] for run in base.glob("comm_influence_on_*/dp*"))
     filters = args.gpu, args.ag_cta, args.rs_cta
     runs = []
     for path in candidates:
@@ -56,7 +56,11 @@ def _pack(args: argparse.Namespace) -> None:
     )
     single_node = source if re.fullmatch(r"node\d+", source.name) else None
     runs = _runs(source.parent if single_node else source, args)
-    name = f"gb200-comm-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    platforms = {run.parent.parent.name for run in runs}
+    if len(platforms) > 1:
+        raise ValueError("Select a single platform directory (gb200 or h800)")
+    platform = "h800" if platforms == {"h800"} else "gb200"
+    name = f"{platform}-comm-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
     output = args.output or source / name
     if output.suffix != ".zip" or output.exists() or output.is_symlink():
         raise ValueError(f"Expected a new .zip file: {output}")
@@ -67,7 +71,7 @@ def _pack(args: argparse.Namespace) -> None:
         staging = Path(temp) / output.name
         with ZipFile(staging, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
             for run in runs:
-                prefix = Path("gb200") / run.parent.name / run.name
+                prefix = Path(platform) / run.parent.name / run.name
                 nodes = sorted(
                     p for p in run.iterdir() if p.is_dir() and not p.is_symlink() and re.fullmatch(r"node\d+", p.name)
                 )

@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 comm=real
+platform=gb200
 experiment=02-comm-influence-on-kernels
 if [[ $1 == --fake-comm ]]; then
     comm=fake
     experiment=05-fake-comm-influence-on-kernels
     shift
+    if [[ ${1:-} == h800 ]]; then platform=h800; shift; fi
 fi
 variant=$1
 shift
@@ -51,6 +53,16 @@ resolve_mcore() {
 source "$dir/../benchmark_sync.sh"
 
 gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
+model_name=GB200 sm_count=152 clock_policy="1800 MHz"
+if [[ $platform == h800 ]]; then
+    model_name=H800 sm_count=132 clock_policy="monitor clocks only"
+    gpu=8 report_only=true
+    export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID
+    case $variant in
+        gemm_with_margin|gemm_more_wave_with_margin|rmsnorm|rmsnorm_hidden) ;;
+        *) fail "H800 requires one of the four margin-1 workloads" ;;
+    esac
+fi
 cta=1 ag_cta= rs_cta= ce=
 ce_default=0,16MiB,4MiB,1MiB,256KiB,64KiB
 size=8192 groups=5 kernels=10 warmup=2 freq=100000
@@ -58,7 +70,10 @@ results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/$experiment"}
 while (( $# )); do
     case $1 in
         --help|-h)
-            echo "GB200 $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
+            echo "$model_name $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
+            if [[ $platform == h800 ]]; then
+                echo "  H800 single node, 4 or 8 GPUs (default 8), margin 1. Capture only, analyse locally."
+            fi
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
@@ -96,7 +111,10 @@ while (( $# )); do
     esac
     shift 2
 done
-base_dir="$results/gb200/comm_influence_on_$variant"
+base_dir="$results/$platform/comm_influence_on_$variant"
+if [[ $platform == h800 && ( $nodes != 1 || ! $gpu =~ ^(4|8)$ ) ]]; then
+    fail "H800 requires 4 or 8 GPUs on a single node"
+fi
 if [[ $comm == fake ]]; then
     [[ -z $ce ]] || fail "CE granularity is not applicable to fake AG/RS"
     ce_default=
@@ -133,6 +151,13 @@ launch() {
     done
     # AG and RS are separate sweeps. Keep one RMSNorm launch geometry across all cases.
     margin=$((ag_cta > rs_cta ? ag_cta : rs_cta))
+    if [[ $platform == h800 ]]; then
+        # Preserve the original short sweep, including the existing DP4 AG 4096 point.
+        margin=1
+        if [[ $gpu == 8 ]]; then ag_default+=,4096; fi
+        ag_default+=,8192,16384
+        rs_default+=,4096,8192,16384
+    fi
     cta_tag="ag${ag_cta}-rs${rs_cta}"
     [[ $scope == node0 || $scope == all ]] || fail "Expected --nsys node0|all"
     for val in "$groups" "$kernels" "$size" "$warmup" "$freq"; do
@@ -179,6 +204,9 @@ launch() {
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0
     case $variant in
         gemm|gemm_more_wave|rmsnorm|rmsnorm_hidden) ;;
+        gemm_with_margin)
+            [[ $platform == h800 ]] || fail "gemm_with_margin is H800 only"
+            export NVTE_EXT_MARGIN_SM=1 ;;
         gemm_more_wave_with_margin) export NVTE_EXT_MARGIN_SM=1 ;;
         *) fail "Unknown variant $variant" ;;
     esac
@@ -187,6 +215,8 @@ launch() {
     export NCCL_SYM_CE_THRESHOLD=9223372036854775807 CUDA_DEVICE_MAX_CONNECTIONS=32
     # V4 requests ZERO per call, bypassing the automatic threshold. Keep the Plan controls on SMs.
     export NCCL_CE_MC_SELF_IMPORT=1 NCCL_ENQUEUE_REARCH_ENABLE=0
+    # No CE on H800. Let NCCL choose its native handle policy for the NVLS domain.
+    if [[ $platform == h800 ]]; then export NCCL_CE_MC_SELF_IMPORT=-1; fi
     export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT
     unset NCCL_DEBUG_FILE
     export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
@@ -198,18 +228,21 @@ launch() {
     else
         export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
     fi
-    resolve_benchmark_nccl "$comm"
+    resolve_benchmark_nccl "$comm" "$platform"
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
     metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+    if [[ $platform == h800 ]]; then metrics="$dir/../04-rank0-pause-influence/h800-user-data.config"; fi
     profile=false
     if [[ $scope == all || $NODE_RANK == 0 ]]; then profile=true; fi
-    echo "GB200 $variant DP=$gpu nodes=$nodes GPU/node=$per_node 1800 MHz CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"
+    echo "$model_name $variant DP=$gpu nodes=$nodes GPU/node=$per_node $clock_policy CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"
     echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin groups=$groups kernels=$kernels full=$size MiB"
     echo "Serial compute: $((kernels - 1)) external event boundaries per graph"
     case $variant in
-        rmsnorm) echo "Q RMSNorm 98304x256, target=$((152 - margin)) SM" ;;
-        rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((152 - margin)) SM" ;;
+        gemm_with_margin) echo "FC2 dX 4096x17408x5120, target=$((sm_count - 1)) SM" ;;
+        gemm_more_wave_with_margin) echo "O dX 4096x6144x5120, target=$((sm_count - 1)) SM" ;;
+        rmsnorm) echo "Q RMSNorm 98304x256, target=$((sm_count - margin)) SM" ;;
+        rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((sm_count - margin)) SM" ;;
     esac
     if [[ $comm == fake ]]; then
         echo "solo -> placeholder -> fake AG($ag) -> fake RS($rs) [after-stg: after register XOR]"
@@ -226,9 +259,9 @@ launch() {
         stage=gpu-inventory
         inventory=$(bash "$common/nvidia_gpu_info.sh")
         IFS=$'\t' read -r model visible <<< "$inventory"
-        [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
+        [[ $model == *"$model_name"* && $visible == "$per_node" ]] || fail "Expected $per_node visible $model_name GPUs, got $inventory"
         stage=nccl
-        check_benchmark_nccl
+        check_benchmark_nccl "$platform"
         if (( nodes > 1 )); then
             stage=gloo
             source "$common/gloo_socket_ifname.sh"
@@ -240,7 +273,7 @@ launch() {
     if ! $dry; then echo "Resolving run time for node $NODE_RANK of $nodes"; fi
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
-    report="$out/gb200-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
+    report="$out/$platform-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
     if [[ $comm == fake ]]; then report+="-v6-fake"; fi
     command=()
     if $profile; then
@@ -254,7 +287,7 @@ launch() {
     fi
     command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
-        "$dir/benchmark.py" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
+        "$dir/benchmark.py" --platform "$platform" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
         --ag-cta "$ag_cta" --rs-cta "$rs_cta" "${comm_args[@]}"
         --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --rs-pause-position "$rs_pause_position"
         --metric "$freq" --out "$out")
@@ -273,6 +306,9 @@ launch() {
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
     export TORCH_EXTENSIONS_DIR="$out/extensions"
+    if [[ $platform == h800 && -n ${FAKE_COMM_EXTENSIONS_DIR:-} ]]; then
+        export TORCH_EXTENSIONS_DIR=$FAKE_COMM_EXTENSIONS_DIR
+    fi
     export NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
     {
         printf '%q ' "${command[@]}"; echo
@@ -282,6 +318,7 @@ launch() {
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
+        echo "NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0 clock_policy=$clock_policy"
         git -C "$root" rev-parse HEAD
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD
         sha256sum "$FSDP3_PERSISTENT_NCCL_LIB" "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} \
@@ -303,10 +340,12 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     monitor=
     release_clocks() {
         if [[ -n $monitor ]]; then kill "$monitor" 2>/dev/null || true; wait "$monitor" || true; monitor=; fi
-        nvidia-smi -i "$ids" --reset-gpu-clocks
+        if [[ $platform == gb200 ]]; then nvidia-smi -i "$ids" --reset-gpu-clocks; fi
     }
-    stage=clock-lock
-    nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
+    if [[ $platform == gb200 ]]; then
+        stage=clock-lock
+        nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
+    fi
     locked=true
     wait_for_launch
     stdbuf -oL nvidia-smi -i "$ids" --format=csv,nounits -lms 100 \
@@ -328,6 +367,9 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
         stage=nsys-report
         [[ -s $report.nsys-rep ]] || fail "Missing or empty Nsys report: $report.nsys-rep"
         if $report_only; then
+            if [[ $platform == h800 ]]; then
+                for ((i=0; i<gpu; ++i)); do [[ -s $out/rank$i.json ]] || fail "Missing rank$i.json"; done
+            fi
             echo "Captured $report.nsys-rep for local analysis"
             return
         fi

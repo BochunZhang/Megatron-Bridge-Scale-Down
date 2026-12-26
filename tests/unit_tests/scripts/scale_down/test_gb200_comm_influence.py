@@ -542,7 +542,7 @@ def test_v4_ce_capture(monkeypatch, benchmark):
         bench._ce_ag(lib, 33, task, bg, granularity=4096)
 
 
-def _report(folder, *, ce=(), serial=True):
+def _report(folder, *, ce=(), serial=True, ranks=2):
     path = folder / "trace.sqlite"
     db = sqlite3.connect(path)
     db.executescript("""
@@ -574,7 +574,7 @@ def _report(folder, *, ce=(), serial=True):
         "NVLink TX Requests User Data [Bytes]",
         "NVLink TX Responses User Data [Bytes]",
     ]
-    for rank in (0, 1):
+    for rank in range(ranks):
         cfg = dict(
             variant="gemm_more_wave",
             rank=rank,
@@ -1136,3 +1136,103 @@ def test_fake_analysis_separates_real_and_fake(tmp_path):
     for name in ("kernels", "groups", "samples", "summary"):
         with (tmp_path / f"{name}.csv").open() as stream:
             assert {row["comm_variant"] for row in csv.DictReader(stream)} == {"v6-fake"}
+
+
+@pytest.mark.parametrize("phase", ["profile", "profile-margin1"])
+def test_h800_fake_matrix(phase, monkeypatch):
+    for key in ("NCCL_PREFIX", "FSDP3_PERSISTENT_NCCL_LIB", "NNODES", "RESULTS_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "9")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    output = subprocess.check_output(["bash", FAKE / "h800.sbatch", "--dry-run", phase], text=True)
+    commands = [shlex.split(line) for line in output.splitlines() if "torch.distributed.run" in line]
+    assert [c[c.index("--variant") + 1] for c in commands] == [
+        "gemm_with_margin",
+        "gemm_more_wave_with_margin",
+        "rmsnorm",
+        "rmsnorm_hidden",
+    ]
+    assert output.count("v6-fake/build-sm_90/lib/libnccl.so.2") == 4
+    assert output.count("GEMM margin=1 RMSNorm margin=1") == 2
+    assert output.count("RMSNorm margin=1") == 4 and output.count("target=131 SM") == 4
+    assert "1800 MHz" not in output
+    for cmd in commands:
+        assert "--fake-comm" in cmd and cmd[cmd.index("--platform") + 1] == "h800"
+        assert "--gpu-metrics-devices=cuda-visible" in cmd and "--export=none" in cmd
+        assert any(arg.endswith("/h800-user-data.config") for arg in cmd)
+        assert "/h800/comm_influence_on_" in cmd[cmd.index("--out") + 1]
+        for mode in ("ag", "rs"):
+            pauses = cmd[cmd.index(f"--{mode}-pause") + 1]
+            short = "0,512,1024,1536,3072" if mode == "ag" else "0,1024,2048,2560,3072"
+            assert pauses == (short if phase == "profile" else "0") + ",4096,8192,16384"
+
+
+def test_h800_fake_single_node_and_overrides():
+    cmd = ["bash", FAKE / "suite.sh", "h800", "rmsnorm", "--gpu", "4", "--nnode", "1", "--dry-run"]
+    result = subprocess.check_output(cmd, text=True)
+    assert "fake AG(0,512,1024,2048,4096,8192,16384)" in result
+    assert "fake RS(0,256,512,1024,2048,4096,8192,16384)" in result
+    custom = subprocess.check_output([*cmd, "--cta", "2", "--ag-pause", "0,1", "--rs-pause", "0,42"], text=True)
+    assert "fake AG(0,1) -> fake RS(0,42)" in custom and "RMSNorm margin=1" in custom
+    for args in (["--gpu", "16"], ["--nnode", "2"], ["--rs-pause-position", "before-stg"]):
+        assert subprocess.run([*cmd, *args], capture_output=True).returncode == 2
+    assert subprocess.run([*cmd[:3], "gemm_more_wave", *cmd[4:]], capture_output=True).returncode == 2
+
+
+def test_h800_fake_worker(benchmark, monkeypatch):
+    args = SimpleNamespace(platform="h800", variant="gemm_with_margin", ag_cta=2, rs_cta=1, fake_comm=True)
+    props = SimpleNamespace(name="NVIDIA H800", multi_processor_count=132, major=9, minor=0)
+    for direction in ("FWD", "BWD"):
+        monkeypatch.setenv(f"NVTE_{direction}_LAYERNORM_SM_MARGIN", "1")
+    assert benchmark._validate_platform(args, props, 8) == 1
+    for variant, n in (("gemm_with_margin", 17408), ("gemm_more_wave_with_margin", 6144)):
+        assert benchmark._workload(variant, 0, "cuda:0", rmsnorm_margin=1)[0] == (4096, n, 5120)
+    monkeypatch.setenv("NVTE_FWD_LAYERNORM_SM_MARGIN", "2")
+    with pytest.raises(ValueError, match="MARGIN=1"):
+        benchmark._validate_platform(args, props, 8)
+    monkeypatch.setattr(benchmark.subprocess, "check_output", lambda *a, **kw: "1575")
+    assert benchmark._clock("device", platform="h800") == 1575
+    with pytest.raises(RuntimeError, match="clock"):
+        benchmark._clock("device", platform="gb200")
+
+
+def test_h800_fake_metrics_and_archive(tmp_path):
+    node = tmp_path / "h800/comm_influence_on_gemm_more_wave_with_margin/dp4-ag2-rs4-123/node0"
+    node.mkdir(parents=True)
+    trace = _report(node, ranks=4)
+    for path in node.glob("rank*.json"):
+        cfg = json.loads(path.read_text())
+        cfg.update(
+            platform="h800",
+            variant="gemm_more_wave_with_margin",
+            sm_count=132,
+            clock_policy="observed",
+            comm_variant="v6-fake",
+            rs_pause_site="after-xor",
+            rs_pause_position="after-stg",
+            gemm_margin="1",
+            gemm_sm_target=131,
+            rmsnorm_fwd_margin=1,
+            rmsnorm_bwd_margin=1,
+        )
+        path.write_text(json.dumps(cfg))
+    with sqlite3.connect(trace) as db:
+        db.execute("DELETE FROM GPU_METRICS WHERE metricId IN (0,3,4)")
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET streamId=2 WHERE graphNodeId=2 AND correlationId>1")
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    with (node / "summary.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 16 and {r["platform"] for r in rows} == {"h800"}
+    assert "c2c_rx_user_gbps" not in rows[0] and "dram_total_pct_of_nominal" not in rows[0]
+    assert all(r["gemm_sm_target"] == "131" and not r["waves_model"] for r in rows)
+    assert float(rows[0]["dram_total_gbps"]) == 400
+    with sqlite3.connect(trace) as db:
+        db.execute("DELETE FROM GPU_METRICS WHERE typeId=256 AND metricId=5")
+    assert "Invalid HBM/NVLink sample" in _analyse(trace).stderr
+    (node / "trace.nsys-rep").write_bytes(b"fixture")
+    assert _simplify(tmp_path).returncode == 0
+    with ZipFile(next(tmp_path.glob("h800-*.zip"))) as archive:
+        assert json.loads(archive.read("manifest.json"))["reports"] == [
+            (node / "trace.nsys-rep").relative_to(tmp_path).as_posix()
+        ]

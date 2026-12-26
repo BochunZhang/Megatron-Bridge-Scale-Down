@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay a GB200 compute group with real (02) or synthetic (05) persistent collectives."""
+"""Replay a compute group with real (02) or synthetic (05) persistent collectives."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _workload(variant, count, device, *, rmsnorm_margin):
     elif variant == "rmsnorm_hidden":
         m, n, k = 4096, 5120, 0
     else:
-        m, n, k = 4096, 17408 if variant == "gemm" else 6144, 5120
+        m, n, k = 4096, 17408 if variant in ("gemm", "gemm_with_margin") else 6144, 5120
     # Rotate disjoint operands within each replay.
     calls, checks = [], []
     for _ in range(count):
@@ -196,21 +196,38 @@ def _capture(*, calls, mode, pause, ctas, placeholder, lib, entry_bytes, group, 
     return graph, plan
 
 
-def _clock(uuid):
+def _clock(uuid, *, platform="gb200"):
     mhz = subprocess.check_output(
         ["nvidia-smi", "-i", f"GPU-{uuid}", "--query-gpu=clocks.current.sm", "--format=csv,noheader,nounits"],
         text=True,
     ).strip()
-    if mhz != "1800":
-        raise RuntimeError(f"Expected 1800 MHz, observed {mhz} on GPU-{uuid}")
+    if int(mhz) <= 0 or (platform == "gb200" and mhz != "1800"):
+        raise RuntimeError(f"Unexpected {platform} clock {mhz} MHz on GPU-{uuid}")
     return int(mhz)
+
+
+def _validate_platform(args, props, world):
+    hopper = args.platform == "h800"
+    sm_count = 132 if hopper else 152
+    if args.platform.upper() not in props.name or props.multi_processor_count != sm_count:
+        raise RuntimeError(f"Expected {sm_count}-SM {args.platform}, got {props}")
+    if hopper:
+        if not args.fake_comm or (props.major, props.minor) != (9, 0) or world not in (4, 8):
+            raise ValueError("H800 requires 4 or 8 SM90 GPUs and fake communication")
+        if args.variant not in ("gemm_with_margin", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden"):
+            raise ValueError("Expected an H800 margin-1 workload")
+        for name in ("NVTE_FWD_LAYERNORM_SM_MARGIN", "NVTE_BWD_LAYERNORM_SM_MARGIN"):
+            if os.getenv(name) != "1":
+                raise ValueError(f"Expected {name}=1 on H800")
+    elif args.variant == "gemm_with_margin":
+        raise ValueError("gemm_with_margin requires H800")
+    return 1 if hopper else max(args.ag_cta, args.rs_cta)
 
 
 def _run(args, device, cleanup):
     rank = dist.get_rank()
     props = torch.cuda.get_device_properties(device)
-    if "GB200" not in props.name or props.multi_processor_count != 152:
-        raise RuntimeError(f"Expected 152-SM GB200, got {props}")
+    rmsnorm_margin = _validate_platform(args, props, dist.get_world_size())
     uuid = str(props.uuid).removeprefix("GPU-")
     os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ["FSDP3_PERSISTENT_NCCL_LIB"]
     lib = _loaded_nccl()
@@ -225,7 +242,7 @@ def _run(args, device, cleanup):
         _bind_ce(lib)
         check_collective = _check_collective
     ctas = {"solo": 0, "placeholder": 1, "ag": args.ag_cta, "rs": args.rs_cta}
-    rmsnorm_margin = max(args.ag_cta, args.rs_cta)
+    reserve_gemm_sm = args.variant in ("gemm_with_margin", "gemm_more_wave_with_margin")
     cases = [("solo", 0), ("placeholder", 0)]
     for mode, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
         cases.extend((mode, int(cycles)) for cycles in values.split(","))
@@ -235,6 +252,9 @@ def _run(args, device, cleanup):
         raise ValueError(f"Invalid or duplicate CE chunk sizes for {shard_bytes} bytes: {granularities}")
     cases.extend(("ce_ag", n) for n in granularities)
     cfg = {
+        "platform": args.platform,
+        "sm_count": props.multi_processor_count,
+        "clock_policy": "observed" if args.platform == "h800" else "locked_1800",
         "variant": args.variant,
         "cases": cases,
         "groups": args.groups,
@@ -246,13 +266,14 @@ def _run(args, device, cleanup):
         "warmup": args.warmup,
         "world": dist.get_world_size(),
         "gemm_margin": os.getenv("NVTE_EXT_MARGIN_SM"),
-        "gemm_sm_target": 151 if args.variant == "gemm_more_wave_with_margin" else None,
+        "gemm_sm_target": props.multi_processor_count - 1 if reserve_gemm_sm else None,
         "ag_ctas": args.ag_cta,
         "rs_ctas": args.rs_cta,
         "ce_mc_self_import": int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
         "ce_backend": None if args.fake_comm else "direct",
         "ce_granularities_bytes": granularities,
         "rmsnorm_fwd_margin": rmsnorm_margin,
+        "rmsnorm_bwd_margin": int(os.environ["NVTE_BWD_LAYERNORM_SM_MARGIN"]),
         "rmsnorm_bwd_executed": False,
         "torch": torch.__version__,
         "te": transformer_engine.__version__,
@@ -266,9 +287,7 @@ def _run(args, device, cleanup):
     dist.all_gather_object(configs, cfg)
     if any(other != cfg for other in configs):
         raise ValueError("Inconsistent schedule, libraries or margins across nodes")
-    if tuple(cfg["nccl"][:3]) != (2, 32, 3) or cfg["gemm_margin"] != (
-        "1" if args.variant == "gemm_more_wave_with_margin" else None
-    ):
+    if tuple(cfg["nccl"][:3]) != (2, 32, 3) or cfg["gemm_margin"] != ("1" if reserve_gemm_sm else None):
         raise RuntimeError(f"Unexpected NCCL or GEMM configuration: {cfg}")
 
     options = dist.ProcessGroupNCCL.Options()
@@ -344,7 +363,7 @@ def _run(args, device, cleanup):
         if task is not None:
             check_collective(task, group)
 
-    cfg.update(rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_clock(uuid))
+    cfg.update(rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_clock(uuid, platform=args.platform))
     dist.barrier()
     torch.cuda.profiler.start()
     dist.barrier()
@@ -357,7 +376,7 @@ def _run(args, device, cleanup):
                 torch.cuda.synchronize()
     dist.barrier()
     torch.cuda.profiler.stop()
-    cfg["sm_mhz_after"] = _clock(uuid)
+    cfg["sm_mhz_after"] = _clock(uuid, platform=args.platform)
     for task in tasks.values():
         check_collective(task, group)
     for output, expected in checks:
@@ -371,6 +390,7 @@ def _run(args, device, cleanup):
 def main() -> None:
     """Launch one worker per GPU from suite.sh."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("gb200", "h800"), default="gb200")
     for name in ("variant", "ag-pause", "rs-pause"):
         parser.add_argument(f"--{name}", required=True)
     backend = parser.add_mutually_exclusive_group(required=True)

@@ -45,6 +45,13 @@ _TABLES = (
 )
 _COMM = "ncclSymkDevKernel_Persistent_Multimem_Plan"
 _RMSNORM_SHAPES = {"rmsnorm": (98304, 256, 0), "rmsnorm_hidden": (4096, 5120, 0)}
+_H800_SHAPES = {
+    "gemm_with_margin": (4096, 17408, 5120),
+    "gemm_more_wave_with_margin": (4096, 6144, 5120),
+    **_RMSNORM_SHAPES,
+}
+_H800_COUNTERS = {key: names for key, names in _TRAFFIC_COUNTERS.items() if not key.startswith("c2c_")}
+_H800_RAW = {name for names in _H800_COUNTERS.values() for name in names}
 _LAUNCHES = """
     SELECT COALESCE(v.text, t.value), r.globalTid >> 24, r.correlationId
     FROM NVTX_EVENTS v LEFT JOIN StringIds t ON v.textId=t.id
@@ -256,7 +263,8 @@ def _split_nodes(nodes, mode, cfg):
     if (
         any(n["end"] <= n["start"] for n in nodes)
         or len({n["graphId"] for n in nodes}) != 1
-        or len({n["streamId"] for n in ops}) != 1
+        # H800 graph replay can assign different streams across external event boundaries.
+        or (cfg.get("platform") != "h800" and len({n["streamId"] for n in ops}) != 1)
         or len({n["graphNodeId"] for n in ops}) != len(ops)
         or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
     ):
@@ -287,18 +295,38 @@ def _read_metrics(db, windows):
     return samples
 
 
-def _metrics(samples, ops, period):
+def _hopper_traffic(counts, duration):
+    # No C2C counters, SM Active or GB200 peak-bandwidth denominators on H800.
+    totals = {
+        "dram_total": counts["dram_read"] + counts["dram_write"],
+        "nvlink_total_user": counts["nvlink_rx_user"] + counts["nvlink_tx_user"],
+    }
+    values = {}
+    for key, count in (counts | totals).items():
+        values[f"{key}_bytes"] = count
+        values[f"{key}_gbps"] = count / duration
+    return values
+
+
+def _metrics(samples, ops, period, *, platform="gb200"):
     raw = _sample_values(samples)
+    hopper = platform == "h800"
+    counters = _H800_COUNTERS if hopper else _TRAFFIC_COUNTERS
+    required = _H800_RAW if hopper else _RAW_METRICS
     rows = []
     # The .sum counters describe [timestamp, next timestamp). Discard partial edges.
     for start, end in pairwise(sorted(raw)):
         values = raw[start]
-        if values.keys() != _RAW_METRICS or any(v is None or not math.isfinite(v) or v < 0 for v in values.values()):
+        if values.keys() != required or any(v is None or not math.isfinite(v) or v < 0 for v in values.values()):
             raise ValueError(f"Invalid HBM/NVLink sample at {start} ns")
         counts = {
             key: sum(values[n] for n in names) * (32 if key.startswith("dram_") else 1)
-            for key, names in _TRAFFIC_COUNTERS.items()
+            for key, names in counters.items()
         }
+        if hopper:
+            traffic = _hopper_traffic(counts, end - start)
+        else:
+            traffic = {"sm_active_pct": values["SM Active"], **_traffic_metrics(counts, end - start)}
         hits = [i for i, op in enumerate(ops, 1) if op["start"] < end and start < op["end"]]
         index = None
         if len(hits) == 1:
@@ -310,10 +338,9 @@ def _metrics(samples, ops, period):
                 index=index,
                 start_ns=start,
                 end_ns=end,
-                sm_active_pct=values["SM Active"],
                 rx_requests_bytes=values["NVLink RX Requests User Data"],
                 tx_responses_bytes=values["NVLink TX Responses User Data"],
-                **_traffic_metrics(counts, end - start),
+                **traffic,
             )
         )
     times = [ops[0]["start"], *sorted(raw), ops[-1]["end"]]
@@ -328,11 +355,11 @@ def _rates(shape, ns):
     return {"us": ns / 1000, "logical_gbps": size / ns, "tflops": 2 * m * n * k / ns / 1000 if k else None}
 
 
-def _geometry(op):
+def _geometry(op, *, platform="gb200"):
     grid, cluster, slots = op["grid"], op["cluster"], op["slots"]
     # Only the measured 2-CTA / one CTA per SM geometry supports this specific sensitivity model.
     waves = after = None
-    if cluster == 2 and slots == 76 and op["smem"] > 116736:
+    if platform == "gb200" and cluster == 2 and slots == 76 and op["smem"] > 116736:
         waves = math.ceil(grid / (2 * slots))
         after = math.ceil(grid / (2 * (slots - 1)))
     return dict(
@@ -365,6 +392,7 @@ def _summarize(groups):
             k: first[k]
             for k in (
                 "variant",
+                "platform",
                 "comm_variant",
                 "compute_sync",
                 "rs_pause_position",
@@ -429,7 +457,27 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     if variants not in ({"real"}, {"v6-fake"}):
         raise ValueError(f"Unknown or inconsistent communication variant: {variants}")
     comm_variant = variants.pop()
+    platforms = {cfg.get("platform", "gb200") for cfg in cfgs.values()}
+    if platforms not in ({"h800"}, {"gb200"}):
+        raise ValueError(f"Unknown or inconsistent GPU platform: {platforms}")
+    platform = platforms.pop()
     for rank, cfg in cfgs.items():
+        if platform == "h800":
+            shape = _H800_SHAPES.get(cfg["variant"])
+            if (
+                comm_variant != "v6-fake"
+                or compute_sync != "external_event"
+                or cfg["world"] not in (4, 8)
+                or set(cfgs) != set(range(cfg["world"]))
+                or cfg.get("sm_count") != 132
+                or cfg.get("clock_policy") != "observed"
+                or tuple(cfg["shape"]) != shape
+                or cfg.get("gemm_sm_target") != (131 if shape[2] else None)
+                or cfg.get("gemm_margin") != ("1" if shape[2] else None)
+                or cfg.get("rmsnorm_fwd_margin") != 1
+                or cfg.get("rmsnorm_bwd_margin") != 1
+            ):
+                raise ValueError(f"Expected a complete H800 V6 margin-1 run, check rank {rank}")
         if comm_variant == "v6-fake" and (
             rs_pause_position != "after-stg"
             or cfg.get("rs_pause_site") != "after-xor"
@@ -491,6 +539,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             ce = mode == "ce_ag"
             label = dict(
                 variant=cfg["variant"],
+                platform=platform,
                 comm_variant=comm_variant,
                 compute_sync=compute_sync,
                 rs_pause_position=rs_pause_position,
@@ -510,7 +559,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
                 ce_granularity_bytes=value if ce else None,
                 ce_chunks=bg["chunks"] if ce else None,
             )
-            rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"])
+            rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"], platform=platform)
             if writer is None:
                 writer = csv.DictWriter(f, fieldnames=[*label, *rows[0]])
                 writer.writeheader()
@@ -520,7 +569,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             total = sum(op["end"] - op["start"] for op in ops)
             gaps = sum(max(0, b["start"] - a["end"]) for a, b in pairwise(ops))
             overlap = max(0, min(end_ns, bg["end"]) - max(start_ns, bg["start"])) if bg else 0
-            geometry = _geometry(ops[0])
+            geometry = _geometry(ops[0], platform=platform)
             for index, op in enumerate(ops, 1):
                 start, end = op["start"], op["end"]
                 duration = end - start
@@ -544,8 +593,12 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             # Keep actual DMA activity separate so gaps do not inflate payload coverage.
             ce_busy = overlap_ns(start_ns, end_ns, bg["busy"]) if ce else None
             ce_gap = comm_ns - sum(end - start for start, end in bg["busy"]) if ce else None
-            counters = _weighted_metrics(rows)
             sampled_ns = rows[-1]["end_ns"] - rows[0]["start_ns"]
+            if platform == "h800":
+                counts = {k: sum(row[f"{k}_bytes"] for row in rows) for k in _H800_COUNTERS}
+                counters = _hopper_traffic(counts, sampled_ns)
+            else:
+                counters = _weighted_metrics(rows)
             for channel in ("rx_requests", "tx_responses"):
                 counters[f"{channel}_gbps"] = sum(row[f"{channel}_bytes"] for row in rows) / sampled_ns
             valid = bg is None or (overlap == span and (not ce or ce_busy > 0))

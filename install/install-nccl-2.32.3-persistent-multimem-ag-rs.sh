@@ -251,7 +251,9 @@ for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persis
     echo "$kernel $info"
 done
 echo "Library: $lib"
-if [[ "$mode" == build && "$arch" == sm_90 && -z "$proxy_dir" ]]; then proxy_dir="$build_dir/ce-proxy"; fi
+if [[ "$mode" == build && "$arch" == sm_90 && -z "$proxy_dir" && $fake_comm == false ]]; then
+    proxy_dir="$build_dir/ce-proxy"
+fi
 if [[ -n $proxy_dir ]]; then
     CUDA_HOME="$cuda_home" NCCL_PREFIX="$build_dir" bash "$script_dir/build-persistent-ce-proxy.sh" "$proxy_dir"
 fi

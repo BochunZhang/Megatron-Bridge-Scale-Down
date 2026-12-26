@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Sourced by the GB200 suites. Keep the phase visible to the EXIT trap even
+# Sourced by the motivation suites. Keep the phase visible to the EXIT trap even
 # when a build, metadata check or clock lock fails before torchrun starts.
 sync_phase=
 rs_pause_position=after-stg
@@ -18,18 +18,31 @@ resolve_benchmark_nccl() {
         *) fail "Expected --rs-pause-position before-stg|after-stg" ;;
     esac
     if [[ $persistent_version != v4-wait ]]; then sdk+="-$persistent_version"; fi
-    local lib="${sdk}-qwen03/build/lib/libnccl.so.2"
-    if [[ ! -f $lib ]]; then lib="$sdk/build/lib/libnccl.so.2"; fi
+    local build=build
+    if [[ ${2:-gb200} == h800 ]]; then build=build-sm_90; fi
+    local lib="${sdk}-qwen03/$build/lib/libnccl.so.2"
+    if [[ ! -f $lib ]]; then lib="$sdk/$build/lib/libnccl.so.2"; fi
+    if [[ $build == build-sm_90 && -n ${NCCL_PREFIX:-} ]]; then lib="${NCCL_PREFIX%/}/lib/libnccl.so.2"; fi
     export FSDP3_PERSISTENT_NCCL_LIB=${FSDP3_PERSISTENT_NCCL_LIB:-$lib}
     echo "rs_pause_position=$rs_pause_position NCCL=$persistent_version lib=$FSDP3_PERSISTENT_NCCL_LIB"
 }
 
 check_benchmark_nccl() {
+    local arch=sm_100
+    if [[ ${1:-gb200} == h800 ]]; then
+        arch=sm_90
+        local prefix=${FSDP3_PERSISTENT_NCCL_LIB%/lib/libnccl.so.2}
+        [[ $prefix == */build-sm_90 && $FSDP3_PERSISTENT_NCCL_LIB == "$prefix/lib/libnccl.so.2" ]] ||
+            fail "Expected a build-sm_90/lib/libnccl.so.2 for H800"
+        if [[ -n ${NCCL_PREFIX:-} ]]; then
+            [[ "$prefix" -ef "$NCCL_PREFIX" ]] || fail "H800 NCCL_PREFIX and FSDP3_PERSISTENT_NCCL_LIB disagree"
+        fi
+    fi
     local marker="NCCL version 2.32.3-persistent-multimem-ag-rs-$persistent_version+cuda"
     if [[ ! -f $FSDP3_PERSISTENT_NCCL_LIB ]] || ! LC_ALL=C grep -aqF "$marker" "$FSDP3_PERSISTENT_NCCL_LIB"; then
         local build_args="--rs-pause-position $rs_pause_position"
         if [[ $persistent_version == v6-fake ]]; then build_args+=" --fake-comm"; fi
-        fail "Expected $persistent_version for $rs_pause_position at $FSDP3_PERSISTENT_NCCL_LIB. Check FSDP3_PERSISTENT_NCCL_LIB or run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 $build_args"
+        fail "Expected $persistent_version for $rs_pause_position at $FSDP3_PERSISTENT_NCCL_LIB. Check FSDP3_PERSISTENT_NCCL_LIB or run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch $arch $build_args"
     fi
 }
 
