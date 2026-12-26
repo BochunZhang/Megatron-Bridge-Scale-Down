@@ -22,7 +22,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from rank0_workloads import NCCL_DIR, SHAPES, experiment_identity, gemm_margin
+from rank0_workloads import NCCL_DIR, SHAPES, SM_COUNTS, experiment_identity, gemm_margin
 
 
 _LOG = logging.getLogger(__name__)
@@ -58,19 +58,28 @@ _COUNTERS = {
 
 def _validate(cfg: dict) -> None:
     variant, directions = experiment_identity(cfg)
+    platform = cfg.get("platform", "gb200")
+    sms = SM_COUNTS[platform]
+    if platform == "h800" and (cfg["world"] not in (4, 8) or "variant" not in cfg):
+        raise ValueError("Expected a single-node H800 run")
+    if "platform" in cfg and (
+        cfg.get("sm_count") != sms or cfg.get("clock_policy") != ("observed" if platform == "h800" else "locked_1800")
+    ):
+        raise ValueError(f"Unexpected {platform} SM count or clock policy")
     if (
         tuple(cfg["shape"]) != SHAPES[variant]
         or not cfg["cuda_graph"]
         or not cfg["launch_comm_first"]
         or cfg["compute_sync"] != "external_event"
         or cfg["gemm_margin"] != gemm_margin(variant)
-        or cfg.get("gemm_sm_target") != (151 if gemm_margin(variant) else None)
+        or cfg.get("gemm_sm_target") != (sms - 1 if gemm_margin(variant) else None)
         or cfg["plan_entry_bytes"] != 112
     ):
         raise ValueError(f"Unexpected rank 0 configuration for {variant}")
     if "variant" in cfg or "rs" in directions or "nccl_dir" in cfg:
+        sdk = cfg.get("nccl_dir", "")
         if (
-            cfg.get("nccl_dir") != NCCL_DIR
+            (Path(sdk).name != "build-sm_90" if platform == "h800" else sdk != NCCL_DIR)
             or cfg.get("rs_pause_position") != "after-stg"
             or not re.fullmatch("[0-9a-f]{64}", cfg.get("nccl_sha256", ""))
             or cfg["nccl"][:3] != [2, 32, 3]
@@ -108,7 +117,8 @@ def _validate(cfg: dict) -> None:
                 values if rank == 0 else [0] * len(values)
             ):
                 raise ValueError(f"Incorrect encoded {direction.upper()} pauses on rank {rank}")
-        if row["sm_mhz_before"] != 1800 or row["sm_mhz_after"] != 1800:
+        clocks = (row["sm_mhz_before"], row["sm_mhz_after"])
+        if any(type(mhz) is not int or mhz <= 0 or (platform == "gb200" and mhz != 1800) for mhz in clocks):
             raise ValueError(f"Unexpected SM clock on rank {rank}")
 
 
@@ -240,6 +250,7 @@ def _kernels(db, cfg):
                 for field, _ in _COUNTERS.values()
             }
             yield dict(
+                platform=cfg.get("platform", "gb200"),
                 variant=cfg.get("variant", "gemm"),
                 mode=mode,
                 rank0_pause=pause,
@@ -273,6 +284,7 @@ def _summary(rows, cfg):
         us = stats["kernel_us"]
         results.append(
             dict(
+                platform=cfg.get("platform", "gb200"),
                 variant=cfg.get("variant", "gemm"),
                 gemm_margin=cfg["gemm_margin"],
                 rmsnorm_fwd_margin=cfg.get("rmsnorm_fwd_margin") if not cfg["shape"][2] else None,

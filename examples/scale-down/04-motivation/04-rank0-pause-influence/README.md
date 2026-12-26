@@ -1,4 +1,4 @@
-# GB200 上 rank 0 的 AG、RS pause 对 GEMM 和 RMSNorm 的影响
+# GB200 和 H800 上 rank 0 的 AG、RS pause 对 GEMM 和 RMSNorm 的影响
 
 沿用 [02 的五个 BF16 算子](../02-comm-influence-on-kernels/README.md)。每个 rank 在自己的 GPU 上执行同一形状的算子，参加完整集合通信。**只有全局 rank 0 扫描 pause**，其他 rank 始终为 0，包括其他节点上的 local rank 0。按 `run.json` 的 rank 0 UUID 识别计算卡，CUDA 设备顺序可能与 nvidia-smi 序号不同。
 
@@ -14,7 +14,45 @@
 
 GEMM 按 M/N/K 列出，采用 TE `general_gemm`、NN 布局。151 SM 是选核提示，需结合实际 kernel 和 grid 比较。RMSNorm 按行数和行宽列出，采用 TE `rmsnorm_fwd`、epsilon 1e-6、zero-centered gamma。前反向环境变量均设为选中方向最大的 CTA 数，前向调用显式传入该值，所有对照保持一致。只执行前向，不测反向。
 
-## 运行
+## H800 单机运行
+
+将表中入口的 `run_gb200_` 换为 `run_h800_`。H800 支持单机 4 卡和 8 卡，默认 8 卡。五个算子的形状、通信方向和输出校验与 GB200 相同。DP8 每卡完整缓冲区为 8192 MiB，分片为 1024 MiB。每个入口测独跑、1 CTA 占位和以下 10 个通信配置。每个配置预热 2 次，测 5 组，每组 10 个串行计算 kernel。
+
+| 方向 | 全局 rank 0 的 pause（SM cycles） | rank 1–7 |
+|---|---|---|
+| STMC AG | 0、512、1024、1536、3072 | 0 |
+| LDMC RS，写回后 pause | 0、1024、2048、2560、3072 | 0 |
+
+H800 检查 SM90 和 132 SM。带 margin 的 B9 请求 131 SM，其余 GEMM 清除外部 margin。两个方向各 1 CTA、分开测量，RMSNorm 前后向 margin 均为 1，只执行前向。每组回放完整 CUDA Graph，通信使用 `PlanRecordFirst` 和启动事件建立计算依赖。独立算子没有训练层边界，`fsdp3_strong_sync` 不适用。
+
+H800 保留集群时钟设置，记录每卡前后频率与 `clocks.csv`，比较时检查频率和功耗变化。以 PCI 顺序使用数字设备编号，核对 CUDA rank 0 的 UUID 后仅在该卡以 100 kHz 采集 [GH100 计数器](../../../gb200/nvls-collective-gemm-background/hopper-hbm-nvlink.config)。八个进程都参与 CUDA 和 NVTX 跟踪。GPU 节点只采集报告。
+
+```bash
+d=examples/scale-down/04-motivation/04-rank0-pause-influence
+bash "$d/run_h800_rank0_pause_influence_on_gemm.sh" --gpu 8 --dry-run
+```
+
+### SuperPOD
+
+先在 CPU 分区用 `bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_90 --rs-pause-position after-stg --jobs 8` 构建 SDK。将 `NCCL_PREFIX` 指向该安装的 `build-sm_90` 绝对路径，保存 `sha256sum "$NCCL_PREFIX/include/nccl.h" "$NCCL_PREFIX/lib/libnccl.so.2" > sdk.sha256`。启动时检查 V5 标记，进程内检查唯一加载的库。
+
+每次在共享盘新建独立作业目录，放入 `sdk.sha256` 和从 origin 检出的干净 `bridge/`、`mcore/` 工作树。提交前核对两者的目标提交和独立的 `mcore/megatron/core/build` 路径。将 `sources.txt` 写成两行，每行依次为工作树绝对路径、origin 上的分支名和完整 SHA，空格分隔。导出 `NCCL_PREFIX`、`SCALE_DOWN_ENV_NAME`，将 `HOPPER_ENV` 指向加载 CUDA 13.0.3、PyTorch 2.13、TE 2.21、Nsight Systems 2026.6.1 和 uv 的共享环境脚本。从该作业目录提交以下作业。
+
+```bash
+job=bridge/examples/scale-down/04-motivation/04-rank0-pause-influence/h800.sbatch
+cpu=$(sbatch --parsable -A "$HPC_ACCOUNT" -p cpu -N1 -n1 -c8 -t 00:20:00 "$job" "$HOPPER_ENV" build)
+sbatch -A "$HPC_ACCOUNT" -p normal -N1 -n1 -c32 --gpus-per-node=8 --mem=256G -t 00:15:00 \
+    --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "$job" "$HOPPER_ENV" profile
+```
+
+[h800.sbatch](h800.sbatch) 在 CPU 上预编译 allocator 和占位扩展。第二个进程和 GPU 作业启动时均要求 Ninja 复用，检查 SDK、扩展和 Ninja 构建日志的哈希。依次执行五个入口，逐次复核并保存报告校验值。完成后在登录节点打包并下载，在本地执行下文的 `analyse.py`。
+
+```bash
+bash bridge/examples/scale-down/04-motivation/04-rank0-pause-influence/simplify.sh \
+    --platform h800 --gpu 8 --results-root "run-$gpu_job" -o "h800-dp8-$gpu_job.zip"
+```
+
+## GB200 运行
 
 从 Bridge 根目录执行。先预览 DP32、每节点 4 卡的配置，预览不访问 GPU。
 
@@ -61,7 +99,7 @@ bash "$d/simplify.sh" --gpu 32 --ag-cta 1 --rs-cta 1
 bash "$d/simplify.sh" "$ag_run" "$rs_run" -o rank0-node0.zip
 ```
 
-默认结果根目录为 `results/scale-down/04-motivation/04-rank0-pause-influence/`，下分 `gb200/rank0_pause_influence_on_<variant>/dpN-agA-rsR-时间/node0/`。运行和打包时均可用 `--results-root DIR` 更换根目录。ZIP 只保留每次选定运行 `node0/` 下对应的 `.nsys-rep`、`run.json`，以及存在的 `command.txt`、`clocks.csv`、`benchmark.log` 和 `rank0-summary.csv`。另附 `manifest.json`。其他节点目录、扩展、SQLite、NCCL 日志、逐核 CSV 均不打包。全局各 rank 的 pause 核验值在 node0 的 `run.json` 中。
+默认结果根目录为 `results/scale-down/04-motivation/04-rank0-pause-influence/`，下分 `<platform>/rank0_pause_influence_on_<variant>/dpN-agA-rsR-时间/node0/`。打包默认选 `gb200`，H800 传 `--platform h800`。运行和打包时均可用 `--results-root DIR` 更换根目录。ZIP 只保留每次选定运行 `node0/` 下对应的 `.nsys-rep`、`run.json`，以及存在的 `command.txt`、`clocks.csv`、`benchmark.log` 和 `rank0-summary.csv`。另附 `manifest.json`。其他节点目录、扩展、SQLite、NCCL 日志、逐核 CSV 均不打包。全局各 rank 的 pause 核验值在 node0 的 `run.json` 中。
 
 ## 下载到本地后分析
 

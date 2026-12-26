@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
-from rank0_workloads import NCCL_DIR, SHAPES, gemm_margin
+from rank0_workloads import NCCL_DIR, SHAPES, SM_COUNTS, gemm_margin
 
 
 _LOG = logging.getLogger(__name__)
@@ -79,13 +79,13 @@ def _schedule(ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None)
     return cases
 
 
-def _clock(uuid: str) -> int:
+def _clock(uuid: str, *, platform: str) -> int:
     value = subprocess.check_output(
         ["nvidia-smi", "-i", f"GPU-{uuid}", "--query-gpu=clocks.current.sm", "--format=csv,noheader,nounits"],
         text=True,
     )
-    if int(value) != 1800:
-        raise RuntimeError(f"Expected 1800 MHz on GPU-{uuid}, observed {value.strip()}")
+    if int(value) <= 0 or (platform == "gb200" and int(value) != 1800):
+        raise RuntimeError(f"Unexpected {platform} SM clock on GPU-{uuid}: {value.strip()}")
     return int(value)
 
 
@@ -103,10 +103,16 @@ def _check_plan(data: bytes, *, expected: int, mode: str = "ag") -> int:
     return cycles
 
 
-def _nccl() -> ctypes.CDLL:
+def _nccl(platform: str) -> ctypes.CDLL:
     # Never pass a ProcessGroupNCCL communicator to a second libnccl.
     sdk = Path(__file__).resolve().parents[4] / NCCL_DIR
-    expected = (sdk / "build/lib/libnccl.so.2").resolve(strict=True)
+    prefix = sdk / "build"
+    if platform == "h800":
+        prefix = Path(os.environ["NCCL_PREFIX"]).resolve(strict=True)
+        if prefix.name != "build-sm_90":
+            raise RuntimeError(f"Expected the H800 build-sm_90 SDK, got {prefix}")
+        sdk = prefix
+    expected = (prefix / "lib/libnccl.so.2").resolve(strict=True)
     if (
         not expected.is_relative_to(sdk.resolve())
         or Path(os.environ["FSDP3_PERSISTENT_NCCL_LIB"]).resolve() != expected
@@ -147,16 +153,21 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     cleanup.callback(dist.destroy_process_group)
     rank, world = dist.get_rank(), dist.get_world_size()
     props = torch.cuda.get_device_properties(device)
-    if "GB200" not in props.name or props.multi_processor_count != 152:
-        raise RuntimeError(f"Expected 152-SM GB200, got {props}")
+    if args.platform.upper() not in props.name or props.multi_processor_count != SM_COUNTS[args.platform]:
+        raise RuntimeError(f"Unexpected GPU for {args.platform}: {props}")
+    if args.platform == "h800" and ((props.major, props.minor) != (9, 0) or world not in (4, 8)):
+        raise RuntimeError(f"Expected 4 or 8 SM90 GPUs, got {world} × {props}")
     uuid = str(props.uuid).removeprefix("GPU-")
-    lib = _nccl()
+    lib = _nccl(args.platform)
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
     schedule = _schedule(args.ag_pause, rank=rank, rs_pauses=args.rs_pause)
     experiment = "rank0-" + "-".join(widths) + "-" + args.variant
     cfg = dict(
         experiment=experiment,
-        nccl_dir=NCCL_DIR,
+        platform=args.platform,
+        sm_count=props.multi_processor_count,
+        clock_policy="observed" if args.platform == "h800" else "locked_1800",
+        nccl_dir=os.environ["NCCL_PREFIX"] if args.platform == "h800" else NCCL_DIR,
         nccl_sha256=os.environ["RANK0_NCCL_SHA256"],
         rs_pause_position="after-stg",
         world=world,
@@ -174,7 +185,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         cuda_graph=True,
         launch_comm_first=True,
         gemm_margin=os.getenv("NVTE_EXT_MARGIN_SM"),
-        gemm_sm_target=151 if gemm_margin(args.variant) else None,
+        gemm_sm_target=props.multi_processor_count - 1 if gemm_margin(args.variant) else None,
         rmsnorm_fwd_margin=margin,
         rmsnorm_bwd_margin=margin,
         rmsnorm_bwd_executed=False,
@@ -294,7 +305,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         torch.cuda.synchronize()
         validate(mode)
 
-    before = _clock(uuid)
+    before = _clock(uuid, platform=args.platform)
     dist.barrier()
     torch.cuda.profiler.start()
     dist.barrier()
@@ -306,7 +317,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
                 torch.cuda.synchronize()
     dist.barrier()
     torch.cuda.profiler.stop()
-    after = _clock(uuid)
+    after = _clock(uuid, platform=args.platform)
     for direction in tasks:
         validate(direction)
     evidence = dict(
@@ -329,6 +340,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
 def main() -> None:
     """Launch one worker per GPU via the dedicated shell launcher."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=SM_COUNTS, required=True)
     parser.add_argument("--variant", choices=SHAPES, required=True)
     for option in ("size-mib", "groups", "kernels", "warmup", "metric"):
         parser.add_argument(f"--{option}", required=True, type=int)

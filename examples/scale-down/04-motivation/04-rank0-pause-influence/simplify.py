@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from rank0_workloads import SHAPES, experiment_identity
+from rank0_workloads import SHAPES, SM_COUNTS, experiment_identity
 
 
 _LOG = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ def _node(source: Path) -> Path:
 
 def _latest(root: Path, args: argparse.Namespace) -> list[Path]:
     """Select one matching run per variant. Keep legacy flat-layout results readable."""
-    base = root / "gb200" if (root / "gb200").is_dir() else root
+    base = root / args.platform if (root / args.platform).is_dir() else root
     folders = [base / f"{_PREFIX}{variant}" for variant in SHAPES]
     if not any(p.is_dir() for p in folders):
         folders = [base]
@@ -57,7 +57,7 @@ def _latest(root: Path, args: argparse.Namespace) -> list[Path]:
     return selected
 
 
-def _pack(nodes: list[Path], output: Path) -> None:
+def _pack(nodes: list[Path], output: Path, platform: str) -> None:
     if output.suffix != ".zip" or output.exists() or output.is_symlink():
         raise ValueError(f"Expected a new .zip file, got {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -71,8 +71,10 @@ def _pack(nodes: list[Path], output: Path) -> None:
                     raise ValueError(f"Missing regular file {meta}")
                 cfg = json.loads(meta.read_text())
                 variant, _ = experiment_identity(cfg)
+                if cfg.get("platform", "gb200") != platform:
+                    raise ValueError(f"Expected {platform} results in {meta}")
                 experiment = cfg["experiment"]
-                report = node / f"gb200-{experiment}.nsys-rep"
+                report = node / f"{platform}-{experiment}.nsys-rep"
                 if report.is_symlink() or not report.is_file() or not report.stat().st_size:
                     raise ValueError(f"Missing nonempty report {report}")
                 prefix = Path(node.parent.name) / "node0"
@@ -80,7 +82,7 @@ def _pack(nodes: list[Path], output: Path) -> None:
                     folder = f"{_PREFIX}{variant}"
                     if node.parents[1].name.startswith(_PREFIX) and node.parents[1].name != folder:
                         raise ValueError(f"Variant and directory disagree in {meta}")
-                    prefix = Path("gb200") / folder / prefix
+                    prefix = Path(platform) / folder / prefix
                 if (prefix / "run.json").as_posix() in archive.namelist():
                     raise ValueError("Duplicate operator and run name in archive")
                 reports.append((prefix / report.name).as_posix())
@@ -101,6 +103,7 @@ def main() -> None:
     """Pack explicit runs or the latest matching run for each operator."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="*", type=Path, help="Run directories or their node0 directories")
+    parser.add_argument("--platform", choices=SM_COUNTS, default="gb200")
     parser.add_argument("--results-root", type=Path, help="Use the latest matching run per operator")
     parser.add_argument("--gpu", type=int)
     parser.add_argument("--ag-cta", type=int)
@@ -119,8 +122,8 @@ def main() -> None:
             nodes = _latest(root, args)
         for node in nodes:
             _LOG.info("Collecting %s", node)
-        name = f"gb200-rank0-pause-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
-        _pack(nodes, args.output or root / name)
+        name = f"{args.platform}-rank0-pause-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
+        _pack(nodes, args.output or root / name, args.platform)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

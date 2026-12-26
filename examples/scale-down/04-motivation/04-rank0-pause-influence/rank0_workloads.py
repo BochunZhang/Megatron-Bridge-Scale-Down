@@ -11,10 +11,13 @@ SHAPES = {
     "rmsnorm_hidden": (4096, 5120, 0),
 }
 NCCL_DIR = "nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
+SM_COUNTS = {"gb200": 152, "h800": 132}
 
 
 def experiment_identity(cfg: dict) -> tuple[str, tuple[str, ...]]:
     """Validate the report name against the operator, including legacy AG/RS GEMM runs."""
+    if cfg.get("platform", "gb200") not in SM_COUNTS:
+        raise ValueError("Unknown GPU platform")
     variant = cfg.get("variant", "gemm")
     if variant in SHAPES:
         for directions in (("ag",), ("rs",), ("ag", "rs")):

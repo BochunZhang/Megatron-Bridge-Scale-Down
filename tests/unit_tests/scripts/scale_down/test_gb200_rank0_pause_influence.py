@@ -70,6 +70,26 @@ def test_operator_launchers(variant):
 
 
 @pytest.mark.parametrize("variant", SHAPES)
+def test_h800_single_node(variant, monkeypatch):
+    monkeypatch.delenv("NCCL_PREFIX", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    launcher = ["bash", SUITE / f"run_h800_rank0_pause_influence_on_{variant}.sh", "--dry-run"]
+    result = subprocess.run(launcher, capture_output=True, text=True, check=True)
+    command = shlex.split(result.stdout.splitlines()[-1])
+    assert "H800 DP=8" in result.stdout and "monitor clocks only" in result.stdout
+    assert "build-sm_90/lib/libnccl.so.2" in result.stdout
+    assert "--nproc_per_node=8" in command and "--gpu-metrics-devices=0" in command
+    assert any(arg.endswith("/hopper-hbm-nvlink.config") for arg in command)
+    assert command[command.index("--platform") + 1] == "h800"
+    assert command[command.index("--variant") + 1] == variant
+    assert command[command.index("--ag-pause") + 1] == "0,512,1024,1536,3072"
+    assert command[command.index("--rs-pause") + 1] == "0,1024,2048,2560,3072"
+    assert f"/h800/rank0_pause_influence_on_{variant}/dp8-ag1-rs1-" in result.stdout
+    assert subprocess.run([*launcher, "--nnode", "2"], capture_output=True).returncode == 2
+    assert subprocess.run([*launcher, "--gpu", "16"], capture_output=True).returncode == 2
+
+
+@pytest.mark.parametrize("variant", SHAPES)
 def test_effective_margins(variant, monkeypatch):
     if variant == "gemm_more_wave_with_margin":
         monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "1")
@@ -341,6 +361,22 @@ def test_rs_uses_tx_responses_and_its_own_zero(tmp_path):
         ANALYSE["_validate"](data)
 
 
+def test_h800_clocks_and_sm_checks(tmp_path):
+    _fixture(tmp_path, include_rs=True, variant="gemm_more_wave_with_margin")
+    cfg = json.loads((tmp_path / "run.json").read_text())
+    cfg["ranks"][0].update(sm_mhz_before=1980, sm_mhz_after=1830)
+    with pytest.raises(ValueError, match="SM clock"):
+        ANALYSE["_validate"](cfg)
+    cfg.update(platform="h800", sm_count=132, clock_policy="observed", nccl_dir="build-sm_90", gemm_sm_target=131)
+    ANALYSE["_validate"](cfg)
+    for bad in ({"sm_count": 152}, {"gemm_sm_target": 151}, {"nccl_dir": "build"}, {"clock_policy": "locked_1800"}):
+        with pytest.raises(ValueError):
+            ANALYSE["_validate"](cfg | bad)
+    cfg["ranks"][1]["sm_mhz_before"] = 0
+    with pytest.raises(ValueError, match="SM clock"):
+        ANALYSE["_validate"](cfg)
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
@@ -557,18 +593,28 @@ def test_simplify_rejects_missing_node0_report(tmp_path):
     assert result.returncode == 2 and not archive.exists()
 
 
-def test_pack_and_analyse_five_operators_with_identical_run_names(tmp_path):
+@pytest.mark.parametrize("platform", ["gb200", "h800"])
+def test_pack_and_analyse_five_operators_with_identical_run_names(tmp_path, platform):
     root = tmp_path / "results"
+    dp = 8 if platform == "h800" else 32
     for variant in SHAPES:
-        run = root / "gb200" / f"rank0_pause_influence_on_{variant}" / "dp32-ag1-rs2-20261226-120000"
+        run = root / platform / f"rank0_pause_influence_on_{variant}" / f"dp{dp}-ag1-rs2-20261226-120000"
         node = run / "node0"
         node.mkdir(parents=True)
         # A fake exporter copies these SQLite fixtures to the requested output.
         trace = _fixture(node, include_rs=True, variant=variant)
-        trace.rename(node / f"gb200-rank0-ag-rs-{variant}.nsys-rep")
+        if platform == "h800":
+            meta = node / "run.json"
+            cfg = json.loads(meta.read_text())
+            cfg.update(platform="h800", sm_count=132, clock_policy="observed", nccl_dir="build-sm_90", world=dp)
+            cfg["ranks"].extend(dict(cfg["ranks"][1], rank=i, uuid=f"uuid{i}") for i in range(4, dp))
+            if cfg["gemm_margin"]:
+                cfg["gemm_sm_target"] = 131
+            meta.write_text(json.dumps(cfg))
+        trace.rename(node / f"{platform}-rank0-ag-rs-{variant}.nsys-rep")
         (run / "node1").mkdir()
         (run / "node1/peer.nsys-rep").write_bytes(b"other")
-        (run.parent / "dp8-ag1-rs2-newer").mkdir()
+        (run.parent / "dp4-ag1-rs2-newer").mkdir()
     archive = tmp_path / "suite.zip"
     subprocess.run(
         [
@@ -576,8 +622,10 @@ def test_pack_and_analyse_five_operators_with_identical_run_names(tmp_path):
             SUITE / "simplify.py",
             "--results-root",
             root,
+            "--platform",
+            platform,
             "--gpu",
-            "32",
+            str(dp),
             "--ag-cta",
             "1",
             "--rs-cta",

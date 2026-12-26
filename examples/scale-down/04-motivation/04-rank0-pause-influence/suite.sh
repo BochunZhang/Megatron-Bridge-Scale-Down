@@ -2,6 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
+platform=gb200
+if [[ ${1:-} == h800 ]]; then platform=h800; shift; fi
 variant=${1:?Expected a compute variant}
 shift
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -12,6 +14,16 @@ source "$common/run_timestamp_and_logs.sh"
 fail() { echo "$*" >&2; exit 2; }
 
 gpu= nodes=${NNODES:-1} op=both ag= rs= pause= ag_cta= rs_cta= cta=1 groups=5 kernels=10 warmup=2 size=8192 freq=100000
+model_name=GB200
+clock_policy="1800 MHz"
+gpu_help="4|8|16|32|64"
+if [[ $platform == h800 ]]; then
+    gpu=8
+    gpu_help="4|8 (single node)"
+    model_name=H800
+    clock_policy="monitor clocks only"
+    export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID
+fi
 dry=false
 # benchmark_sync.sh includes this field in the cross-node launch plan.
 report_only=true
@@ -28,7 +40,7 @@ esac
 while (( $# )); do
     case $1 in
         --help|-h)
-            echo "GB200 rank 0 AG / RS + $variant --gpu 4|8|16|32|64 [--nnode N] [--op both|ag|rs]"
+            echo "$model_name rank 0 AG / RS + $variant --gpu $gpu_help [--nnode N] [--op both|ag|rs]"
             echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
             echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
             echo "  [--results-root DIR] [--dry-run]"
@@ -58,6 +70,9 @@ while (( $# )); do
     esac
     shift 2
 done
+if [[ $platform == h800 && ( $nodes != 1 || ! $gpu =~ ^(4|8)$ ) ]]; then
+    fail "H800 requires 4 or 8 GPUs on a single node"
+fi
 case $gpu in
     4)  ag_default=0,512,1024,2048,4096; rs_default=0,256,512,1024,2048 ;;
     8)  ag_default=0,512,1024,1536,3072; rs_default=0,1024,2048,2560,3072 ;;
@@ -112,7 +127,14 @@ else
 fi
 
 sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
-export FSDP3_PERSISTENT_NCCL_LIB="$sdk/build/lib/libnccl.so.2"
+prefix="$sdk/build"
+metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+if [[ $platform == h800 ]]; then
+    export NCCL_PREFIX=${NCCL_PREFIX:-"$sdk/build-sm_90"}
+    prefix=$NCCL_PREFIX
+    metrics="$root/examples/gb200/nvls-collective-gemm-background/hopper-hbm-nvlink.config"
+fi
+export FSDP3_PERSISTENT_NCCL_LIB="$prefix/lib/libnccl.so.2"
 rs_pause_position=after-stg
 resolve_run_time "$dry" >/dev/null
 scope=node0
@@ -122,15 +144,20 @@ case $op in
     both) directions=ag-rs; cta_tag=ag$ag_cta-rs$rs_cta; margin=$((ag_cta > rs_cta ? ag_cta : rs_cta)) ;;
 esac
 export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0
-out="$results/gb200/rank0_pause_influence_on_$variant/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
-report="$out/gb200-rank0-$directions-$variant"
-metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+out="$results/$platform/rank0_pause_influence_on_$variant/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
+report="$out/$platform-rank0-$directions-$variant"
 nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
 if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
 command=()
 if (( NODE_RANK == 0 )); then
     devices=all
     [[ -z ${CUDA_VISIBLE_DEVICES:-} ]] || devices=cuda-visible
+    # Only rank 0 counters enter the analysis. Keep 100 kHz sampling off the other seven H800s.
+    if [[ $platform == h800 ]]; then
+        devices=${CUDA_VISIBLE_DEVICES:-0}
+        devices=${devices%%,*}
+        [[ $devices =~ ^[0-9]+$ ]] || fail "Use numeric H800 CUDA_VISIBLE_DEVICES in PCI order"
+    fi
     command=("$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-event-trace=false
         --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=node
         --gpu-metrics-devices="$devices" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq"
@@ -141,9 +168,9 @@ if [[ -n $ag ]]; then options+=(--ag-pause "$ag" --ag-cta "$ag_cta"); fi
 if [[ -n $rs ]]; then options+=(--rs-pause "$rs" --rs-cta "$rs_cta"); fi
 command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
     --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
-    "$dir/benchmark.py" --variant "$variant" "${options[@]}" --size-mib "$size" --groups "$groups"
+    "$dir/benchmark.py" --platform "$platform" --variant "$variant" "${options[@]}" --size-mib "$size" --groups "$groups"
     --kernels "$kernels" --warmup "$warmup" --metric "$freq" --out "$out")
-echo "GB200 DP=$gpu, $nodes nodes, 1800 MHz, BF16 $shape, CUDA Graph, communication first"
+echo "$model_name DP=$gpu, $nodes nodes, $clock_policy, BF16 $shape, CUDA Graph, communication first"
 echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin (forward only)"
 echo "NCCL=$FSDP3_PERSISTENT_NCCL_LIB, rs_pause_position=$rs_pause_position"
 echo "Solo and 1 CTA placeholder, followed by separate sweeps. Global ranks 1..$((gpu - 1)) cycles=0"
@@ -159,7 +186,7 @@ launch() {
     stage=setup locked=false monitor=
     release_clocks() {
         if [[ -n $monitor ]]; then kill "$monitor" 2>/dev/null || true; wait "$monitor" || true; monitor=; fi
-        nvidia-smi -i "$ids" --reset-gpu-clocks
+        if [[ $platform == gb200 ]]; then nvidia-smi -i "$ids" --reset-gpu-clocks; fi
     }
     trap finish_launch EXIT
     prepare_launch_sync "rank0=only"
@@ -186,13 +213,16 @@ launch() {
     [[ -n $fsdp ]] || fail "Set MEGATRON_LM_DIR to a compatible core_v0.19.0_scale_down checkout"
     inventory=$(bash "$common/nvidia_gpu_info.sh")
     IFS=$'\t' read -r model visible <<< "$inventory"
-    [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
+    [[ $model == *"$model_name"* && $visible == "$per_node" ]] || fail "Expected $per_node visible $model_name GPUs, got $inventory"
     unset NCCL_ALGO NCCL_PROTO NCCL_CTA_POLICY NCCL_SYM_CTAS
     unset NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
     export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_CUMEM_ENABLE=1 NCCL_ENQUEUE_REARCH_ENABLE=0
     export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC' NCCL_SYM_CE_THRESHOLD=9223372036854775807
     export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}" TORCH_EXTENSIONS_DIR="$out/extensions"
+    if [[ $platform == h800 && -n ${RANK0_EXTENSIONS_DIR:-} ]]; then
+        export TORCH_EXTENSIONS_DIR=$RANK0_EXTENSIONS_DIR
+    fi
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
     {
         printf '%q ' "${command[@]}"; echo
@@ -213,8 +243,13 @@ if len(set(ids)) != int(sys.argv[1]):
     raise RuntimeError("CUDA visibility mismatch")
 sys.stdout.write(",".join("GPU-" + uid for uid in ids))
 ' "$per_node")
-    stage=clock-lock
-    nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
+    if [[ $platform == h800 ]]; then
+        [[ $(nvidia-smi -i "$devices" --query-gpu=uuid --format=csv,noheader) == "${ids%%,*}" ]] ||
+            fail "Nsight metrics device $devices does not match CUDA rank 0"
+    else
+        stage=clock-lock
+        nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
+    fi
     locked=true
     wait_for_launch
     stdbuf -oL nvidia-smi -i "$ids" --format=csv,nounits -lms 100 \
