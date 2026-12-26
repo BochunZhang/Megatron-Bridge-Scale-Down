@@ -6,6 +6,7 @@
 import csv
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -84,6 +85,112 @@ def test_per_direction_and_node_scope():
 )
 def test_invalid_sweep(args):
     assert _launch("gemm", "--gpu", "8", *args).returncode == 2
+
+
+def _mcore_fixture(root):
+    core = root / "megatron/core"
+    src = core / "distributed/fsdp/src/megatron_fsdp"
+    src.mkdir(parents=True)
+    (src / "sm_placeholder.py").write_text("class SMPlaceholder: pass\n")
+    (src / "sm_placeholder.cu").write_text("// fixture\n")
+    (src / "multimem.py").write_text("MultimemGraphBatch bind_multimem_plan ncclMultimemPlanRecordFirst\n")
+    (core / "full_cuda_graph.py").write_text("active_plan_storage = None\n")
+    return src
+
+
+def _startup(tmp_path, **overrides):
+    # Run the real non-dry launch path with local stand-ins for GPU tools and torchrun.
+    repo = tmp_path / "bridge"
+    relative = SUITE.relative_to(SUITE.parents[3])
+    shutil.copytree(SUITE, repo / relative, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    common = Path("scripts/scale-down/common")
+    (repo / common).mkdir(exist_ok=True, parents=True)
+    for name in ("nvidia_gpu_info.sh", "run_timestamp_and_logs.sh", "gloo_socket_ifname.sh"):
+        shutil.copy2(SUITE.parents[3] / common / name, repo / common / name)
+    tools = tmp_path / "bin"
+    tools.mkdir(exist_ok=True)
+    for name, body in {
+        "nvidia-smi": """
+            case $* in
+                *--query-gpu=index*) for i in 0 1 2 3; do echo "$i, GPU-$i, NVIDIA GB200"; done ;;
+                *--reset-gpu-clocks*) echo reset-clocks ;;
+                *--lock-gpu-clocks*) echo lock-clocks ;;
+                *) exit 30 ;;
+            esac""",
+        "ip": "echo '2: bond1 inet 10.0.0.1/8'",
+        "git": "echo fixture-commit",
+        "sha256sum": "echo fixture-checksums",
+        "uv": 'echo "GPU-0,GPU-1,GPU-2,GPU-3"',
+        "stdbuf": "exec sleep 10",
+        "nsys": """
+            if [[ $1 == --version ]]; then echo fixture-nsys; exit; fi
+            echo "profile failed" >&2
+            exit 31""",
+    }.items():
+        binary = tools / name
+        binary.write_text("#!/usr/bin/env bash\n" + body + "\n")
+        binary.chmod(0o755)
+    env = dict(
+        PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+        NODE_RANK="0",
+        MASTER_ADDR="localhost",
+        RUN_TIME="20261226-120000",
+        RESULTS_ROOT=str(tmp_path / "results"),
+        FSDP3_PERSISTENT_NCCL_LIB=os.devnull,
+        NSYS_BIN=str(tools / "nsys"),
+    )
+    env.update(overrides)
+    return subprocess.run(
+        [
+            "bash",
+            relative / "run_gb200_comm_influence_on_gemm.sh",
+            "--gpu",
+            "32",
+            "--nnode",
+            "8",
+            "--ag-cta",
+            "1",
+            "--rs-cta",
+            "1",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+def test_stale_override_keeps_startup_log(tmp_path):
+    _mcore_fixture(tmp_path / "bridge/3rdparty/Megatron-LM")
+    explicit = tmp_path / "old"
+    src = _mcore_fixture(explicit)
+    (src / "multimem.py").write_text("MultimemGraphBatch bind_multimem_plan\n")
+    for _ in range(2):
+        result = _startup(tmp_path, MEGATRON_LM_DIR=str(explicit))
+        assert result.returncode == 2, result.stdout
+        assert "stage=mcore rc=2" in result.stdout
+    logs = list((tmp_path / "results").glob("**/startup/node0-*/benchmark.log"))
+    assert len(logs) == 2
+    for log in logs:
+        assert f"missing ncclMultimemPlanRecordFirst in {src}/multimem.py" in log.read_text()
+        assert "stage=mcore rc=2" in log.read_text()
+
+
+def test_submodule_fallback_and_failed_worker_log(tmp_path):
+    _mcore_fixture(tmp_path / "megatron-lm")
+    (tmp_path / "megatron-lm/megatron/core/full_cuda_graph.py").unlink()
+    deployed = tmp_path / "bridge/3rdparty/Megatron-LM"
+    _mcore_fixture(deployed)
+    result = _startup(tmp_path)
+    assert result.returncode == 31, result.stdout + result.stderr
+    logs = list((tmp_path / "results").rglob("benchmark.log"))
+    assert len(logs) == 1 and "dp32-ag1-rs1-20261226-120000/node0" in str(logs[0])
+    log = logs[0].read_text()
+    assert "missing or unreadable" in log and "full_cuda_graph.py" in log
+    assert f"MEGATRON_LM_DIR={deployed.resolve()}" in log
+    assert "profile failed" in log and "stage=benchmark rc=31" in log
+    assert log.count("reset-clocks") == 1
 
 
 def _report(folder):

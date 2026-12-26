@@ -23,7 +23,7 @@
 
 沿用 [03 的环境](../../03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/README.md)，需要 152 SM GB200、PyTorch 2.13、TE 2.21、CUDA Toolkit、Ninja、锁频及 GPU metrics 权限。所有 rank 必须在同一个支持 NVLS 的域中，跨节点需要 IMEX。使用专用 GPU，退出时通过 `--reset-gpu-clocks` 解除本次参与卡的锁频，已有自定义锁频不会恢复。
 
-1. 将 `MEGATRON_LM_DIR` 指向 `core_v0.19.0_scale_down`，例如核对过接口的 `b5c7b6db81927c2bff48b41617f144f43564ce91`。需要 `SMPlaceholder`、`MultimemGraphBatch` 和 `bind_multimem_plan(..., launch_first=True)`。
+1. 使用包含 `SMPlaceholder`、`MultimemGraphBatch` 和 `bind_multimem_plan(..., launch_first=True)` 的 Megatron-LM，例如 `core_v0.19.0_scale_down` 的 `b5c7b6db81927c2bff48b41617f144f43564ce91`。未设置 `MEGATRON_LM_DIR` 时，脚本从 Bridge 仓库根目录依次检查 `../megatron-lm`、`3rdparty/Megatron-LM`、`../Megatron-LM-Scale-Down`，选择第一个包含所需文件和接口的目录。若明确设置了该变量，只检查指定目录。所有节点应使用相同版本。
 2. 使用[仓库的 NCCL 2.32.3 persistent 补丁](../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md)，须有 `ncclMultimemPlanRecordFirst`。优先使用 `FSDP3_PERSISTENT_NCCL_LIB`，其次为仓库内的 `-qwen03` 和默认安装路径。Nsight Systems 优先使用 `NSYS_BIN`，其次是仓库的 `NsightSystems-2026.6.1/bin/nsys` 和 PATH。
 3. 在本目录运行。每节点可见卡数应为总卡数除以节点数。多节点在每个节点设置相同的 `MASTER_ADDR`、`MASTER_PORT`、结果根目录和不同的 `NODE_RANK`，各自执行同一命令。默认仅 node0 采集 Nsys，`--nsys all` 逐节点采集。
 
@@ -46,6 +46,10 @@ bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --nsys all \
 - 这是独立算子实验。用完整组捕获、Plan 的启动就绪边和每组前的单元素 GPU AllReduce 实现同步。AllReduce 在图外，计时排除同步、预热和通信尾部。没有调用训练层的 FSDP3 hooks。预热后逐配置检查 BF16 通信结果和计算输出抽样。通信注册失败或 Plan 不可用时停止。
 
 ## 结果与验收
+
+实际启动时，每个节点在检查 MCore、GPU、NCCL 和同步时间戳之前就会打印 `Startup log` 并开始记录。若在这些步骤失败，查看 `gb200/comm_influence_on_<入口后缀>/startup/nodeN-<时间>-<随机串>/benchmark.log` 末尾的 `stage`、`rc` 和前面的错误信息。结果目录建立后，同一份日志移至下方的 `nodeN/benchmark.log`，继续记录锁频、运行和分析输出。`--dry-run` 不检查 MCore 或硬件，也不写日志。
+
+如果看到 `stage=mcore`，按日志列出的路径检查缺失的文件或接口。目录存在并不代表版本兼容。若之前的训练使用了已更新的子模块，可在 Bridge 仓库根目录执行 `export MEGATRON_LM_DIR="$PWD/3rdparty/Megatron-LM"`，再运行原命令。脚本不修改子模块。
 
 结果在 `results/scale-down/04-motivation/02-comm-influence-on-kernels/gb200/comm_influence_on_<入口后缀>/dpN-agA-rsR-<时间>/nodeN/` 下。`--results-root DIR` 替换 `gb200/` 之前的根目录。每个节点保存命令、版本与哈希、rank 配置、锁频前后核验值和每 100 ms 的 `clocks.csv`。确认采集期间频率稳定。采集节点另存 `.nsys-rep`、SQLite 和四张 CSV，可用 `uv run --no-sync python analyse.py REPORT.sqlite` 重新分析。
 
