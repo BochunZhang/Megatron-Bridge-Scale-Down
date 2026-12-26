@@ -61,6 +61,7 @@ def test_operator_launchers(variant):
     command = shlex.split(result.stdout.splitlines()[-1])
     assert command[command.index("--variant") + 1] == variant
     assert "--ag-pause" in command and "--rs-pause" in command
+    assert "--export=none" in command and "--stats=false" in command
     assert f"/gb200/rank0_pause_influence_on_{variant}/dp32-ag2-rs4-" in result.stdout
     assert f"gb200-rank0-ag-rs-{variant}" in result.stdout
     margin = "1" if variant.endswith("_with_margin") else "unset"
@@ -409,6 +410,7 @@ def test_two_node_launcher(tmp_path, scenario):
             esac""",
         "stdbuf": "exec sleep 20",
         "uv": """
+            if [[ $* == *analyse.py* || $* == *sqlite* ]]; then exit 47; fi
             if [[ $* == *torch.distributed.run* ]]; then
                 [[ $FSDP3_PERSISTENT_NCCL_LIB == "$EXPECTED_LIB" && $* == *--rs-pause* ]] || exit 42
                 [[ $NVTE_FWD_LAYERNORM_SM_MARGIN == 4 && $NVTE_BWD_LAYERNORM_SM_MARGIN == 4 ]] || exit 43
@@ -426,6 +428,7 @@ def test_two_node_launcher(tmp_path, scenario):
             fi""",
         "nsys": """
             if [[ $1 == --version ]]; then echo version; exit; fi
+            [[ $1 == profile && $* == *--export=none* && $* == *--stats=false* ]] || exit 48
             while [[ $1 != uv ]]; do
                 if [[ $1 == --output=* ]]; then echo report > "${1#--output=}.nsys-rep"; fi
                 shift || exit 1
@@ -465,7 +468,7 @@ def test_two_node_launcher(tmp_path, scenario):
                 "8",
                 "--nnode",
                 "2",
-                "--report-only",
+                *(["--report-only"] if scenario == "margin" and rank == 1 else []),
                 "--ag-cta",
                 "2",
                 "--rs-cta",
@@ -484,6 +487,10 @@ def test_two_node_launcher(tmp_path, scenario):
     assert all((p.returncode == 0) == (scenario in {"success", "margin", "norm"}) for p in processes), processes
     assert len(list(results.glob("launched-*"))) == (0 if scenario in ("mismatch", "wrong_build") else 2)
     assert len(list(results.glob("reset-*"))) == (0 if scenario == "wrong_build" else 2)
+    if scenario in {"success", "margin", "norm"}:
+        (report,) = results.rglob("*.nsys-rep")
+        assert report.parent.name == "node0" and (report.parent / "run.json").is_file()
+        assert not list(results.rglob("*.sqlite")) and not list(results.rglob("rank0-*.csv"))
     if scenario == "failure":
         assert processes[1].returncode == 37
 

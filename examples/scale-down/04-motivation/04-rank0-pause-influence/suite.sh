@@ -12,7 +12,9 @@ source "$common/run_timestamp_and_logs.sh"
 fail() { echo "$*" >&2; exit 2; }
 
 gpu= nodes=${NNODES:-1} op=both ag= rs= pause= ag_cta= rs_cta= cta=1 groups=5 kernels=10 warmup=2 size=8192 freq=100000
-dry=false report_only=false
+dry=false
+# benchmark_sync.sh includes this field in the cross-node launch plan.
+report_only=true
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/04-rank0-pause-influence"}
 unset NVTE_EXT_MARGIN_SM
 case $variant in
@@ -29,10 +31,11 @@ while (( $# )); do
             echo "GB200 rank 0 AG / RS + $variant --gpu 4|8|16|32|64 [--nnode N] [--op both|ag|rs]"
             echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
             echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
-            echo "  [--results-root DIR] [--dry-run] [--report-only]"
+            echo "  [--results-root DIR] [--dry-run]"
+            echo "  Capture only. Download the node0 report and run.json for local analysis."
             exit ;;
         --dry-run) dry=true; shift; continue ;;
-        --report-only) report_only=true; shift; continue ;;
+        --report-only) shift; continue ;;  # Compatibility with earlier launch commands.
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
     case $1 in
@@ -223,11 +226,9 @@ sys.stdout.write(",".join("GPU-" + uid for uid in ids))
     release_clocks
     locked=false
     if (( NODE_RANK == 0 )); then
+        stage=nsys-report
         [[ -s $report.nsys-rep && -s $out/run.json ]] || fail "Missing Nsys report or run.json"
-        if ! $report_only; then
-            stage=analysis
-            uv run --no-sync python "$dir/analyse.py" "$report.nsys-rep" --nsys-bin "$nsys"
-        fi
+        echo "Captured $report.nsys-rep and $out/run.json for local analysis"
     fi
 }
 

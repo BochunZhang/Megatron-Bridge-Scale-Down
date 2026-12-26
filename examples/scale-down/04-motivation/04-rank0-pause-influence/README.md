@@ -23,11 +23,11 @@ d=examples/scale-down/04-motivation/04-rank0-pause-influence
 bash "$d/run_gb200_rank0_pause_influence_on_rmsnorm.sh" --gpu 32 --nnode 8 --dry-run
 ```
 
-实际运行需在每个节点配置相同的 `MASTER_ADDR`、`MASTER_PORT`、可硬链接的共享结果目录和不同的 `NODE_RANK`（0 至 7）。在所有节点同时运行同一命令。只在 node0 采集 Nsight Systems。下例用 `--report-only` 延后分析，去掉它会在 node0 自动生成 CSV。
+实际运行需在每个节点配置相同的 `MASTER_ADDR`、`MASTER_PORT`、可硬链接的共享结果目录和不同的 `NODE_RANK`（0 至 7）。在所有节点同时运行同一命令。**五个入口都只在 node0 采集 Nsight Systems 报告，GPU 节点不导出或分析 SQLite。** 旧命令中的 `--report-only` 仍可使用，省略它也只采集报告。
 
 ```bash
 for variant in gemm gemm_more_wave gemm_more_wave_with_margin rmsnorm rmsnorm_hidden; do
-    bash "$d/run_gb200_rank0_pause_influence_on_${variant}.sh" --gpu 32 --nnode 8 --report-only || break
+    bash "$d/run_gb200_rank0_pause_influence_on_${variant}.sh" --gpu 32 --nnode 8 || break
 done
 ```
 
@@ -63,9 +63,12 @@ bash "$d/simplify.sh" "$ag_run" "$rs_run" -o rank0-node0.zip
 
 默认结果根目录为 `results/scale-down/04-motivation/04-rank0-pause-influence/`，下分 `gb200/rank0_pause_influence_on_<variant>/dpN-agA-rsR-时间/node0/`。运行和打包时均可用 `--results-root DIR` 更换根目录。ZIP 只保留每次选定运行 `node0/` 下对应的 `.nsys-rep`、`run.json`，以及存在的 `command.txt`、`clocks.csv`、`benchmark.log` 和 `rank0-summary.csv`。另附 `manifest.json`。其他节点目录、扩展、SQLite、NCCL 日志、逐核 CSV 均不打包。全局各 rank 的 pause 核验值在 node0 的 `run.json` 中。
 
-下载后可直接分析 ZIP，首次在旁边解压到同名目录。再次分析请传已解压的目录，也支持单个报告或 SQLite。保留报告与 `run.json` 在同一目录。
+## 下载到本地后分析
+
+在本地 Bridge 仓库根目录执行。可直接传 ZIP，首次在旁边解压到同名目录。再次分析请传已解压的目录。若单独下载 `.nsys-rep`，请同时下载对应的 `run.json` 并放在同一目录。只有手动调用 `analyse.py` 时才会在本地临时导出 SQLite 并生成分析 CSV。
 
 ```bash
+d=examples/scale-down/04-motivation/04-rank0-pause-influence
 uv run --no-sync python "$d/analyse.py" /path/to/gb200-rank0-pause-simplify-YYYYMMDD-HHMMSS.zip
 ```
 
