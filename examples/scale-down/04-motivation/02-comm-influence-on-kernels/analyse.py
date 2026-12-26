@@ -49,7 +49,8 @@ _LAUNCHES = """
     WHERE COALESCE(v.text,t.value) LIKE 'influence/%' AND s.value LIKE 'cudaGraphLaunch%'
 """
 _NODES = """
-    SELECT k.globalPid >> 24 AS pid, k.correlationId, k.deviceId, k.graphId, k.start, k.end,
+    SELECT k.globalPid >> 24 AS pid, k.correlationId, k.deviceId, k.graphId, k.graphNodeId, k.streamId,
+           k.start, k.end,
            s.value AS name, k.gridX*k.gridY*k.gridZ AS grid, k.blockX*k.blockY*k.blockZ AS threads,
            k.clusterX*k.clusterY*k.clusterZ AS cluster, k.maxActiveClusters AS slots,
            k.dynamicSharedMemory AS smem
@@ -105,8 +106,16 @@ def _split_nodes(nodes, mode, cfg):
         raise ValueError(
             f"Expected {cfg['kernels']} matching single-kernel calls, observed {[n['name'] for n in ops]}"
         )
-    if any(n["end"] <= n["start"] for n in nodes) or any(a["end"] > b["start"] for a, b in pairwise(ops)):
-        raise ValueError("Invalid node interval or non-serial compute")
+    # Successive NVJET intervals can intersect in Nsys even on one graph stream.
+    # Check the sequence directly and charge elapsed time only once per replay.
+    if (
+        any(n["end"] <= n["start"] for n in nodes)
+        or len({n["graphId"] for n in nodes}) != 1
+        or len({n["streamId"] for n in ops}) != 1
+        or len({n["graphNodeId"] for n in ops}) != len(ops)
+        or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
+    ):
+        raise ValueError("Invalid node interval or unordered compute graph")
     if ("rmsnorm_fwd" in ops[0]["name"].lower()) != (cfg["variant"] == "rmsnorm"):
         raise ValueError(f"Unexpected compute kernel {ops[0]['name']}")
     return ops, bg
@@ -145,7 +154,12 @@ def _metrics(samples, ops, period):
             key: sum(values[n] for n in names) * (32 if key.startswith("dram_") else 1)
             for key, names in _TRAFFIC_COUNTERS.items()
         }
-        index = next((i for i, op in enumerate(ops, 1) if op["start"] <= start and end <= op["end"]), None)
+        hits = [i for i, op in enumerate(ops, 1) if op["start"] < end and start < op["end"]]
+        index = None
+        if len(hits) == 1:
+            op = ops[hits[0] - 1]
+            if op["start"] <= start and end <= op["end"]:
+                index = hits[0]
         rows.append(
             dict(
                 index=index,
@@ -227,7 +241,15 @@ def _summarize(groups):
         row.update(groups=len(records), valid_groups=sum(r["valid"] for r in records))
         valid = row["valid_groups"] == len(records)
         for field in first:
-            if field in {"us", "tflops", "comm_us", "overlap_pct"} or field.endswith(("_gbps", "_pct_of_nominal")):
+            if field in {
+                "us",
+                "tflops",
+                "comm_us",
+                "overlap_pct",
+                "mean_kernel_us",
+                "intersection_us",
+                "gap_us",
+            } or field.endswith(("_gbps", "_pct_of_nominal")):
                 row[field] = median(r[field] for r in records) if valid and first[field] is not None else None
         if mode == "solo":
             baselines[rank] = row
@@ -286,18 +308,22 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
                 writer = csv.DictWriter(f, fieldnames=[*label, *rows[0]])
                 writer.writeheader()
             writer.writerows(label | row for row in rows)
-            active = overlap = 0
+            start_ns, end_ns = ops[0]["start"], ops[-1]["end"]
+            span = end_ns - start_ns
+            total = sum(op["end"] - op["start"] for op in ops)
+            gaps = sum(max(0, b["start"] - a["end"]) for a, b in pairwise(ops))
+            overlap = max(0, min(end_ns, bg["end"]) - max(start_ns, bg["start"])) if bg else 0
             geometry = _geometry(ops[0])
             for index, op in enumerate(ops, 1):
                 start, end = op["start"], op["end"]
                 duration = end - start
                 covered = max(0, min(end, bg["end"]) - max(start, bg["start"])) if bg else 0
-                active += duration
-                overlap += covered
                 kernels.append(
                     dict(
                         **label,
                         index=index,
+                        stream_id=op["streamId"],
+                        graph_node=op["graphNodeId"],
                         start_ns=start,
                         end_ns=end,
                         overlap_pct=100 * covered / duration,
@@ -310,18 +336,31 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
             sampled_ns = rows[-1]["end_ns"] - rows[0]["start_ns"]
             for channel in ("rx_requests", "tx_responses"):
                 counters[f"{channel}_gbps"] = sum(row[f"{channel}_bytes"] for row in rows) / sampled_ns
-            valid = bg is None or overlap == active
+            valid = bg is None or overlap == span
+            direction_active_pct = None
             if comm_ns:
                 channel = "rx_requests" if mode == "ag" else "tx_responses"
                 valid &= counters[f"{channel}_gbps"] > 0
+                # A resident Plan can be waiting at a barrier without moving payload.
+                # Show time with >10 GB/s separately from the kernel coverage test.
+                active_ns = sum(
+                    r["end_ns"] - r["start_ns"]
+                    for r in rows
+                    if r[f"{channel}_bytes"] > 10 * (r["end_ns"] - r["start_ns"])
+                )
+                direction_active_pct = 100 * active_ns / sampled_ns
             groups[key[:3]].append(
                 dict(
                     **label,
                     valid=valid,
-                    **_rates(cfg["shape"], active / len(ops)),
+                    **_rates(cfg["shape"], span / len(ops)),
                     **geometry,
-                    span_us=(ops[-1]["end"] - ops[0]["start"]) / 1000,
-                    overlap_pct=100 * overlap / active,
+                    span_us=span / 1000,
+                    mean_kernel_us=total / len(ops) / 1000,
+                    gap_us=gaps / 1000,
+                    intersection_us=(total + gaps - span) / 1000,
+                    overlap_pct=100 * overlap / span,
+                    direction_active_pct=direction_active_pct,
                     background_start_ns=bg["start"] if bg else None,
                     background_end_ns=bg["end"] if bg else None,
                     comm_us=comm_ns / 1000 if comm_ns else None,
@@ -335,7 +374,9 @@ def _analyse_sqlite(path: Path, out: Path) -> None:
     summary = _summarize(groups)
     _write(out / "summary.csv", summary)
     if any(row["groups"] != row["valid_groups"] for row in summary):
-        raise ValueError("Incomplete overlap or no directional NVLink traffic. Inspect groups.csv and --size-mib")
+        raise ValueError(
+            "Incomplete overlap or no directional NVLink traffic. Check groups.csv for late payload or early completion"
+        )
     if not all(row["same_kernel_as_solo"] for row in summary):
         raise ValueError(
             "Compute kernel or grid differs from solo. Do not attribute this delta to communication alone"

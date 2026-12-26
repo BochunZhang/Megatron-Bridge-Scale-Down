@@ -219,7 +219,7 @@ def _report(folder):
         CREATE TABLE TARGET_INFO_GPU(uuid,id,pwGpuId);
         CREATE TABLE NVTX_EVENTS(start,end,globalTid,text,textId);
         CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start,globalTid,correlationId,nameId);
-        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start,end,globalPid,deviceId,graphId,graphNodeId,correlationId,
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start,end,globalPid,deviceId,graphId,streamId,graphNodeId,correlationId,
             demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,maxActiveClusters,
             dynamicSharedMemory);
         CREATE TABLE TARGET_INFO_GPU_METRICS(typeId,metricId,metricName);
@@ -265,10 +265,11 @@ def _report(folder):
             label = f"influence/{rank}/{mode}/{pause}/0"
             db.execute("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?,NULL)", (t - 20, t + 300000, pid + 1, label))
             db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?,?,?,1)", (t - 10, pid + 1, correlation))
-            query = "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,1,1,?,?,?,1,1,?,1,1,?,1,1,76,?)"
+            query = "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,1,1,?,?,?,?,1,1,?,1,1,?,1,1,76,?)"
             for i in range(2):
                 db.execute(
-                    query, (t + i * duration, t + (i + 1) * duration, pid, rank, correlation, 2, 1056, 256, 2, 217400)
+                    query,
+                    (t + i * duration, t + (i + 1) * duration, pid, rank, i + 1, correlation, 2, 1056, 256, 2, 217400),
                 )
             if mode != "solo":
                 idle = mode == "placeholder"
@@ -280,6 +281,7 @@ def _report(folder):
                         t + 250000,
                         pid,
                         rank,
+                        3,
                         correlation,
                         3 if idle else 4,
                         width,
@@ -289,7 +291,7 @@ def _report(folder):
                     ),
                 )
                 if idle:
-                    db.execute(query, (t + 225000, t + 226000, pid, rank, correlation, 5, 1, 32, 0, 0))
+                    db.execute(query, (t + 225000, t + 226000, pid, rank, 4, correlation, 5, 1, 32, 0, 0))
             for time in range(t, t + 2 * duration + 1, 10000):
                 for idx, value in enumerate([90, 100000 * (rank + 1), 25000, 0, 0, 900000, 0, 0, 450000]):
                     db.execute("INSERT INTO GPU_METRICS VALUES (?,?,?,?)", (time, 256 + gpu, idx, value))
@@ -322,6 +324,26 @@ def test_counter_units_graph_correlation_and_waves(tmp_path):
     assert len((tmp_path / "kernels.csv").read_text().splitlines()) == 17
 
 
+def test_replay_time_counts_intersections_and_gaps_once(tmp_path):
+    trace = _report(tmp_path)
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start-15000 WHERE graphNodeId=2 AND correlationId=3")
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start+5000 WHERE graphNodeId=2 AND correlationId=4")
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    with (tmp_path / "groups.csv").open() as f:
+        groups = {r["mode"]: r for r in csv.DictReader(f)}
+    assert float(groups["ag"]["intersection_us"]) == 15
+    assert float(groups["ag"]["mean_kernel_us"]) == 117.5
+    assert float(groups["rs"]["gap_us"]) == 5
+    for mode in ("ag", "rs"):
+        assert float(groups[mode]["us"]) == 110
+        assert float(groups[mode]["direction_active_pct"]) == 100
+    with (tmp_path / "samples.csv").open() as f:
+        shared = [r for r in csv.DictReader(f) if r["mode"] == "ag" and int(r["start_ns"]) == 3100000]
+    assert len(shared) == 2 and all(r["index"] == "" for r in shared)
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [
@@ -333,6 +355,9 @@ def test_counter_units_graph_correlation_and_waves(tmp_path):
         ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=2 WHERE demangledName=3", "Unexpected CTA geometry"),
         ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=4 WHERE demangledName=4", "Unexpected CTA geometry for ag"),
         ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET clusterX=2 WHERE demangledName=4", "Unexpected CTA geometry for rs"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET streamId=2 WHERE graphNodeId=2", "unordered compute"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=1 WHERE graphNodeId=2", "unordered compute"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=end+120000 WHERE graphNodeId=1", "unordered compute"),
     ],
 )
 def test_reject_bad_traces(tmp_path, change, error):
