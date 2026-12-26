@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -30,12 +31,12 @@ def modules(monkeypatch):
     return sensor, analyse_latency
 
 
-def _launch(variant, *args):
+def _launch(variant, *args, gpu="4"):
     return subprocess.run(
-        ["bash", SUITE / f"run_gb200_memory_latency_{variant}.sh", "--dry-run", "--gpu", "4", *args],
+        ["bash", SUITE / f"run_gb200_memory_latency_{variant}.sh", "--dry-run", "--gpu", gpu, *args],
         text=True,
         capture_output=True,
-        env=dict(os.environ, NNODES="1", NVTE_EXT_MARGIN_SM="99"),
+        env=dict(os.environ, NNODES="1", NODE_RANK="0", MASTER_ADDR="localhost", NVTE_EXT_MARGIN_SM="99"),
     )
 
 
@@ -62,6 +63,19 @@ def test_schedule(variant, margin):
         assert "Hidden RMSNorm 4096x5120, target=146 SM" in result.stdout
         assert "--variant rmsnorm_hidden " in result.stdout
         assert "latency_rmsnorm_hidden_probe_on" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "variant", ["gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden"]
+)
+def test_dp32_default_pause_sweep(variant):
+    result = _launch(variant, "--nnode", "8", gpu="32")
+    assert result.returncode == 0, result.stderr
+    command = shlex.split(result.stdout.splitlines()[-1])
+    ag = command[command.index("--ag-pause") + 1]
+    rs = command[command.index("--rs-pause") + 1]
+    assert list(map(int, ag.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
+    assert list(map(int, rs.split(","))) == [*range(0, 2049, 256), 3072, 3584, 4096, 4608]
 
 
 def test_hidden_rmsnorm_calls(modules, monkeypatch):
