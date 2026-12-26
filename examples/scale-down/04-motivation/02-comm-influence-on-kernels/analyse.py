@@ -9,7 +9,9 @@ import csv
 import json
 import logging
 import math
+import os
 import sqlite3
+import subprocess
 import sys
 from bisect import bisect_right
 from collections import defaultdict
@@ -17,6 +19,8 @@ from contextlib import closing
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
 
 
 # Share the byte conversions and normalization denominators with the GB200 HBM study.
@@ -32,6 +36,10 @@ from analyse_hbm_conflict import Sample  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
+_TABLES = (
+    "^NVTX_EVENTS$,^StringIds$,^CUPTI_ACTIVITY_KIND_RUNTIME$,^CUPTI_ACTIVITY_KIND_KERNEL$,"
+    "^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
+)
 _COMM = "ncclSymkDevKernel_Persistent_Multimem_Plan"
 _LAUNCHES = """
     SELECT COALESCE(v.text, t.value), r.globalTid >> 24, r.correlationId
@@ -231,9 +239,7 @@ def _summarize(groups):
     return rows
 
 
-def analyse(path: Path) -> None:
-    """Write per-interval, per-call, per-group and per-rank case CSVs beside an Nsys export."""
-    out = path.parent
+def _analyse_sqlite(path: Path, out: Path) -> None:
     cfgs = {cfg["rank"]: cfg for cfg in (json.loads(p.read_text()) for p in out.glob("rank*.json"))}
     if not cfgs:
         raise ValueError("Missing rank*.json next to the report")
@@ -337,8 +343,75 @@ def analyse(path: Path) -> None:
     _LOG.info("Validated %d replays. See %s", len(replays), out / "summary.csv")
 
 
+def analyse(path: Path, *, nsys_bin: str | None = None) -> None:
+    """Analyse an Nsys report or SQLite export using the rank JSONs next to it."""
+    if path.suffix != ".nsys-rep":
+        _analyse_sqlite(path, path.parent)
+        return
+
+    candidates = (
+        Path(__file__).resolve().parents[4] / "NsightSystems-2026.6.1/bin/nsys",
+        Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
+    )
+    nsys = nsys_bin or os.environ.get("NSYS_BIN") or next((str(p) for p in candidates if p.is_file()), "nsys")
+    # Keep only one temporary export, even when processing a multi-node sweep.
+    with TemporaryDirectory(prefix="gb200-nsys-") as staging:
+        database = Path(staging) / "trace.sqlite"
+        subprocess.run(
+            [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(path.resolve())],
+            check=True,
+        )
+        _analyse_sqlite(database, path.parent)
+
+
+def _analyse_reports(source: Path, *, nsys_bin: str | None) -> None:
+    if source.is_dir():
+        reports = sorted(source.rglob("*.nsys-rep"))
+    else:
+        destination = source.with_suffix("")
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"Already extracted? Run analyse.py {destination} to reanalyse")
+        with ZipFile(source) as archive, TemporaryDirectory(dir=source.parent) as temp:
+            staging = Path(temp) / "unpacked"
+            names = archive.namelist()
+            for name in names:
+                if name.startswith("/") or ".." in Path(name).parts or "\\" in name:
+                    raise ValueError(f"Invalid archive path: {name}")
+            manifest = json.loads(archive.read("manifest.json"))
+            paths = sorted(name for name in names if name.endswith(".nsys-rep"))
+            if paths != sorted(manifest["reports"]) or len(set(names)) != len(names):
+                raise ValueError("Archive contents disagree with manifest.json")
+            archive.extractall(staging)
+            staging.rename(destination)
+            reports = [destination / name for name in paths]
+            for node in manifest["incomplete"]:
+                _LOG.warning("Missing profile data for %s", node)
+    if not reports:
+        raise ValueError(f"No .nsys-rep reports in {source}")
+    if len({path.parent for path in reports}) != len(reports):
+        raise ValueError("Multiple reports in one node directory would overwrite the same CSVs. Select one report")
+    failed = []
+    for report in reports:
+        _LOG.info("Analysing %s", report)
+        try:
+            analyse(report, nsys_bin=nsys_bin)
+        except (ValueError, OSError, sqlite3.Error, KeyError, subprocess.CalledProcessError) as exc:
+            _LOG.error("%s: %s", report, exc)
+            failed.append(report)
+    if failed:
+        raise ValueError(f"{len(failed)}/{len(reports)} reports failed. Inspect the errors above")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sqlite", type=Path)
+    parser.add_argument("trace", type=Path, help="Simplified ZIP, unpacked directory, .nsys-rep or .sqlite file")
+    parser.add_argument("--nsys-bin", help="Nsight Systems CLI used to export .nsys-rep")
     logging.basicConfig(level=logging.INFO)
-    analyse(parser.parse_args().sqlite)
+    args = parser.parse_args()
+    if args.trace.is_dir() or args.trace.suffix == ".zip":
+        try:
+            _analyse_reports(args.trace.resolve(strict=True), nsys_bin=args.nsys_bin)
+        except (OSError, ValueError, BadZipFile, KeyError) as exc:
+            parser.error(str(exc))
+    else:
+        analyse(args.trace, nsys_bin=args.nsys_bin)

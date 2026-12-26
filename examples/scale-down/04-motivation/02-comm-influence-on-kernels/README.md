@@ -45,6 +45,30 @@ bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --nsys all \
 - 每个 rank 使用 `register_mem_pool(..., symm=True)`，为 AG 和 RS 分别捕获 STMC 和 LDMC SUM 的 HBM Plan。每张图在捕获时指定 CTA 数和 pause。计算流等待整个通信 cluster 就绪，末尾等待通信完成。占位沿用 512 线程、128 KiB 动态共享内存的 `fsdpPlaceholder`，就绪后才开始计算，最后一个计算结束后释放。对轻量 kernel 仍可能同 SM 共驻。
 - 这是独立算子实验。用完整组捕获、Plan 的启动就绪边和每组前的单元素 GPU AllReduce 实现同步。AllReduce 在图外，计时排除同步、预热和通信尾部。没有调用训练层的 FSDP3 hooks。预热后逐配置检查 BF16 通信结果和计算输出抽样。通信注册失败或 Plan 不可用时停止。
 
+## 压缩下载包，在本地分析
+
+已有 `.nsys-rep` 的实验无需重跑。以后只在本地分析时，四个测试入口都可加 `--report-only`，在 GPU 端保留 Nsys 报告，跳过 SQLite 导出和 CSV 分析。
+
+**在 GPU 端压缩。** 等所有节点结束后，在共享结果目录所在的任一节点执行一次。以下命令从 Bridge 仓库根目录运行，打包四个入口中匹配 DP32、AG 1 CTA、RS 1 CTA 的所有批次。
+
+```bash
+d=examples/scale-down/04-motivation/02-comm-influence-on-kernels
+bash "$d/simplify.sh" --gpu 32 --ag-cta 1 --rs-cta 1
+```
+
+- `simplify.sh` 只筛选和压缩文件。默认在结果根目录生成 `gb200-comm-simplify-<时间>.zip`，终端的 `Download:` 行给出路径和大小。只需下载该 ZIP。原始文件保持不变，指定 `-o FILE.zip` 时也不会覆盖已有文件。
+- 不带参数会收集所有规模。与测试入口共用 `--results-root DIR` 或 `RESULTS_ROOT`。也可直接传一个实验目录、`dp…` 目录或 `nodeN` 目录，例如 `bash "$d/simplify.sh" "$run_dir"`。
+- 默认收集各批次的 `node0/*.nsys-rep` 及所有节点的 `rank*.json`、`command.txt`、`clocks.csv`、`benchmark.log`。全节点采集的实验可加 `--nsys all`，明确指定单个节点目录时只收该节点。ZIP 保留目录层次和时间戳，`manifest.json` 列出报告及不完整的节点。不打包 SQLite、扩展构建目录或可重新生成的四张 CSV。
+
+**在本地分析。** 下载后，在本地 Bridge 仓库运行以下命令，将文件名换成实际 ZIP。需要能读取该报告的 Nsight Systems CLI，无需 GPU。
+
+```bash
+d=examples/scale-down/04-motivation/02-comm-influence-on-kernels
+uv run --no-sync python "$d/analyse.py" ~/Downloads/gb200-comm-simplify-YYYYMMDD-HHMMSS.zip
+```
+
+`analyse.py` 在 ZIP 旁解压到同名目录，按报告依次导出所需的 7 张表，分析后自动清理临时 SQLite。四张 CSV 写在各自的 `nodeN/`。再次运行时直接传解压目录，也支持单个 `.nsys-rep` 或 `.sqlite`。本机 CLI 按 `--nsys-bin`、`NSYS_BIN`、仓库的 2026.6.1、macOS 应用、PATH 的顺序查找。
+
 ## 结果与验收
 
 实际启动时，每个节点在检查 MCore、GPU、NCCL 和同步时间戳之前就会打印 `Startup log` 并开始记录。若在这些步骤失败，查看 `gb200/comm_influence_on_<入口后缀>/startup/nodeN-<时间>-<随机串>/benchmark.log` 末尾的 `stage`、`rc` 和前面的错误信息。结果目录建立后，同一份日志移至下方的 `nodeN/benchmark.log`，继续记录锁频、运行和分析输出。`--dry-run` 不检查 MCore 或硬件，也不写日志。

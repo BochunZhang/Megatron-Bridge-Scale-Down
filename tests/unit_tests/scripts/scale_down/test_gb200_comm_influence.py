@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -98,7 +99,7 @@ def _mcore_fixture(root):
     return src
 
 
-def _startup(tmp_path, **overrides):
+def _startup(tmp_path, *args, **overrides):
     # Run the real non-dry launch path with local stand-ins for GPU tools and torchrun.
     repo = tmp_path / "bridge"
     relative = SUITE.relative_to(SUITE.parents[3])
@@ -124,6 +125,11 @@ def _startup(tmp_path, **overrides):
         "stdbuf": "exec sleep 10",
         "nsys": """
             if [[ $1 == --version ]]; then echo fixture-nsys; exit; fi
+            if [[ $1 == profile && " $* " == *" --export=none --stats=false "* ]]; then
+                for arg in "$@"; do
+                    if [[ $arg == --output=* ]]; then echo report > "${arg#--output=}.nsys-rep"; exit; fi
+                done
+            fi
             echo "profile failed" >&2
             exit 31""",
     }.items():
@@ -152,6 +158,7 @@ def _startup(tmp_path, **overrides):
             "1",
             "--rs-cta",
             "1",
+            *args,
         ],
         cwd=repo,
         env=env,
@@ -191,6 +198,15 @@ def test_submodule_fallback_and_failed_worker_log(tmp_path):
     assert f"MEGATRON_LM_DIR={deployed.resolve()}" in log
     assert "profile failed" in log and "stage=benchmark rc=31" in log
     assert log.count("reset-clocks") == 1
+
+
+def test_report_only_skips_remote_sqlite(tmp_path):
+    _mcore_fixture(tmp_path / "megatron-lm")
+    result = _startup(tmp_path, "--report-only")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "for local analysis" in result.stdout
+    assert len(list((tmp_path / "results").rglob("*.nsys-rep"))) == 1
+    assert not list((tmp_path / "results").rglob("*.sqlite"))
 
 
 def _report(folder):
@@ -282,8 +298,8 @@ def _report(folder):
     return path
 
 
-def _analyse(trace):
-    return subprocess.run([sys.executable, SUITE / "analyse.py", trace], capture_output=True, text=True)
+def _analyse(trace, *args):
+    return subprocess.run([sys.executable, SUITE / "analyse.py", trace, *args], capture_output=True, text=True)
 
 
 def test_counter_units_graph_correlation_and_waves(tmp_path):
@@ -325,3 +341,98 @@ def test_reject_bad_traces(tmp_path, change, error):
         db.execute(change)
     result = _analyse(path)
     assert result.returncode != 0 and error in result.stderr
+
+
+def _simplify(*args):
+    return subprocess.run([sys.executable, SUITE / "simplify.py", *args], capture_output=True, text=True)
+
+
+def test_simplify_four_variants_and_retries(tmp_path):
+    nodes = []
+    for variant in ("gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm"):
+        for attempt in ("120000", "130000"):
+            node = tmp_path / f"gb200/comm_influence_on_{variant}/dp32-ag1-rs1-20261226-{attempt}/node0"
+            node.mkdir(parents=True)
+            (node / "trace.nsys-rep").write_bytes(b"raw report")
+            (node / "rank0.json").write_text("{}")
+            nodes.append(node)
+    result = _simplify(tmp_path, "--gpu", "32", "--ag-cta", "1", "--rs-cta", "1")
+    assert result.returncode == 0, result.stderr
+    with ZipFile(next(tmp_path.glob("*.zip"))) as archive:
+        assert len(json.loads(archive.read("manifest.json"))["reports"]) == 8
+        assert archive.testzip() is None
+        assert all(item.compress_type == ZIP_DEFLATED for item in archive.infolist())
+    assert not list(tmp_path.rglob("*.sqlite"))
+    assert _simplify(nodes[-1]).returncode == 0
+    with ZipFile(next(nodes[-1].glob("*.zip"))) as archive:
+        assert len(json.loads(archive.read("manifest.json"))["reports"]) == 1
+
+
+def test_simplify_round_trip(tmp_path):
+    relative = Path("gb200/comm_influence_on_gemm_more_wave/dp4-ag2-rs4-20261226-120000")
+    source = tmp_path / "results"
+    node = source / relative / "node0"
+    node.mkdir(parents=True)
+    trace = _report(node)
+    assert _analyse(trace).returncode == 0
+    (node / "trace.nsys-rep").write_bytes(b"raw report")
+    (node / "extensions").mkdir()
+    (node / "extensions/build.so").write_bytes(b"skip")
+    for name in ("clocks.csv", "command.txt", "benchmark.log"):
+        (node / name).write_text(name)
+    other = node.with_name("node1")
+    other.mkdir()
+    (other / "rank2.json").write_text("{}")
+    (other / "other.nsys-rep").write_bytes(b"second report")
+    (node.parent.with_name("dp8-ag1-rs1-other") / "node0").mkdir(parents=True)
+    package = tmp_path / "data.zip"
+    result = _simplify("--results-root", source, "--gpu", "4", "--ag-cta", "2", "--rs-cta", "4", "-o", package)
+    assert result.returncode == 0, result.stderr
+    with ZipFile(package) as archive:
+        names = archive.namelist()
+        assert archive.read(str(relative / "node0/trace.nsys-rep")) == b"raw report"
+        assert str(relative / "node1/rank2.json") in names
+        assert len(json.loads(archive.read("manifest.json"))["reports"]) == 1
+        assert not any(n.endswith((".sqlite", ".so", "samples.csv", "other.nsys-rep")) for n in names)
+    assert _simplify(node.parent, "-o", package).returncode != 0
+    all_nodes = tmp_path / "all.zip"
+    assert _simplify(node.parent, "--nsys", "all", "-o", all_nodes).returncode == 0
+    with ZipFile(all_nodes) as archive:
+        assert str(relative / "node1/other.nsys-rep") in archive.namelist()
+
+    # Stand in for Nsys export with the same SQLite fixture that produced the reference CSVs.
+    nsys = tmp_path / "nsys"
+    nsys.write_text(
+        "#!/usr/bin/env bash\nset -eu\n[[ $1 == export && $2 == --type=sqlite && $3 == *GPU_METRICS* ]]\n"
+        '[[ $(cat "$5") == "raw report" ]]\n'
+        'echo "${4#--output=}" > "$0.out"\n'
+        f'cp "{trace}" "${{4#--output=}}"\n'
+    )
+    nsys.chmod(0o755)
+    result = _analyse(package, "--nsys-bin", nsys)
+    assert result.returncode == 0, result.stderr
+    dest = package.with_suffix("") / relative / "node0"
+    for name in (
+        "summary.csv",
+        "groups.csv",
+        "kernels.csv",
+        "samples.csv",
+        "clocks.csv",
+        "benchmark.log",
+        "command.txt",
+    ):
+        assert (dest / name).read_bytes() == (node / name).read_bytes()
+    assert trace.is_file() and not Path((tmp_path / "nsys.out").read_text().strip()).exists()
+
+
+def test_simplify_rejects_missing_inputs_and_unsafe_paths(tmp_path):
+    run = tmp_path / "comm_influence_on_gemm/dp32-ag1-rs1-test"
+    (run / "node0").mkdir(parents=True)
+    (run / "node0/trace.sqlite").write_bytes(b"do not pack")
+    package = tmp_path / "data.zip"
+    assert _simplify(run, "-o", package).returncode != 0
+    assert not package.exists()
+    with ZipFile(package, "w") as archive:
+        archive.writestr("../escape", "invalid")
+    assert _analyse(package).returncode != 0
+    assert not (tmp_path / "escape").exists() and not package.with_suffix("").exists()

@@ -50,7 +50,7 @@ finish_launch() {
     exit "$status"
 }
 
-gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0
+gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
 cta=1 ag_cta= rs_cta=
 size=8192 groups=5 kernels=10 warmup=2 freq=100000
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/02-comm-influence-on-kernels"}
@@ -60,9 +60,10 @@ while (( $# )); do
             echo "GB200 $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
-            echo "  [--nsys node0|all] [--results-root DIR] [--dry-run]"
+            echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
             exit ;;
         --dry-run) dry=true; shift; continue ;;
+        --report-only|--nsys-report-only) report_only=true; shift; continue ;;
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
     case $1 in
@@ -194,6 +195,7 @@ launch() {
             --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=node
             --gpu-metrics-devices="$metric_devices" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq"
             --output="$report")
+        if $report_only; then command+=(--export=none --stats=false); fi
     fi
     command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
@@ -253,6 +255,12 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     release_clocks
     locked=false
     if $profile; then
+        stage=nsys-report
+        [[ -s $report.nsys-rep ]] || fail "Missing or empty Nsys report: $report.nsys-rep"
+        if $report_only; then
+            echo "Captured $report.nsys-rep for local analysis"
+            return
+        fi
         stage=nsys-export
         "$nsys" export --type=sqlite --output="$report.sqlite" "$report.nsys-rep"
         stage=analysis
