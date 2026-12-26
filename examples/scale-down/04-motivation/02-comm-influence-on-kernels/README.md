@@ -29,6 +29,10 @@
 2. 使用[仓库的 NCCL 2.32.3 persistent V4 补丁](../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md)，须同时导出 `ncclMultimemPlanRecordFirst` 和 `ncclMultimemCeAllGather`。在 Bridge 根目录执行 `bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --qwen03` 可构建这份库，已包含 rank 0 self-import，无需叠加其他补丁。优先使用 `FSDP3_PERSISTENT_NCCL_LIB`，其次为仓库内的 `-qwen03` 和默认安装路径。Nsight Systems 优先使用 `NSYS_BIN`，其次是仓库的 `NsightSystems-2026.6.1/bin/nsys` 和 PATH。
 3. 在本目录运行。每节点可见卡数应为总卡数除以节点数。多节点在每个节点设置相同的 `MASTER_ADDR`、`MASTER_PORT`、结果根目录和不同的 `NODE_RANK`，各自执行同一命令。默认仅 node0 采集 Nsys，`--nsys all` 逐节点采集。
 
+多节点运行需要所有节点能读写同一个支持硬链接的共享结果目录。时间戳同步服务与 `torchrun` 沿用同一个 `MASTER_PORT`。node0 退出时间戳同步后，在本轮目录的 `.sync/before` 核对所有节点的准备状态和实验参数。全部通过才启动 `torchrun`。退出时各节点先解除锁频，再在 `.sync/after` 汇总结果，任一节点失败则全组返回失败。
+
+每次屏障等待默认最多 1800 秒，可用 `FSDP3_SYNC_TIMEOUT_SECONDS` 调整。这个值只限制节点间等待。即使指定了 `RUN_TIME`，多节点仍会同步。重试需使用新的时间戳或结果目录。单节点和 `--dry-run` 跳过屏障。
+
 ```bash
 bash run_gb200_comm_influence_on_gemm.sh --gpu 4 --dry-run
 bash run_gb200_comm_influence_on_gemm.sh --gpu 4

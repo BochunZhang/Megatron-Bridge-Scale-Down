@@ -41,14 +41,7 @@ resolve_mcore() {
     fail "Set MEGATRON_LM_DIR to a compatible core_v0.19.0_scale_down checkout (e.g. b5c7b6db8)"
 }
 
-finish_launch() {
-    local status=$?
-    if $locked; then release_clocks || echo "GPU clock reset failed" >&2; fi
-    if (( status != 0 )); then
-        echo "Launch failed: stage=$stage rc=$status log=$log_file" >&2
-    fi
-    exit "$status"
-}
+source "$dir/../benchmark_sync.sh"
 
 gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
 cta=1 ag_cta= rs_cta= ce=
@@ -251,6 +244,7 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
+    prepare_launch_sync "ce=$ce_bytes"
     stage=metadata
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -266,6 +260,7 @@ launch() {
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD
         sha256sum "$FSDP3_PERSISTENT_NCCL_LIB" "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} \
             "$metrics" "$dir"/*.py "$dir"/*.sh "$dir"/*.cc \
+            "$dir/../benchmark_sync.sh" "$common"/{launch_barrier,run_timestamp_and_logs}.sh \
             "$root/examples/gb200/hbm-conflict"/{analyse_ce_hbm,analyse_ce_hbm_overlap,ce_multicast}.py
         if $profile; then stage=nsys-version; "$nsys" --version; fi
     } > "$out/command.txt"
@@ -286,6 +281,7 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     stage=clock-lock
     nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
     locked=true
+    wait_for_launch
     stdbuf -oL nvidia-smi -i "$ids" --format=csv,nounits -lms 100 \
         --query-gpu=timestamp,uuid,clocks.current.sm,clocks.current.memory,power.draw >"$out/clocks.csv" &
     monitor=$!
@@ -324,5 +320,6 @@ else
     mkdir -p "$base_dir/startup"
     startup_dir=$(mktemp -d "$base_dir/startup/node$rank_hint-$(date +%Y%m%d-%H%M%S)-XXXXXX")
     log_file="$startup_dir/benchmark.log"
-    launch 2>&1 | tee "$log_file"
+    # A bare pipeline function can return without running its EXIT trap.
+    (launch; exit) 2>&1 | tee "$log_file"
 fi

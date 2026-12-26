@@ -26,6 +26,7 @@ bash "$d/run_gb200_memory_latency_gemm_more_wave_with_margin.sh" --gpu 4 --pause
 - 未指定 pause 时按总卡数扫描 AG、RS 各自的默认列表。也可指定 `--ag-pause 0,512 --rs-pause 0,256`。每个 pause 都有对应的通信独跑和并跑。`--cta N` 同时设置两个方向，`--ag-cta`、`--rs-cta` 优先，支持 1、2、4、6、8。
 - 默认每配置预热 2 轮、采集 5 轮、每轮 10 次计算。`--size-mib 8192` 是每卡 AG 完整输出或 RS 完整输入，分片为其 1/DP。沿用 BF16 STMC 和 LDMC SUM，单次回放只有一个方向。锁频 1800 MHz，退出时对所选卡执行 `--reset-gpu-clocks`，不会恢复先前自定义的锁频。
 - 支持总卡数 4、8、16、32、64，同一 NVLink multicast 域。跨机时各节点传相同的 `--gpu`、`--nnode` 和测试参数，设置 `MASTER_ADDR`、`MASTER_PORT`、各自的 `NODE_RANK`。默认 `--nsys all`，`--nsys node0` 只对 node0 做时间线分析，所有节点仍记录探针。`--report-only` 保留报告和原始记录，跳过导出分析。
+- 多节点沿用 [02 的启动和退出屏障](../02-comm-influence-on-kernels/README.md#启动)，共享结果目录需支持硬链接。node0 退出时间戳同步、各节点完成探针编译并核对参数后，`torchrun` 才会复用 `MASTER_PORT`。每次等待默认最多 1800 秒，可用 `FSDP3_SYNC_TIMEOUT_SECONDS` 调整。重试请使用新的时间戳或结果目录。
 - 默认每个 rank 的 4 条链合计占用约 16 倍 L2 容量的显存。`--probe-capacity 1048576` 按每个 warp 每轮的最大样本数设置，须为 32 的倍数。默认映射缓冲区每卡 128 MiB，跨轮复用。原始文件按实际样本数增长，每条读 32 字节。长 pause 与多卡运行前先检查存储空间和写带宽。容量耗尽时保留已写数据并报错，禁止绕回覆盖。
 
 ## 32 卡默认 pause 扫描

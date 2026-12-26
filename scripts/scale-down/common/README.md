@@ -1,8 +1,8 @@
 # Scale-down run helpers
 
-Sourceable shell helpers shared by the scale-down experiment scripts. Each file
-only defines functions when sourced; running one directly resolves and prints its
-values so you can check a node before submitting a job.
+Sourceable shell helpers shared by the scale-down experiment scripts. Run the
+interface, storage and timestamp helpers directly to check a node before
+submitting a job.
 
 ```bash
 source scripts/scale-down/common/gloo_socket_ifname.sh
@@ -21,6 +21,7 @@ exec > >(tee -a "${RUN_LOG}") 2>&1
 | [gloo_socket_ifname.sh](gloo_socket_ifname.sh) | `gloo_available_ifnames`, `resolve_gloo_socket_ifname [NNODES]` |
 | [node_local_storage.sh](node_local_storage.sh) | `setup_runtime_storage`, `stage_hf_assets <repo>...` |
 | [run_timestamp_and_logs.sh](run_timestamp_and_logs.sh) | `resolve_run_time [DRY_RUN]`, `setup_log_dir <relative-path> [DRY_RUN]` |
+| [launch_barrier.sh](launch_barrier.sh) | `scale_down_barrier DIR NODE_RANK NNODES STATUS TIMEOUT_SECONDS PLAN [LABEL]` |
 
 ## Gloo bootstrap interface
 
@@ -90,11 +91,15 @@ every node, then `setup_log_dir` turns it into this node's log directory:
 
 Each node formatting its own `date` would scatter one logical run across several
 timestamps, since a job takes minutes to fan out. Instead node 0 stamps the id
-once and publishes it through a TCPStore on `MASTER_ADDR:MASTER_PORT`; the other
-nodes block until they read it, and node 0 waits for every acknowledgement before
-returning, so the first training step cannot start while a node is still
-resolving its path. An exported or `--run-time` value always wins, which is what
-pinning a comparison needs.
+once and publishes it through a TCPStore on `MASTER_ADDR:MASTER_PORT`. Each peer
+returns after acknowledging the timestamp. Only node 0 waits for every
+acknowledgement. An exported or `--run-time` value always wins.
+
+Before reusing this port for torchrun, call `scale_down_barrier` on all nodes
+after `resolve_run_time` returns. Use a fresh phase directory in a shared run
+directory that supports hard links. Node 0 releases the group only when all
+statuses are zero and all single-line plans match. A second barrier in a
+different directory can collect exit codes before the next launch.
 
 Non-zero ranks get a `rank<N>` subdirectory because one shared job log written by
 several nodes at once is unreadable. The handshake is CPU-only and must run

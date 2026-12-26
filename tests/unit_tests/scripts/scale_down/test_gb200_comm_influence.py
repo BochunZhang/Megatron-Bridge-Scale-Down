@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,14 +146,15 @@ def _mcore_fixture(root):
     return src
 
 
-def _startup(tmp_path, *args, **overrides):
+def _startup_env(tmp_path: Path) -> dict[str, str]:
     # Run the real non-dry launch path with local stand-ins for GPU tools and torchrun.
     repo = tmp_path / "bridge"
     relative = SUITE.relative_to(SUITE.parents[3])
     shutil.copytree(SUITE, repo / relative, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(SUITE.parent / "benchmark_sync.sh", (repo / relative).parent)
     common = Path("scripts/scale-down/common")
     (repo / common).mkdir(exist_ok=True, parents=True)
-    for name in ("nvidia_gpu_info.sh", "run_timestamp_and_logs.sh", "gloo_socket_ifname.sh"):
+    for name in ("nvidia_gpu_info.sh", "run_timestamp_and_logs.sh", "gloo_socket_ifname.sh", "launch_barrier.sh"):
         shutil.copy2(SUITE.parents[3] / common / name, repo / common / name)
     tools = tmp_path / "bin"
     tools.mkdir(exist_ok=True)
@@ -161,18 +163,47 @@ def _startup(tmp_path, *args, **overrides):
             case $* in
                 *--query-gpu=index*) for i in 0 1 2 3; do echo "$i, GPU-$i, NVIDIA GB200"; done ;;
                 *--reset-gpu-clocks*) echo reset-clocks ;;
-                *--lock-gpu-clocks*) echo lock-clocks ;;
+                *--lock-gpu-clocks*)
+                    touch "$RESULTS_ROOT/lock-$NODE_RANK"
+                    if [[ $FAIL_SETUP == "$NODE_RANK" ]]; then exit 24; fi
+                    echo lock-clocks ;;
                 *) exit 30 ;;
             esac""",
         "ip": "echo '2: bond1 inet 10.0.0.1/8'",
         "git": "echo fixture-commit",
         "sha256sum": "echo fixture-checksums",
-        "uv": 'echo "GPU-0,GPU-1,GPU-2,GPU-3"',
+        "uv": """
+            if [[ -n $SYNC_RANK ]]; then
+                # Hold the timestamp service open until a peer has finished local setup.
+                if [[ $SYNC_RANK == 0 ]]; then
+                    for ((i=0; i<100; i++)); do
+                        [[ -f $RESULTS_ROOT/lock-1 ]] && break
+                        sleep 0.05
+                    done
+                    [[ -f $RESULTS_ROOT/lock-1 ]] || exit 35
+                    touch "$RESULTS_ROOT/store-closed"
+                fi
+                echo 20261226-120000
+            elif [[ $* == *torch.distributed.run* ]]; then
+                touch "$RESULTS_ROOT/launched-$NODE_RANK"
+                [[ -f $RESULTS_ROOT/store-closed && $* == *--master_port=28145* ]] || exit 36
+                if [[ $FAIL_RUN == "$NODE_RANK" ]]; then exit 37; fi
+            else
+                echo "GPU-0,GPU-1,GPU-2,GPU-3"
+            fi""",
+        "nvcc": '[[ $1 == --version ]] || touch "${!#}"',
+        "c++": 'touch "${!#}"',
+        "cuobjdump": "echo assembly",
         "stdbuf": "exec sleep 10",
         "nsys": """
             if [[ $1 == --version ]]; then echo fixture-nsys; exit; fi
             if [[ $1 == profile && " $* " == *" --export=none --stats=false "* ]]; then
-                [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 && -z $NCCL_CTA_POLICY ]] || exit 33
+                if [[ $NNODES != 1 ]]; then
+                    (while [[ $1 != uv ]]; do shift || exit 38; done; "$@") || exit $?
+                fi
+                if [[ $* == *benchmark.py* ]]; then
+                    [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 && -z $NCCL_CTA_POLICY ]] || exit 33
+                fi
                 if [[ -z $SKIP_IMPORT ]]; then
                     echo 'CE multicast rank 0 self-imported FABRIC handle' > "$NCCL_DEBUG_FILE"
                 fi
@@ -186,36 +217,106 @@ def _startup(tmp_path, *args, **overrides):
         binary = tools / name
         binary.write_text("#!/usr/bin/env bash\n" + body + "\n")
         binary.chmod(0o755)
-    env = dict(
+    return dict(
         PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
         NODE_RANK="0",
         MASTER_ADDR="localhost",
+        MASTER_PORT="28145",
+        FSDP3_SYNC_TIMEOUT_SECONDS="10",
+        CUDA_HOME=str(tmp_path),
         RUN_TIME="20261226-120000",
         RESULTS_ROOT=str(tmp_path / "results"),
         FSDP3_PERSISTENT_NCCL_LIB=os.devnull,
         NSYS_BIN=str(tools / "nsys"),
     )
+
+
+def _startup(tmp_path: Path, *args: str, nodes: int = 1, **overrides: str) -> subprocess.CompletedProcess[str]:
+    env = _startup_env(tmp_path)
     env.update(overrides)
     return subprocess.run(
         [
             "bash",
-            relative / "run_gb200_comm_influence_on_gemm.sh",
+            SUITE.relative_to(SUITE.parents[3]) / "run_gb200_comm_influence_on_gemm.sh",
             "--gpu",
-            "32",
+            str(nodes * 4),
             "--nnode",
-            "8",
+            str(nodes),
             "--ag-cta",
             "1",
             "--rs-cta",
             "1",
             *args,
         ],
-        cwd=repo,
+        cwd=tmp_path / "bridge",
         env=env,
         capture_output=True,
         text=True,
         timeout=15,
     )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["success", "latency", "setup", "mismatch", "worker"],
+)
+def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
+    """Run the actual launchers with staggered timestamp clients and a single shared port."""
+    env = _startup_env(tmp_path)
+    if scenario != "mismatch":
+        env.pop("RUN_TIME")
+    core = tmp_path / "megatron-lm"
+    _mcore_fixture(core)
+    env["MEGATRON_LM_DIR"] = str(core)
+    entry = SUITE / "run_gb200_comm_influence_on_gemm_more_wave.sh"
+    if scenario == "latency":
+        entry = SUITE.parent / "03-memory-latency-detect/run_gb200_memory_latency_gemm_more_wave.sh"
+    if scenario == "setup":
+        env["FAIL_SETUP"] = "1"
+    if scenario == "worker":
+        env["FAIL_RUN"] = "1"
+    nodes = 8 if scenario == "success" else 2
+
+    def run(rank: int) -> subprocess.CompletedProcess[str]:
+        args = ["--gpu", str(nodes * 4), "--nnode", str(nodes), "--report-only"]
+        if scenario == "mismatch" and rank == 1:
+            args.extend(["--ce-granularity", "0"])
+        return subprocess.run(
+            ["bash", entry, *args], env=dict(env, NODE_RANK=str(rank)), capture_output=True, text=True, timeout=25
+        )
+
+    with ThreadPoolExecutor(max_workers=nodes) as pool:
+        results = list(pool.map(run, range(nodes)))
+    root = tmp_path / "results"
+    (sync,) = root.glob("gb200/*/dp*/.sync")
+    started = scenario not in {"setup", "mismatch"}
+    passed = scenario in {"success", "latency"}
+    assert all((p.returncode == 0) == passed for p in results), results
+    assert len(list(root.glob("launched-*"))) == (nodes if started else 0)
+    assert ((sync / "before/decision").read_text().strip() == "ready") == started
+    if started:
+        assert all("ready for torchrun on localhost:28145" in p.stdout for p in results)
+        assert ((sync / "after/decision").read_text().strip() == "ready") == passed
+    else:
+        assert not (sync / "after").exists()
+    if not passed:
+        assert all("node1" in p.stdout for p in results)
+    if scenario == "setup":
+        assert results[1].returncode == 24 and "stage=clock-lock" in results[1].stdout
+    if scenario == "worker":
+        assert results[1].returncode == 37 and "stage=benchmark" in results[1].stdout
+        assert "stage=exit-sync" in results[0].stdout
+    for rank, result in enumerate(results):
+        assert result.stdout.count("reset-clocks") == int(scenario != "setup" or rank != 1)
+
+
+def test_pinned_run_missing_peer(tmp_path: Path) -> None:
+    """Pinning RUN_TIME skips timestamp negotiation but still requires every launcher."""
+    _mcore_fixture(tmp_path / "megatron-lm")
+    result = _startup(tmp_path, "--report-only", nodes=2, FSDP3_SYNC_TIMEOUT_SECONDS="1")
+    assert result.returncode == 1 and "timeout waiting for node1" in result.stdout
+    assert "stage=launch-sync" in result.stdout and result.stdout.count("reset-clocks") == 1
+    assert not list((tmp_path / "results").glob("launched-*"))
 
 
 def test_stale_override_keeps_startup_log(tmp_path):
@@ -242,7 +343,7 @@ def test_submodule_fallback_and_failed_worker_log(tmp_path):
     result = _startup(tmp_path)
     assert result.returncode == 31, result.stdout + result.stderr
     logs = list((tmp_path / "results").rglob("benchmark.log"))
-    assert len(logs) == 1 and "dp32-ag1-rs1-20261226-120000/node0" in str(logs[0])
+    assert len(logs) == 1 and "dp4-ag1-rs1-20261226-120000/node0" in str(logs[0])
     log = logs[0].read_text()
     assert "missing or unreadable" in log and "full_cuda_graph.py" in log
     assert f"MEGATRON_LM_DIR={deployed.resolve()}" in log

@@ -20,6 +20,8 @@ LAUNCH = r"""
 set -euo pipefail
 source "$1"
 legacy=true
+launch_comm_first=true
+strong_sync=true
 schedule=(serial 0:0)
 if [[ $SCENARIO == mismatch && $NODE_RANK == 1 ]]; then schedule=(0:0 serial); fi
 bash() {
