@@ -23,8 +23,8 @@ if [[ $phase == sdk ]]; then
             [[ $(git -C "$repo" rev-parse "refs/tags/$ref^{commit}") == "$sha" ]]
         fi
     done
-    bash bridge/install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh \
-        --fake-comm --arch sm_90 --dest "$job/nccl" --jobs "$SLURM_CPUS_PER_TASK" --host-test
+    bash bridge/install/install-nccl-2.32.3-persistent-fake-comm.sh \
+        --arch sm_90 --dest "$job/nccl" --jobs "$SLURM_CPUS_PER_TASK" --host-test
     sha256sum "$job/nccl/build-sm_90"/{include/nccl.h,lib/libnccl.so.2} > sdk.sha256
     exit 0
 fi
@@ -43,7 +43,7 @@ if [[ ${1:-} == --dry-run ]]; then
     exit 0
 fi
 suite=examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels
-sdk_version=v6-fake
+sdk_version=2.32.3-persistent-fake-comm
 export NCCL_PREFIX="$(pwd -P)/nccl/build-sm_90"
 export FAKE_COMM_EXTENSIONS_DIR="$(pwd -P)/torch-extensions"
 source "bridge/$suite/../h800_job.sh"

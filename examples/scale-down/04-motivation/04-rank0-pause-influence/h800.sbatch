@@ -22,6 +22,6 @@ if [[ ${1:-} == --dry-run ]]; then
 fi
 suite=examples/scale-down/04-motivation/04-rank0-pause-influence
 entry_prefix=run_h800_rank0_pause_influence_on_
-sdk_version=v5-after-stg
+sdk_version=2.32.3-persistent-multimem-ag-rs-v5-after-stg
 export RANK0_EXTENSIONS_DIR="$(pwd -P)/torch-extensions"
 source "bridge/$suite/../h800_job.sh"

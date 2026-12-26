@@ -23,7 +23,7 @@ for file in "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2"; do
 done
 export MEGATRON_LM_DIR="$job/mcore" PYTHONPATH="$job/mcore:$job/bridge/src" PYTHONDONTWRITEBYTECODE=1
 export FSDP3_PERSISTENT_NCCL_LIB="$prefix/lib/libnccl.so.2"
-LC_ALL=C grep -aqF "NCCL version 2.32.3-persistent-multimem-ag-rs-$sdk_version+cuda" "$FSDP3_PERSISTENT_NCCL_LIB"
+LC_ALL=C grep -aqF "NCCL version $sdk_version+cuda" "$FSDP3_PERSISTENT_NCCL_LIB"
 export CPATH="$prefix/include${CPATH:+:$CPATH}" LIBRARY_PATH="$prefix/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID MAX_JOBS=8

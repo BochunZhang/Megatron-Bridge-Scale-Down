@@ -38,10 +38,10 @@ V5 由安装器在一次 `git apply` 中依次应用 V4 和 [V5 的增量补丁]
 
 ## V6 fake AG / RS
 
-仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。使用独立的 `-v6-fake` 目录，在 V5 上应用 [V6 增量补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v6-fake.patch)。V4 和 V5 的安装命令保持不变。
+仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。[独立安装脚本](install-nccl-2.32.3-persistent-fake-comm.sh)将[完整补丁](patches/nccl-2.32.3-persistent-fake-comm.patch)直接应用到 `v2.32.3-1`，默认安装到 `nccl/nccl-2.32.3-persistent-fake-comm/`。GB200 默认使用 `sm_100`，H800 需指定 `--arch sm_90`。V4 和 V5 的安装命令保持不变。旧安装器的 `--fake-comm` 仅保留用于复现旧版，当前 05 会拒绝旧库的版本标记。
 
 ```bash
-bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --fake-comm --host-test
+bash install/install-nccl-2.32.3-persistent-fake-comm.sh --arch sm_100 --host-test
 ```
 
 AG 用寄存器生成数据并真实 multicast。RS 真实读取归约结果，改用 XOR 消费结果，按 `after-stg` 的位置在操作后暂停。05 启动器设置 `NCCL_MULTIMEM_FAKE_COMM=1` 并校验固定的测试数据。禁止把该库用于训练。使用 05 的验证流程，原来的 `--smoke-test` 和 `--graph-test` 要求真实结果，不能用于 V6。

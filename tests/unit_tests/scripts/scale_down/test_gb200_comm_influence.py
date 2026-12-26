@@ -207,6 +207,9 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
                 fi
                 if [[ $* == *benchmark.py* ]]; then
                     [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 && -z $NCCL_CTA_POLICY ]] || exit 33
+                    if [[ " $* " == *" --fake-comm "* ]]; then
+                        [[ $NCCL_MULTIMEM_FAKE_COMM == 1 && ${LD_PRELOAD%%:*} == "$FSDP3_PERSISTENT_NCCL_LIB" ]] || exit 34
+                    fi
                 fi
                 if [[ -z $SKIP_IMPORT ]]; then
                     echo 'CE multicast rank 0 self-imported FABRIC handle' > "$NCCL_DEBUG_FILE"
@@ -1049,7 +1052,8 @@ def test_fake_pause_sweep(variant, monkeypatch):
     result = subprocess.run(
         ["bash", entry, "--dry-run", *options], env=env, capture_output=True, text=True, check=True
     )
-    assert "NCCL=v6-fake" in result.stdout and "CE AG" not in result.stdout
+    assert "NCCL=persistent-fake-comm" in result.stdout and "CE AG" not in result.stdout
+    assert "/nccl/nccl-2.32.3-persistent-fake-comm/build/lib/libnccl.so.2" in result.stdout
     cmd = shlex.split(result.stdout.splitlines()[-1])
     assert "--fake-comm" in cmd and "--ce-granularity-bytes" not in cmd
     assert FAKE.name in cmd[cmd.index("--out") + 1]
@@ -1097,24 +1101,35 @@ def test_fake_collective_guards(monkeypatch):
         check_collective(rs, group)
 
 
-@pytest.mark.parametrize("version", ["v5-after-stg", "v6-fake"])
-def test_fake_launch_checks_library_and_skips_ce(tmp_path, version):
+@pytest.mark.parametrize(
+    "version",
+    ["persistent-multimem-ag-rs-v5-after-stg", "persistent-multimem-ag-rs-v6-fake", "persistent-fake-comm", None],
+)
+def test_fake_launch_checks_library_and_skips_ce(tmp_path: Path, version: str | None) -> None:
     env = _startup_env(tmp_path)
     repo = tmp_path / "bridge"
     relative = FAKE.relative_to(SUITE.parents[3])
     shutil.copytree(FAKE, repo / relative)
     _mcore_fixture(tmp_path / "megatron-lm")
-    Path(env["FSDP3_PERSISTENT_NCCL_LIB"]).write_text(
-        f"NCCL version 2.32.3-persistent-multimem-ag-rs-{version}+cuda13.0"
-    )
+    library = repo / "nccl/nccl-2.32.3-persistent-fake-comm/build/lib/libnccl.so.2"
+    library.parent.mkdir(parents=True)
+    library.write_text("NCCL version 2.32.3-persistent-fake-comm+cuda13.0")
+    if version is None:
+        del env["FSDP3_PERSISTENT_NCCL_LIB"]
+    else:
+        library = Path(env["FSDP3_PERSISTENT_NCCL_LIB"])
+        library.write_text(f"NCCL version 2.32.3-{version}+cuda13.0")
     cmd = ["bash", relative / "suite.sh", "rmsnorm", "--gpu", "4", "--pause", "0,512", "--report-only"]
     result = subprocess.run(cmd, env=dict(env, SKIP_IMPORT="1"), cwd=repo, capture_output=True, text=True, timeout=15)
-    if version == "v5-after-stg":
-        assert result.returncode == 2 and "Expected v6-fake" in result.stdout
+    if version not in (None, "persistent-fake-comm"):
+        assert result.returncode == 2 and "Expected persistent-fake-comm" in result.stdout
+        assert "install-nccl-2.32.3-persistent-fake-comm.sh --arch sm_100 --host-test" in result.stdout
         assert not (tmp_path / "results/lock-0").exists()
     else:
         assert result.returncode == 0, result.stdout
         command = next((tmp_path / "results").rglob("command.txt")).read_text()
+        assert f"FSDP3_PERSISTENT_NCCL_LIB={library}" in command
+        assert "persistent_version=persistent-fake-comm" in command
         assert "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor" in command
         assert "--fake-comm" in command and "--ce-granularity-bytes" not in command
 
@@ -1152,7 +1167,7 @@ def test_h800_fake_matrix(phase, monkeypatch):
         "rmsnorm",
         "rmsnorm_hidden",
     ]
-    assert output.count("v6-fake/build-sm_90/lib/libnccl.so.2") == 4
+    assert output.count("nccl-2.32.3-persistent-fake-comm/build-sm_90/lib/libnccl.so.2") == 4
     assert output.count("GEMM margin=1 RMSNorm margin=1") == 2
     assert output.count("RMSNorm margin=1") == 4 and output.count("target=131 SM") == 4
     assert "1800 MHz" not in output
