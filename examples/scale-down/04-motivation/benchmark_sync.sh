@@ -10,11 +10,14 @@ rs_pause_position=after-stg
 # just because an explicit preload or a -qwen03 checkout was available.
 resolve_benchmark_nccl() {
     local sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
-    case $rs_pause_position in
-        before-stg) persistent_version=v4-wait ;;
-        after-stg) persistent_version=v5-after-stg; sdk+="-$persistent_version" ;;
+    case ${1:-real}:$rs_pause_position in
+        real:before-stg) persistent_version=v4-wait ;;
+        real:after-stg) persistent_version=v5-after-stg ;;
+        fake:after-stg) persistent_version=v6-fake ;;
+        fake:*) fail "Fake RS requires --rs-pause-position after-stg (after the register XOR)" ;;
         *) fail "Expected --rs-pause-position before-stg|after-stg" ;;
     esac
+    if [[ $persistent_version != v4-wait ]]; then sdk+="-$persistent_version"; fi
     local lib="${sdk}-qwen03/build/lib/libnccl.so.2"
     if [[ ! -f $lib ]]; then lib="$sdk/build/lib/libnccl.so.2"; fi
     export FSDP3_PERSISTENT_NCCL_LIB=${FSDP3_PERSISTENT_NCCL_LIB:-$lib}
@@ -24,7 +27,9 @@ resolve_benchmark_nccl() {
 check_benchmark_nccl() {
     local marker="NCCL version 2.32.3-persistent-multimem-ag-rs-$persistent_version+cuda"
     if [[ ! -f $FSDP3_PERSISTENT_NCCL_LIB ]] || ! LC_ALL=C grep -aqF "$marker" "$FSDP3_PERSISTENT_NCCL_LIB"; then
-        fail "Expected $persistent_version for $rs_pause_position at $FSDP3_PERSISTENT_NCCL_LIB. Check FSDP3_PERSISTENT_NCCL_LIB or run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --rs-pause-position $rs_pause_position"
+        local build_args="--rs-pause-position $rs_pause_position"
+        if [[ $persistent_version == v6-fake ]]; then build_args+=" --fake-comm"; fi
+        fail "Expected $persistent_version for $rs_pause_position at $FSDP3_PERSISTENT_NCCL_LIB. Check FSDP3_PERSISTENT_NCCL_LIB or run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 $build_args"
     fi
 }
 

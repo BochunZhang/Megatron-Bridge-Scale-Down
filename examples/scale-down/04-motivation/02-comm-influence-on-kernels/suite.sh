@@ -2,6 +2,13 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
+comm=real
+experiment=02-comm-influence-on-kernels
+if [[ $1 == --fake-comm ]]; then
+    comm=fake
+    experiment=05-fake-comm-influence-on-kernels
+    shift
+fi
 variant=$1
 shift
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -47,17 +54,21 @@ gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
 cta=1 ag_cta= rs_cta= ce=
 ce_default=0,16MiB,4MiB,1MiB,256KiB,64KiB
 size=8192 groups=5 kernels=10 warmup=2 freq=100000
-results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/02-comm-influence-on-kernels"}
+results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/$experiment"}
 while (( $# )); do
     case $1 in
         --help|-h)
             echo "GB200 $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
-            echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
-            echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
-            echo "  Direct V4 CE multicast with rank 0 self-import. Pause options only affect SM sweeps."
+            if [[ $comm == fake ]]; then
+                echo "  V6 fake AG/RS only. --rs-pause-position after-stg pauses after consuming LDMC in registers."
+            else
+                echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
+                echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
+                echo "  Direct V4 CE multicast with rank 0 self-import. Pause options only affect SM sweeps."
+            fi
             exit ;;
         --dry-run) dry=true; shift; continue ;;
         --report-only|--nsys-report-only) report_only=true; shift; continue ;;
@@ -86,6 +97,13 @@ while (( $# )); do
     shift 2
 done
 base_dir="$results/gb200/comm_influence_on_$variant"
+if [[ $comm == fake ]]; then
+    [[ -z $ce ]] || fail "CE granularity is not applicable to fake AG/RS"
+    ce_default=
+    export NCCL_MULTIMEM_FAKE_COMM=1
+else
+    unset NCCL_MULTIMEM_FAKE_COMM
+fi
 
 launch() {
     stage=arguments locked=false
@@ -126,7 +144,7 @@ launch() {
     local -a parts
     [[ $ce != *, ]] || fail "Invalid CE granularity list"
     IFS=, read -ra parts <<< "${ce:-$ce_default}"
-    for part in "${parts[@]}"; do
+    for part in ${parts[@]+"${parts[@]}"}; do
         [[ $part =~ ^(0|[1-9][0-9]{0,10})(KiB|MiB|GiB)?$ ]] || fail "Invalid CE granularity '$part'"
         number=${BASH_REMATCH[1]}
         unit=${BASH_REMATCH[2]:-}
@@ -180,7 +198,7 @@ launch() {
     else
         export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
     fi
-    resolve_benchmark_nccl
+    resolve_benchmark_nccl "$comm"
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
     metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
@@ -193,8 +211,14 @@ launch() {
         rmsnorm) echo "Q RMSNorm 98304x256, target=$((152 - margin)) SM" ;;
         rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((152 - margin)) SM" ;;
     esac
-    echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
-    echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
+    if [[ $comm == fake ]]; then
+        echo "solo -> placeholder -> fake AG($ag) -> fake RS($rs) [after-stg: after register XOR]"
+        comm_args=(--fake-comm)
+    else
+        echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
+        echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
+        comm_args=(--ce-granularity-bytes "$ce_bytes")
+    fi
     if ! $dry; then
         stage=mcore
         resolve_mcore
@@ -217,6 +241,7 @@ launch() {
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
     report="$out/gb200-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
+    if [[ $comm == fake ]]; then report+="-v6-fake"; fi
     command=()
     if $profile; then
         metric_devices=all
@@ -230,7 +255,7 @@ launch() {
     command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
         "$dir/benchmark.py" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
-        --ag-cta "$ag_cta" --rs-cta "$rs_cta" --ce-granularity-bytes "$ce_bytes"
+        --ag-cta "$ag_cta" --rs-cta "$rs_cta" "${comm_args[@]}"
         --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --rs-pause-position "$rs_pause_position"
         --metric "$freq" --out "$out")
     if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
@@ -243,7 +268,7 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
-    prepare_launch_sync "ce=$ce_bytes"
+    prepare_launch_sync "comm=$persistent_version ce=$ce_bytes"
     stage=metadata
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -253,6 +278,7 @@ launch() {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
         echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
+        if [[ $comm == fake ]]; then echo "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor"; fi
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
@@ -262,6 +288,7 @@ launch() {
             "$metrics" "$dir"/*.py "$dir"/*.sh "$dir"/*.cc \
             "$dir/../benchmark_sync.sh" "$common"/{launch_barrier,run_timestamp_and_logs}.sh \
             "$root/examples/gb200/hbm-conflict"/{analyse_ce_hbm,analyse_ce_hbm_overlap,ce_multicast}.py
+        if [[ $comm == fake ]]; then sha256sum "$dir/../$experiment"/{fake_comm.py,*.sh}; fi
         if $profile; then stage=nsys-version; "$nsys" --version; fi
     } > "$out/command.txt"
     # CUDA ordinals may differ from nvidia-smi indices. Lock only this allocation.
@@ -292,7 +319,7 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     stage=clock-reset
     release_clocks
     locked=false
-    if (( NODE_RANK == 0 )); then
+    if [[ $comm == real ]] && (( NODE_RANK == 0 )); then
         stage=ce-self-import
         grep -hE 'CE multicast rank 0 self-imported (FABRIC|POSIX_FD) handle' "$out"/nccl-*.log ||
             fail "Missing rank 0 multicast self-import evidence. Check persistent NCCL $persistent_version and nccl-*.log"

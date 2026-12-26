@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay a GB200 compute group with SM pause sweeps and direct CE AllGather chunk sweeps."""
+"""Replay a GB200 compute group with real (02) or synthetic (05) persistent collectives."""
 
 from __future__ import annotations
 
@@ -215,13 +215,21 @@ def _run(args, device, cleanup):
     os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ["FSDP3_PERSISTENT_NCCL_LIB"]
     lib = _loaded_nccl()
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
-    _bind_ce(lib)
+    if args.fake_comm:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "05-fake-comm-influence-on-kernels"))
+        from fake_comm import check_collective, check_plan
+
+        if args.rs_pause_position != "after-stg" or os.getenv("NCCL_MULTIMEM_FAKE_COMM") != "1":
+            raise ValueError("V6 requires after-stg and NCCL_MULTIMEM_FAKE_COMM=1")
+    else:
+        _bind_ce(lib)
+        check_collective = _check_collective
     ctas = {"solo": 0, "placeholder": 1, "ag": args.ag_cta, "rs": args.rs_cta}
     rmsnorm_margin = max(args.ag_cta, args.rs_cta)
     cases = [("solo", 0), ("placeholder", 0)]
     for mode, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
         cases.extend((mode, int(cycles)) for cycles in values.split(","))
-    granularities = [int(value) for value in args.ce_granularity_bytes.split(",")]
+    granularities = [] if args.fake_comm else [int(value) for value in args.ce_granularity_bytes.split(",")]
     shard_bytes = (args.size_mib << 20) // dist.get_world_size()
     if len(set(granularities)) != len(granularities) or not all(0 <= n <= shard_bytes for n in granularities):
         raise ValueError(f"Invalid or duplicate CE chunk sizes for {shard_bytes} bytes: {granularities}")
@@ -242,7 +250,7 @@ def _run(args, device, cleanup):
         "ag_ctas": args.ag_cta,
         "rs_ctas": args.rs_cta,
         "ce_mc_self_import": int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
-        "ce_backend": "direct",
+        "ce_backend": None if args.fake_comm else "direct",
         "ce_granularities_bytes": granularities,
         "rmsnorm_fwd_margin": rmsnorm_margin,
         "rmsnorm_bwd_executed": False,
@@ -252,6 +260,8 @@ def _run(args, device, cleanup):
         "cuda": torch.version.cuda,
         "plan_entry_bytes": entry_bytes,
     }
+    if args.fake_comm:
+        cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
     configs = [None] * cfg["world"]
     dist.all_gather_object(configs, cfg)
     if any(other != cfg for other in configs):
@@ -284,7 +294,7 @@ def _run(args, device, cleanup):
     graphs = {}
     # Reset graphs before releasing the captured plan pointers, then unregister the pool.
     cleanup.callback(graphs.clear)
-    edges = _init_ce(lib, comm, tasks["ag"], background)
+    edges = None if args.fake_comm else _init_ce(lib, comm, tasks["ag"], background)
     for mode, value in cases:
         # Give every graph its own events. Only the compute branch waits on them.
         steps = _serial_calls(calls, compute)
@@ -319,6 +329,8 @@ def _run(args, device, cleanup):
         cleanup.callback(graph.reset)
         task = tasks.get("ag" if mode == "ce_ag" else mode)
         if task is not None:
+            if args.fake_comm:
+                check_plan(bytes(plan.tolist()), mode=mode, cycles=value)
             task.recv.fill_(-1)
         for output, _ in checks:
             output.fill_(float("nan"))
@@ -330,7 +342,7 @@ def _run(args, device, cleanup):
         for output, expected in checks:
             torch.testing.assert_close(output, expected, rtol=0.015, atol=0.02)
         if task is not None:
-            _check_collective(task, group)
+            check_collective(task, group)
 
     cfg.update(rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_clock(uuid))
     dist.barrier()
@@ -347,7 +359,7 @@ def _run(args, device, cleanup):
     torch.cuda.profiler.stop()
     cfg["sm_mhz_after"] = _clock(uuid)
     for task in tasks.values():
-        _check_collective(task, group)
+        check_collective(task, group)
     for output, expected in checks:
         torch.testing.assert_close(output, expected, rtol=0.015, atol=0.02)
     (args.out / f"rank{rank}.json").write_text(json.dumps(cfg, indent=2) + "\n")
@@ -359,8 +371,11 @@ def _run(args, device, cleanup):
 def main() -> None:
     """Launch one worker per GPU from suite.sh."""
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("variant", "ag-pause", "rs-pause", "ce-granularity-bytes"):
+    for name in ("variant", "ag-pause", "rs-pause"):
         parser.add_argument(f"--{name}", required=True)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--ce-granularity-bytes")
+    backend.add_argument("--fake-comm", action="store_true")
     for name in ("size-mib", "kernels", "groups", "warmup", "metric"):
         parser.add_argument(f"--{name}", type=int, required=True)
     for name in ("ag-cta", "rs-cta"):

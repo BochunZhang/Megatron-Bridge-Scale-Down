@@ -365,6 +365,7 @@ def _summarize(groups):
             k: first[k]
             for k in (
                 "variant",
+                "comm_variant",
                 "compute_sync",
                 "rs_pause_position",
                 "world",
@@ -424,7 +425,17 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
         raise ValueError(f"Unknown or inconsistent compute synchronization: {sync_modes}")
     compute_sync = sync_modes.pop()
     rs_pause_position = _rs_pause_position(cfgs)
+    variants = {cfg.get("comm_variant", "real") for cfg in cfgs.values()}
+    if variants not in ({"real"}, {"v6-fake"}):
+        raise ValueError(f"Unknown or inconsistent communication variant: {variants}")
+    comm_variant = variants.pop()
     for rank, cfg in cfgs.items():
+        if comm_variant == "v6-fake" and (
+            rs_pause_position != "after-stg"
+            or cfg.get("rs_pause_site") != "after-xor"
+            or any(mode == "ce_ag" for mode, _ in cfg["cases"])
+        ):
+            raise ValueError(f"Expected V6 after-XOR pause and no CE on rank {rank}")
         expected = _RMSNORM_SHAPES.get(cfg["variant"])
         if expected is not None and tuple(cfg["shape"]) != expected:
             raise ValueError(f"Unexpected {cfg['variant']} shape on rank {rank}: {cfg['shape']}, expected {expected}")
@@ -480,6 +491,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             ce = mode == "ce_ag"
             label = dict(
                 variant=cfg["variant"],
+                comm_variant=comm_variant,
                 compute_sync=compute_sync,
                 rs_pause_position=rs_pause_position,
                 rank=rank,

@@ -23,7 +23,8 @@ script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 patches=("$script_dir/patches/$name.patch")
 # Preserve the original installation used by training. The GB200 motivation
 # benchmarks explicitly select the separate V5 build by default.
-rs_pause_position=before-stg
+rs_pause_position=
+fake_comm=false
 dest=
 suffix=
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
@@ -46,6 +47,7 @@ Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and t
                             Set explicitly on CPU build nodes or mixed GPU hosts.
   --rs-pause-position before-stg|after-stg
                           V4 before-stg (installer default) or V5 after-stg (-v5-after-stg checkout)
+  --fake-comm             V6 benchmark only, implies after-stg. No AG input load or RS result store.
   --qwen03               Use a separate checkout with the -qwen03 suffix
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
@@ -73,6 +75,7 @@ while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --qwen03) suffix=-qwen03 ;;
+        --fake-comm) fake_comm=true ;;
         --rs-pause-position) rs_pause_position=${2:?Expected before-stg or after-stg}; shift ;;
         --ce-proxy-dir) proxy_dir="${2:?Expected proxy directory}"; shift ;;
         --check-only|--patch-only)
@@ -168,11 +171,21 @@ esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
 [[ "$mode" != patch-only || -z "$test_mode" ]] || die "cannot test with --patch-only"
 [[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test or --graph-test"
+if $fake_comm; then
+    [[ ${rs_pause_position:-after-stg} == after-stg ]] || die "--fake-comm requires --rs-pause-position after-stg"
+    [[ ! $test_mode =~ ^(2|4)$ ]] || die "V6 has synthetic outputs. Use 05-fake-comm-influence-on-kernels instead"
+    rs_pause_position=after-stg
+fi
+rs_pause_position=${rs_pause_position:-before-stg}
 case $rs_pause_position in
     before-stg) version=v4-wait ;;
     after-stg)
         version=v5-after-stg
         patches+=("$script_dir/patches/$name-$version.patch")
+        if $fake_comm; then
+            version=v6-fake
+            patches+=("$script_dir/patches/$name-$version.patch")
+        fi
         suffix="-$version$suffix"
         ;;
     *) die "Expected --rs-pause-position before-stg|after-stg" ;;
@@ -193,7 +206,7 @@ fi
 dest="$(cd -- "$dest" && pwd)"
 [[ -e "$dest/.git" ]] || die "expected an NCCL checkout at $dest"
 [[ "$(git -C "$dest" rev-parse --verify HEAD)" == "$pin" ]] || die "expected $tag ($pin)"
-# Feed one patch stream so git checks and reverses the V5 delta against V4
+# Feed one patch stream so git checks and reverses the V5 and V6 deltas
 # in memory, including files touched by both patches.
 apply_persistent_patch() {
     cat "${patches[@]}" | git -C "$dest" apply "$@" -

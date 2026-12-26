@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,7 @@ import pytest
 
 pytestmark = pytest.mark.unit
 SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
+FAKE = SUITE.parent / "05-fake-comm-influence-on-kernels"
 VARIANTS = ("gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden")
 NORMS = [("rmsnorm", 98304, 256), ("rmsnorm_hidden", 4096, 5120)]
 
@@ -1035,3 +1037,102 @@ def test_simplify_rejects_missing_inputs_and_unsafe_paths(tmp_path):
         archive.writestr("../escape", "invalid")
     assert _analyse(package).returncode != 0
     assert not (tmp_path / "escape").exists() and not package.with_suffix("").exists()
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_fake_pause_sweep(variant, monkeypatch):
+    monkeypatch.delenv("RESULTS_ROOT", raising=False)
+    monkeypatch.delenv("FSDP3_PERSISTENT_NCCL_LIB", raising=False)
+    entry = FAKE / f"run_gb200_fake_comm_influence_on_{variant}.sh"
+    options = ["--gpu", "32", "--nnode", "8", "--ag-cta", "2", "--rs-cta", "4"]
+    env = dict(os.environ, MASTER_ADDR="localhost", NODE_RANK="0")
+    result = subprocess.run(
+        ["bash", entry, "--dry-run", *options], env=env, capture_output=True, text=True, check=True
+    )
+    assert "NCCL=v6-fake" in result.stdout and "CE AG" not in result.stdout
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert "--fake-comm" in cmd and "--ce-granularity-bytes" not in cmd
+    assert FAKE.name in cmd[cmd.index("--out") + 1]
+    assert cmd[cmd.index("--rs-pause-position") + 1] == "after-stg"
+    baseline = shlex.split(_launch(variant, *options).stdout.splitlines()[-1])
+    for flag in ("--variant", "--ag-cta", "--rs-cta", "--ag-pause", "--rs-pause"):
+        assert cmd[cmd.index(flag) + 1] == baseline[baseline.index(flag) + 1]
+
+
+@pytest.mark.parametrize("bad", [("--ce-granularity", "0"), ("--rs-pause-position", "before-stg")])
+def test_fake_rejects_real_only_options(bad):
+    args = ["bash", FAKE / "suite.sh", "gemm", "--gpu", "4", "--dry-run", *bad]
+    assert subprocess.run(args, capture_output=True).returncode == 2
+
+
+def test_fake_plan(monkeypatch):
+    monkeypatch.syspath_prepend(str(FAKE))
+    from fake_comm import check_plan
+
+    entry = bytearray(112)
+    struct.pack_into("<I12xII", entry, 80, 1, 1234, 0)
+    check_plan(bytes(entry), mode="rs", cycles=1234)
+    with pytest.raises(RuntimeError, match="pause"):
+        check_plan(bytes(entry), mode="rs", cycles=0)
+    with pytest.raises(RuntimeError, match="Expected fake ag"):
+        check_plan(bytes(entry), mode="ag", cycles=1234)
+
+
+def test_fake_collective_guards(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(FAKE))
+    from fake_comm import check_collective
+
+    group = SimpleNamespace(size=lambda: 2)
+    payload = torch.tensor([0x1000000, 0x1000001, 0x2000000, 0x2000001], dtype=torch.int32)
+    ag = SimpleNamespace(op=None, recv=payload.view(torch.bfloat16))
+    check_collective(ag, group)
+    payload[-1] = 0
+    with pytest.raises(RuntimeError, match="fake AG"):
+        check_collective(ag, group)
+    rs = SimpleNamespace(op="sum", recv=torch.full((8,), -1, dtype=torch.bfloat16))
+    check_collective(rs, group)
+    rs.recv[-1] = 3
+    with pytest.raises(RuntimeError, match="Fake RS"):
+        check_collective(rs, group)
+
+
+@pytest.mark.parametrize("version", ["v5-after-stg", "v6-fake"])
+def test_fake_launch_checks_library_and_skips_ce(tmp_path, version):
+    env = _startup_env(tmp_path)
+    repo = tmp_path / "bridge"
+    relative = FAKE.relative_to(SUITE.parents[3])
+    shutil.copytree(FAKE, repo / relative)
+    _mcore_fixture(tmp_path / "megatron-lm")
+    Path(env["FSDP3_PERSISTENT_NCCL_LIB"]).write_text(
+        f"NCCL version 2.32.3-persistent-multimem-ag-rs-{version}+cuda13.0"
+    )
+    cmd = ["bash", relative / "suite.sh", "rmsnorm", "--gpu", "4", "--pause", "0,512", "--report-only"]
+    result = subprocess.run(cmd, env=dict(env, SKIP_IMPORT="1"), cwd=repo, capture_output=True, text=True, timeout=15)
+    if version == "v5-after-stg":
+        assert result.returncode == 2 and "Expected v6-fake" in result.stdout
+        assert not (tmp_path / "results/lock-0").exists()
+    else:
+        assert result.returncode == 0, result.stdout
+        command = next((tmp_path / "results").rglob("command.txt")).read_text()
+        assert "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor" in command
+        assert "--fake-comm" in command and "--ce-granularity-bytes" not in command
+
+
+def test_fake_analysis_separates_real_and_fake(tmp_path):
+    trace = _report(tmp_path)
+    for rank in (0, 1):
+        path = tmp_path / f"rank{rank}.json"
+        cfg = json.loads(path.read_text())
+        cfg["rs_pause_position"] = "after-stg"
+        if rank == 0:
+            cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
+        path.write_text(json.dumps(cfg))
+    assert "inconsistent communication variant" in _analyse(trace).stderr
+    cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
+    path.write_text(json.dumps(cfg))
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    for name in ("kernels", "groups", "samples", "summary"):
+        with (tmp_path / f"{name}.csv").open() as stream:
+            assert {row["comm_variant"] for row in csv.DictReader(stream)} == {"v6-fake"}

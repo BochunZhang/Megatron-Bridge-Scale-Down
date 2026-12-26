@@ -1,0 +1,154 @@
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  := -persistent-multimem-ag-rs-v5-after-stg
++NCCL_SUFFIX  := -persistent-multimem-ag-rs-v6-fake
+ PKG_REVISION := 1
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -66,6 +66,7 @@ __device__ __forceinline__ void splitBoundary(const ncclDevComm_t& dev) {
+ // keep the next round of multimem instructions behind the flag check.
+ template<bool Pause, bool Qos>
+ struct Pace {
++  static constexpr bool Fake = true;
+   unsigned* state;
+   unsigned cycles, holds;
+
+@@ -150,7 +151,7 @@ __device__ __forceinline__ void runTask(Phase& phase, const MultimemTask& source
+   } else if (cycles) {
+     dispatch(phase, task, channel, Pace<true, false>{nullptr, cycles, 0});
+   } else {
+-    dispatch(phase, task, channel, SymkUnpaced{});
++    dispatch(phase, task, channel, Pace<false, false>{});
+   }
+   if (rows && threadIdx.x == 0) rows[channel] = {start, stamp(), ticket, smId()};
+ }
+@@ -364,7 +365,7 @@ __device__ __forceinline__ void warpWork(Phase& phase, const MultimemTask& task,
+   } else if (cycles) {
+     warpDispatch(phase, task, blockIdx.x, Pace<true, false>{nullptr, cycles, 0}, slice);
+   } else {
+-    warpDispatch(phase, task, blockIdx.x, SymkUnpaced{}, slice);
++    warpDispatch(phase, task, blockIdx.x, Pace<false, false>{}, slice);
+   }
+ }
+ } // namespace
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -344,10 +344,19 @@ static __device__ __forceinline__ void tmaLoadStoreMc(char* dest, char* smem, ch
+ // A zero-cost default for ordinary symmetric kernels. Persistent queues
+ // specialize each warp's issue loop, keeping the payload and tail code shared.
+ struct SymkUnpaced {
++  static constexpr bool Fake = false;
+   __device__ __forceinline__ void before() const {}
+   __device__ __forceinline__ void after() const {}
+ };
+
++// The store consumes a register operation on the shard-relative word index.
++// Use the same byte pattern for unaligned heads/tails as for the vector loop.
++static __device__ __forceinline__ uint32_t fakeAgWord(uint32_t rank, uint32_t index) {
++  uint32_t word;
++  asm volatile("xor.b32 %0, %1, %2;" : "=r"(word) : "r"(index), "r"((rank + 1) << 24));
++  return word;
++}
++
+ // TODO: move this into data_ops.cuh
+ template <typename T, bool EnableTma = false, typename Pace = SymkUnpaced>
+ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t, ncclSymPtr<T> input,
+@@ -415,7 +424,13 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+         BytePack<BytePerPack> tmp[UnrollPacks];
+         NVCC_PRAGMA_UNROLL_AUTO
+         for (int u = 0; u < UnrollPacks; u++) {
+-          tmp[u] = *reinterpret_cast<BytePack<BytePerPack>*>(inputUptr + cursor + u * WARP_SIZE * BytePerPack);
++          if NCCL_IF_CONSTEXPR (Pace::Fake) {
++            uint32_t first = uint32_t(cursor >> 2) + u * WARP_SIZE * (BytePerPack / 4);
++            NVCC_PRAGMA_UNROLL_AUTO
++            for (int j = 0; j < BytePerPack / 4; ++j) tmp[u].u32[j] = fakeAgWord(rank, first + j);
++          } else {
++            tmp[u] = *reinterpret_cast<BytePack<BytePerPack>*>(inputUptr + cursor + u * WARP_SIZE * BytePerPack);
++          }
+         }
+         NVCC_PRAGMA_UNROLL_AUTO
+         for (int u = 0; u < UnrollPacks; u++) {
+@@ -435,7 +450,13 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+   NVCC_PRAGMA_UNROLL(4)
+   for (uintptr_t i = t * sizeof(T); i < nPreBytes + nSufBytes; i += tn * sizeof(T)) {
+     uintptr_t cursor = i < nPreBytes ? i : nBytes - nSufBytes + (i - nPreBytes);
+-    BytePack<sizeof(T)> val = *reinterpret_cast<BytePack<sizeof(T)>*>(inputUptr + cursor);
++    BytePack<sizeof(T)> val;
++    if NCCL_IF_CONSTEXPR (Pace::Fake) {
++      static_assert(sizeof(T) == 1, "Persistent STMC uses byte tails");
++      val.u8[0] = uint8_t(fakeAgWord(rank, uint32_t(cursor >> 2)) >> (8 * (cursor & 3)));
++    } else {
++      val = *reinterpret_cast<BytePack<sizeof(T)>*>(inputUptr + cursor);
++    }
+     pace.before();
+     multimem_st_global(outputUptr + cursor, val);
+   }
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -437,10 +437,25 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+         tmp[u] =
+           applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
+       }
+-      NVCC_PRAGMA_UNROLL_AUTO
+-      for (int u = 0; u < UnrollPacks; u++) {
+-        *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+-        if ((u & 7) == 7) pace.after();
++      if NCCL_IF_CONSTEXPR (Pace::Fake) {
++        // An unused inline-PTX result lets ptxas eliminate the LDMC itself.
++        // Each test shard repeats the same value. Keep four independent XOR
++        // chains, then make the V5 pause depend on all 32 return registers.
++        static_assert(BytePerPack == 16 && UnrollPacks == 8, "Expected eight vector LDMCs");
++        uint32_t checksum[4] = {};
++        NVCC_PRAGMA_UNROLL_AUTO
++        for (int u = 0; u < UnrollPacks; u++) {
++          NVCC_PRAGMA_UNROLL_AUTO
++          for (int j = 0; j < 4; ++j) checksum[j] ^= tmp[u].u32[j];
++        }
++        if ((checksum[0] | checksum[1] | checksum[2] | checksum[3]) != 0) __trap();
++        pace.after();
++      } else {
++        NVCC_PRAGMA_UNROLL_AUTO
++        for (int u = 0; u < UnrollPacks; u++) {
++          *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
++          if ((u & 7) == 7) pace.after();
++        }
+       }
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+@@ -456,7 +471,12 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+     uintptr_t cursor = i < nPreBytes ? i : nBytes - nSufBytes + (i - nPreBytes);
+     pace.before();
+     BytePack<sizeof(T)> val = applyPostOp(red, applyLoadMultimem<Red, sizeof(T)>(red, inputUptr + cursor));
+-    *reinterpret_cast<BytePack<sizeof(T)>*>(outputUptr + cursor) = val;
++    if NCCL_IF_CONSTEXPR (Pace::Fake) {
++      // Scalar remainders have no matching pack. All test inputs are positive.
++      if (val.u8[sizeof(T) - 1] & 0x80) __trap();
++    } else {
++      *reinterpret_cast<BytePack<sizeof(T)>*>(outputUptr + cursor) = val;
++    }
+   }
+ }
+
+--- a/src/enqueue/enqueue.cc
++++ b/src/enqueue/enqueue.cc
+@@ -2648,12 +2648,16 @@ static bool persistentWindowFits(ncclDevrWindow* win, size_t offset, size_t byte
+   return start <= limit && offset <= limit - start && bytes <= limit - start - offset;
+ }
+
++// Never silently run a training job with synthetic AG and discarded RS outputs.
++NCCL_PARAM(MultimemFakeComm, "MULTIMEM_FAKE_COMM", 0);
++
+ // Translate a task into the native symmetric kernel's single-work layout.
+ // This path never registers or allocates memory after launching the grid.
+ static ncclResult_t multimemWork(ncclComm_t comm, const ncclMultimemTask_t* t, MultimemTask* out) {
+   if (!comm || !t || !t->send || !t->recv || !t->count ||
+       (t->kind != ncclMultimemAG && t->kind != ncclMultimemRS)) return ncclInvalidArgument;
+   bool rs = t->kind == ncclMultimemRS;
++  if (ncclParamMultimemFakeComm() != 1) return ncclInvalidUsage;
+   if (rs) {
+     bool minmax = t->op == ncclMin || t->op == ncclMax;
+     if (!minmax && t->op != ncclSum && t->op != ncclAvg) return ncclInvalidArgument;

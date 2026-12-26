@@ -36,6 +36,16 @@ V5 由安装器在一次 `git apply` 中依次应用 V4 和 [V5 的增量补丁]
 
 在 BF16 SUM 主循环中，V4 每 8 次 LDMC 后执行 `pace.after()`，V5 每 8 次结果写回后执行一次。V5 让写回指令先消费归约结果，再开始计时。它不要求写入已经到达 HBM。两版均沿用原有 AG、任务布局和启动同步。比较方法见 [RS 独跑对照](../examples/scale-down/04-motivation/03-memory-latency-detect/README.md#rs-独跑对照)。
 
+## V6 fake AG / RS
+
+仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。使用独立的 `-v6-fake` 目录，在 V5 上应用 [V6 增量补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v6-fake.patch)。V4 和 V5 的安装命令保持不变。
+
+```bash
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --fake-comm --host-test
+```
+
+AG 用寄存器生成数据并真实 multicast。RS 真实读取归约结果，改用 XOR 消费结果，按 `after-stg` 的位置在操作后暂停。05 启动器设置 `NCCL_MULTIMEM_FAKE_COMM=1` 并校验固定的测试数据。禁止把该库用于训练。使用 05 的验证流程，原来的 `--smoke-test` 和 `--graph-test` 要求真实结果，不能用于 V6。
+
 ## V4 CE Multicast AllGather
 
 [归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。
