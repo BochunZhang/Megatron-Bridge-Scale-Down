@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Measure BF16 GEMM during separate STMC AG and LDMC RS sweeps on global rank zero."""
+"""Measure BF16 GEMM or RMSNorm while only global rank 0 varies its AG or RS pause."""
 
 from __future__ import annotations
 
@@ -16,10 +16,49 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
+from rank0_workloads import NCCL_DIR, SHAPES, gemm_margin
+
 
 _LOG = logging.getLogger(__name__)
-SHAPE = (4096, 17408, 5120)
-NCCL_DIR = "nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
+
+
+def _check_environment(variant: str, margin: int) -> None:
+    expected = {
+        "NVTE_EXT_MARGIN_SM": gemm_margin(variant),
+        "NVTE_FWD_LAYERNORM_SM_MARGIN": str(margin),
+        "NVTE_BWD_LAYERNORM_SM_MARGIN": str(margin),
+        "NVTE_NORM_FWD_USE_CUDNN": "0",
+    }
+    for name, value in expected.items():
+        if os.getenv(name) != value:
+            raise RuntimeError(f"Expected {name}={value}, got {os.getenv(name)}")
+
+
+def _workload(variant, count, device, *, rmsnorm_margin):
+    import torch
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+
+    m, n, k = SHAPES[variant]
+    calls, checks = [], []
+    for _ in range(count):
+        x = torch.randn((m, k or n), dtype=torch.bfloat16, device=device)
+        y = torch.empty((m, n), dtype=x.dtype, device=device)
+        if k:
+            w = torch.randn((k, n), dtype=x.dtype, device=device)
+            call = partial(general_gemm, w, x, layout="NN", grad=True, out=y, out_dtype=x.dtype)
+            ref = x[:8].float() @ w[:, :8].float()
+            sample = y[:8, :8]
+        else:
+            # Zero-centered gamma makes w=0 an effective unit scale.
+            w = torch.zeros(n, dtype=x.dtype, device=device)
+            call = partial(tex.rmsnorm_fwd, x, w, 1e-6, y, None, tex.DType.kBFloat16, rmsnorm_margin, True)
+            rows = x[:8].float()
+            ref = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + 1e-6)
+            sample = y[:8]
+        calls.append(call)
+        checks.append((sample, ref.to(y.dtype)))
+    return calls, checks
 
 
 def _schedule(ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None) -> list[tuple[str, int, int]]:
@@ -87,10 +126,16 @@ def _nccl() -> ctypes.CDLL:
 
 
 def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
+    widths = {mode: width for mode, width in (("ag", args.ag_cta), ("rs", args.rs_cta)) if width is not None}
+    if not widths or any((getattr(args, f"{mode}_pause") is not None) != (mode in widths) for mode in ("ag", "rs")):
+        raise ValueError("Each selected collective needs its own CTA count and pause list")
+    margin = max(widths.values())
+    _check_environment(args.variant, margin)
+
     import torch
     import torch.distributed as dist
     import transformer_engine
-    from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+    import transformer_engine.pytorch
 
     sys.path.insert(0, str(Path(os.environ["MEGATRON_LM_DIR"]) / "megatron/core/distributed/fsdp/src/megatron_fsdp"))
     from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan
@@ -108,17 +153,15 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     lib = _nccl()
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
     schedule = _schedule(args.ag_pause, rank=rank, rs_pauses=args.rs_pause)
-    widths = {mode: width for mode, width in (("ag", args.ag_cta), ("rs", args.rs_cta)) if width is not None}
-    if set(widths) != {mode for mode, _, _ in schedule[2:]}:
-        raise ValueError("Each selected collective needs its own CTA count and pause list")
-    experiment = "rank0-" + "-".join(widths) + "-gemm"
+    experiment = "rank0-" + "-".join(widths) + "-" + args.variant
     cfg = dict(
         experiment=experiment,
         nccl_dir=NCCL_DIR,
         nccl_sha256=os.environ["RANK0_NCCL_SHA256"],
         rs_pause_position="after-stg",
         world=world,
-        shape=SHAPE,
+        variant=args.variant,
+        shape=SHAPES[args.variant],
         full_bytes=args.size_mib << 20,
         cases=[(mode, p) for mode, p, _ in schedule],
         groups=args.groups,
@@ -131,6 +174,10 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         cuda_graph=True,
         launch_comm_first=True,
         gemm_margin=os.getenv("NVTE_EXT_MARGIN_SM"),
+        gemm_sm_target=151 if gemm_margin(args.variant) else None,
+        rmsnorm_fwd_margin=margin,
+        rmsnorm_bwd_margin=margin,
+        rmsnorm_bwd_executed=False,
         torch=torch.__version__,
         te=transformer_engine.__version__,
         cuda=torch.version.cuda,
@@ -139,7 +186,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     )
     configs = [None] * world
     dist.all_gather_object(configs, cfg)
-    if any(c != cfg for c in configs) or tuple(cfg["nccl"][:3]) != (2, 32, 3) or cfg["gemm_margin"] is not None:
+    if any(c != cfg for c in configs) or tuple(cfg["nccl"][:3]) != (2, 32, 3):
         raise RuntimeError(f"Inconsistent schedule, unexpected NCCL version or GEMM margin: {cfg}")
 
     opts = dist.ProcessGroupNCCL.Options()
@@ -177,16 +224,10 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     token = torch.zeros(1, device=device)
     torch.manual_seed(2026 + rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    m, n, k = SHAPE
-    calls, checks = [], []
     with torch.cuda.stream(compute):
-        for _ in range(args.kernels):
-            dy = torch.randn((m, k), dtype=torch.bfloat16, device=device)
-            dx = torch.empty((m, n), dtype=dy.dtype, device=device)
-            w = torch.randn((k, n), dtype=dy.dtype, device=device)
-            calls.append(partial(general_gemm, w, dy, layout="NN", grad=True, out=dx, out_dtype=dy.dtype))
-            checks.append((dx[:8, :8], (dy[:8].float() @ w[:, :8].float()).to(dy.dtype)))
-            calls[-1]()
+        calls, checks = _workload(args.variant, args.kernels, device, rmsnorm_margin=margin)
+        for call in calls:
+            call()
     torch.cuda.synchronize()
 
     def validate(direction: str) -> None:
@@ -260,7 +301,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     for (mode, sweep), (graph, _, _) in graphs.items():
         for repeat in range(args.groups):
             dist.all_reduce(token, group=group)
-            with torch.cuda.nvtx.range(f"rank0_comm/{rank}/{mode}/{sweep}/{repeat}"):
+            with torch.cuda.nvtx.range(f"rank0_comm/{rank}/{args.variant}/{mode}/{sweep}/{repeat}"):
                 graph.replay()
                 torch.cuda.synchronize()
     dist.barrier()
@@ -288,6 +329,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
 def main() -> None:
     """Launch one worker per GPU via the dedicated shell launcher."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", choices=SHAPES, required=True)
     for option in ("size-mib", "groups", "kernels", "warmup", "metric"):
         parser.add_argument(f"--{option}", required=True, type=int)
     for mode in ("ag", "rs"):

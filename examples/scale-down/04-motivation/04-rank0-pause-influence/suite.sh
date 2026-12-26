@@ -2,6 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
+variant=${1:?Expected a compute variant}
+shift
 dir=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$dir/../../../.." && pwd)
 common="$root/scripts/scale-down/common"
@@ -11,11 +13,20 @@ fail() { echo "$*" >&2; exit 2; }
 
 gpu= nodes=${NNODES:-1} op=both ag= rs= pause= ag_cta= rs_cta= cta=1 groups=5 kernels=10 warmup=2 size=8192 freq=100000
 dry=false report_only=false
-results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/04-rank0-ag-gemm"}
+results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/04-rank0-pause-influence"}
+unset NVTE_EXT_MARGIN_SM
+case $variant in
+    gemm) shape="FC2 dX 4096x17408x5120" ;;
+    gemm_more_wave) shape="O dX 4096x6144x5120" ;;
+    gemm_more_wave_with_margin) shape="O dX 4096x6144x5120"; export NVTE_EXT_MARGIN_SM=1 ;;
+    rmsnorm) shape="Q RMSNorm 98304x256" ;;
+    rmsnorm_hidden) shape="Hidden RMSNorm 4096x5120" ;;
+    *) fail "Unknown compute variant $variant" ;;
+esac
 while (( $# )); do
     case $1 in
         --help|-h)
-            echo "GB200 rank 0 AG / RS + FC2 dX GEMM --gpu 4|8|16|32|64 [--nnode N] [--op both|ag|rs]"
+            echo "GB200 rank 0 AG / RS + $variant --gpu 4|8|16|32|64 [--nnode N] [--op both|ag|rs]"
             echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
             echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
             echo "  [--results-root DIR] [--dry-run] [--report-only]"
@@ -103,12 +114,13 @@ rs_pause_position=after-stg
 resolve_run_time "$dry" >/dev/null
 scope=node0
 case $op in
-    ag) variant=rank0-ag-gemm; cta_tag=ag$ag_cta ;;
-    rs) variant=rank0-rs-gemm; cta_tag=rs$rs_cta ;;
-    both) variant=rank0-ag-rs-gemm; cta_tag=ag$ag_cta-rs$rs_cta ;;
+    ag) directions=ag; cta_tag=ag$ag_cta; margin=$ag_cta ;;
+    rs) directions=rs; cta_tag=rs$rs_cta; margin=$rs_cta ;;
+    both) directions=ag-rs; cta_tag=ag$ag_cta-rs$rs_cta; margin=$((ag_cta > rs_cta ? ag_cta : rs_cta)) ;;
 esac
-out="$results/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
-report="$out/gb200-$variant"
+export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0
+out="$results/gb200/rank0_pause_influence_on_$variant/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
+report="$out/gb200-rank0-$directions-$variant"
 metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
 nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
 if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
@@ -126,9 +138,10 @@ if [[ -n $ag ]]; then options+=(--ag-pause "$ag" --ag-cta "$ag_cta"); fi
 if [[ -n $rs ]]; then options+=(--rs-pause "$rs" --rs-cta "$rs_cta"); fi
 command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
     --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
-    "$dir/measure.py" "${options[@]}" --size-mib "$size" --groups "$groups"
+    "$dir/benchmark.py" --variant "$variant" "${options[@]}" --size-mib "$size" --groups "$groups"
     --kernels "$kernels" --warmup "$warmup" --metric "$freq" --out "$out")
-echo "GB200 DP=$gpu, $nodes nodes, 1800 MHz, BF16 FC2 dX 4096x17408x5120, CUDA Graph, communication first"
+echo "GB200 DP=$gpu, $nodes nodes, 1800 MHz, BF16 $shape, CUDA Graph, communication first"
+echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin (forward only)"
 echo "NCCL=$FSDP3_PERSISTENT_NCCL_LIB, rs_pause_position=$rs_pause_position"
 echo "Solo and 1 CTA placeholder, followed by separate sweeps. Global ranks 1..$((gpu - 1)) cycles=0"
 if [[ -n $ag ]]; then echo "STMC AG ($ag_cta CTA) rank 0 cycles=$ag"; fi
@@ -171,7 +184,7 @@ launch() {
     inventory=$(bash "$common/nvidia_gpu_info.sh")
     IFS=$'\t' read -r model visible <<< "$inventory"
     [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
-    unset NVTE_EXT_MARGIN_SM NCCL_ALGO NCCL_PROTO NCCL_CTA_POLICY NCCL_SYM_CTAS
+    unset NCCL_ALGO NCCL_PROTO NCCL_CTA_POLICY NCCL_SYM_CTAS
     unset NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
     export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_CUMEM_ENABLE=1 NCCL_ENQUEUE_REARCH_ENABLE=0
     export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC' NCCL_SYM_CE_THRESHOLD=9223372036854775807
@@ -181,6 +194,7 @@ launch() {
     {
         printf '%q ' "${command[@]}"; echo
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
+        echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0"
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB rs_pause_position=$rs_pause_position"
         git -C "$root" rev-parse HEAD
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD

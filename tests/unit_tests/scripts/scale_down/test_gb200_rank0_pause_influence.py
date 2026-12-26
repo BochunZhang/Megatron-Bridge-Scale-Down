@@ -15,34 +15,114 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import MagicMock, Mock
 from zipfile import ZipFile
 
 import pytest
 
 
 pytestmark = pytest.mark.unit
-SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/04-rank0-ag-gemm"
-MEASURE = runpy.run_path(str(SUITE / "measure.py"))
-ANALYSE = runpy.run_path(str(SUITE / "analyse.py"))
+SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/04-rank0-pause-influence"
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(SUITE))
+    MEASURE = runpy.run_path(str(SUITE / "benchmark.py"))
+    ANALYSE = runpy.run_path(str(SUITE / "analyse.py"))
+SHAPES = {
+    "gemm": (4096, 17408, 5120),
+    "gemm_more_wave": (4096, 6144, 5120),
+    "gemm_more_wave_with_margin": (4096, 6144, 5120),
+    "rmsnorm": (98304, 256, 0),
+    "rmsnorm_hidden": (4096, 5120, 0),
+}
 
 
-def _launch(*args, node=0, mode="ag"):
+def _launch(*args, node=0, variant="gemm"):
     return subprocess.run(
-        ["bash", SUITE / f"run_gb200_rank0_{mode}_gemm.sh", "--dry-run", "--gpu", "32", "--nnode", "8", *args],
-        env=dict(os.environ, NODE_RANK=str(node), MASTER_ADDR="localhost"),
+        [
+            "bash",
+            SUITE / f"run_gb200_rank0_pause_influence_on_{variant}.sh",
+            "--dry-run",
+            "--gpu",
+            "32",
+            "--nnode",
+            "8",
+            *args,
+        ],
+        env=dict(os.environ, NODE_RANK=str(node), MASTER_ADDR="localhost", NVTE_EXT_MARGIN_SM="7"),
         capture_output=True,
         text=True,
     )
 
 
+@pytest.mark.parametrize("variant", SHAPES)
+def test_operator_launchers(variant):
+    result = _launch("--ag-cta", "2", "--rs-cta", "4", variant=variant)
+    assert result.returncode == 0, result.stderr
+    command = shlex.split(result.stdout.splitlines()[-1])
+    assert command[command.index("--variant") + 1] == variant
+    assert "--ag-pause" in command and "--rs-pause" in command
+    assert f"/gb200/rank0_pause_influence_on_{variant}/dp32-ag2-rs4-" in result.stdout
+    assert f"gb200-rank0-ag-rs-{variant}" in result.stdout
+    margin = "1" if variant.endswith("_with_margin") else "unset"
+    assert f"GEMM margin={margin} RMSNorm margin=4" in result.stdout
+    assert "x".join(str(d) for d in SHAPES[variant] if d) in result.stdout
+
+
+@pytest.mark.parametrize("variant", SHAPES)
+def test_effective_margins(variant, monkeypatch):
+    if variant == "gemm_more_wave_with_margin":
+        monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "1")
+    else:
+        monkeypatch.delenv("NVTE_EXT_MARGIN_SM", raising=False)
+    monkeypatch.setenv("NVTE_FWD_LAYERNORM_SM_MARGIN", "4")
+    monkeypatch.setenv("NVTE_BWD_LAYERNORM_SM_MARGIN", "4")
+    monkeypatch.setenv("NVTE_NORM_FWD_USE_CUDNN", "0")
+    MEASURE["_check_environment"](variant, 4)
+    for name in ("NVTE_FWD_LAYERNORM_SM_MARGIN", "NVTE_BWD_LAYERNORM_SM_MARGIN", "NVTE_EXT_MARGIN_SM"):
+        with monkeypatch.context() as change:
+            change.setenv(name, "9")
+            with pytest.raises(RuntimeError, match=name):
+                MEASURE["_check_environment"](variant, 4)
+
+
+@pytest.mark.parametrize("variant", SHAPES)
+def test_workload_shapes_margin_and_distinct_operands(variant, monkeypatch):
+    torch, tex, gemm = Mock(), Mock(), Mock()
+    torch.randn.side_effect = lambda *a, **kw: MagicMock()
+    torch.empty.side_effect = lambda *a, **kw: MagicMock()
+    torch.rsqrt.return_value = MagicMock()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", tex)
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.cpp_extensions.gemm", gemm)
+    calls, checks = MEASURE["_workload"](variant, 2, "cuda:0", rmsnorm_margin=4)
+    assert len(checks) == len(calls) == 2
+    m, n, k = SHAPES[variant]
+    assert torch.randn.call_args_list[0].args[0] == (m, k or n)
+    assert torch.empty.call_args.args[0] == (m, n)
+    for fn in calls:
+        fn()
+    if k:
+        assert torch.randn.call_args.args[0] == (k, n)
+        first, second = gemm.general_gemm.call_args_list
+        assert first.kwargs["layout"] == "NN" and first.kwargs["grad"] is True
+        assert first.kwargs["out"] is not second.kwargs["out"]
+        tex.rmsnorm_fwd.assert_not_called()
+    else:
+        first, second = tex.rmsnorm_fwd.call_args_list
+        assert first.args[2] == 1e-6 and first.args[3] is not second.args[3]
+        assert first.args[-2:] == (4, True)
+        assert torch.zeros.call_args.args == (n,)
+        gemm.general_gemm.assert_not_called()
+
+
 def test_global_rank_zero_and_other_nodes():
     for node in (0, 1):
-        result = _launch(node=node)
+        result = _launch("--op", "ag", node=node)
         assert result.returncode == 0, result.stderr
         command = shlex.split(result.stdout.splitlines()[-1])
         assert ("profile" in command) == (node == 0)
         assert f"--node_rank={node}" in command and "--nproc_per_node=4" in command
-        assert str(SUITE / "measure.py") in command
+        assert str(SUITE / "benchmark.py") in command
         assert "--rs-pause" not in command and "--ce-granularity-bytes" not in command
         cycles = command[command.index("--ag-pause") + 1]
         assert list(map(int, cycles.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
@@ -53,22 +133,22 @@ def test_global_rank_zero_and_other_nodes():
     assert "rank 0 cycles=0,3072,3584" in _launch("--pause", "3072,3584").stdout
 
 
-@pytest.mark.parametrize("mode", ["rs", "ag_rs"])
+@pytest.mark.parametrize("mode", ["rs", "both"])
 def test_rank0_rs_schedule_and_library(mode):
-    result = _launch(mode=mode)
+    result = _launch("--op", mode)
     assert result.returncode == 0, result.stderr
     assert f"{MEASURE['NCCL_DIR']}/build/lib/libnccl.so.2, rs_pause_position=after-stg" in result.stdout
     assert "-qwen03" not in result.stdout
     command = shlex.split(result.stdout.splitlines()[-1])
     rs = command[command.index("--rs-pause") + 1]
     assert list(map(int, rs.split(","))) == [*range(0, 2049, 256), 3072, 3584, 4096, 4608]
-    assert ("--ag-pause" in command) == (mode == "ag_rs")
-    ag = "0,512" if mode == "ag_rs" else None
+    assert ("--ag-pause" in command) == (mode == "both")
+    ag = "0,512" if mode == "both" else None
     for rank in (0, 1, 4, 31):
         cases = MEASURE["_schedule"](ag, rank=rank, rs_pauses="512")
         assert cases[-2:] == [("rs", 0, 0), ("rs", 512, 0 if rank else 512)]
         assert len(cases) == (6 if ag else 4)
-    assert _launch("--rs-pause", "256,256", mode=mode).returncode == 2
+    assert _launch("--op", mode, "--rs-pause", "256,256").returncode == 2
 
 
 @pytest.mark.parametrize("bad", ["0,0", "-1", "0,", "4294967296", "03"])
@@ -93,11 +173,11 @@ def test_plan_checks_actual_encoded_cycles_and_qos():
         check(plan, expected=3072, mode="ag")
 
 
-def _fixture(folder, *, include_rs=False):
+def _fixture(folder, *, include_rs=False, variant=None):
     cases = [["solo", 0], ["placeholder", 0], ["ag", 0], ["ag", 3072]]
     cfg = dict(
         experiment="rank0-ag-gemm",
-        shape=list(MEASURE["SHAPE"]),
+        shape=list(SHAPES[variant or "gemm"]),
         world=4,
         groups=1,
         kernels=2,
@@ -126,6 +206,18 @@ def _fixture(folder, *, include_rs=False):
         )
         for row in cfg["ranks"]:
             row["rs_cycles"] = [0, 3072 if row["rank"] == 0 else 0]
+    if variant:
+        assert include_rs
+        margin = variant == "gemm_more_wave_with_margin"
+        cfg.update(
+            variant=variant,
+            experiment=f"rank0-ag-rs-{variant}",
+            gemm_margin="1" if margin else None,
+            gemm_sm_target=151 if margin else None,
+            rmsnorm_fwd_margin=2,
+            rmsnorm_bwd_margin=2,
+            rmsnorm_bwd_executed=False,
+        )
     (folder / "run.json").write_text(json.dumps(cfg))
     path = folder / "trace.sqlite"
     db = sqlite3.connect(path)
@@ -147,11 +239,13 @@ def _fixture(folder, *, include_rs=False):
     if include_rs:
         db.execute("""INSERT INTO TARGET_INFO_GPU_METRICS VALUES (259,5,'NVLink RX Responses User Data [Bytes]'),
                     (259,6,'NVLink TX Responses User Data [Bytes]')""")
+    if variant and variant.startswith("rmsnorm"):
+        db.execute("UPDATE StringIds SET value='rmsnorm_fwd_general_kernel' WHERE id=2")
     pid = 42 << 24
     for corr, (mode, pause) in enumerate(cases, 1):
         t = 1_000_000 * corr
         prefix = "rank0_comm" if include_rs else "rank0_ag"
-        label = f"{prefix}/0/{mode}/{pause}/0"
+        label = f"{prefix}/0/" + (f"{variant}/" if variant else "") + f"{mode}/{pause}/0"
         db.execute("INSERT INTO NVTX_EVENTS VALUES (?,?,?,?,NULL)", (t - 20, t + 300000, pid + 1, label))
         db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?,?,?,1)", (t - 10, pid + 1, corr))
         duration = (100000, 105000, 130000, 110000, 120000, 100000)[corr - 1]
@@ -197,9 +291,32 @@ def test_gpu0_gemm_speed_excludes_gaps_and_low_traffic(tmp_path):
     assert (paused["total"], paused["kept"], paused["kernel_us"]) == ("2", "1", "110.0")
     assert float(paused["vs_solo_pct"]) == pytest.approx(10)
     assert float(paused["vs_ag0_pct"]) == pytest.approx(100 * (110 / 130 - 1))
-    assert float(paused["tflops"]) == pytest.approx(2 * math.prod(MEASURE["SHAPE"]) / 110e6)
+    assert float(paused["tflops"]) == pytest.approx(2 * math.prod(SHAPES["gemm"]) / 110e6)
     assert (paused["rx_requests_gbps"], paused["tx_requests_gbps"]) == ("720.0", "12.0")
     assert (paused["dram_read_gbps"], paused["dram_write_gbps"]) == ("400.0", "800.0")
+
+
+@pytest.mark.parametrize("variant", SHAPES)
+def test_operator_metadata_and_rates(tmp_path, variant):
+    trace = _fixture(tmp_path, include_rs=True, variant=variant)
+    ANALYSE["_analyse"](trace, tmp_path)
+    with (tmp_path / "rank0-summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 6 and {row["variant"] for row in rows} == {variant}
+    m, n, k = SHAPES[variant]
+    if k:
+        assert float(rows[0]["tflops"]) == pytest.approx(2 * m * n * k / 100e6)
+    else:
+        assert rows[0]["tflops"] == ""
+        assert float(rows[0]["logical_gbps"]) == pytest.approx((2 * (2 * m * n + n) + 4 * m) / 100000)
+    cfg = json.loads((tmp_path / "run.json").read_text())
+    for bad in ({"shape": [1, 2, 3]}, {"gemm_margin": "7"}, {"rmsnorm_bwd_margin": 3}):
+        with pytest.raises(ValueError):
+            ANALYSE["_validate"](cfg | bad)
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE NVTX_EVENTS SET text=replace(text,?,?)", (f"/{variant}/", "/other/"))
+    with pytest.raises(ValueError, match="NVTX variant"):
+        ANALYSE["_analyse"](trace, tmp_path)
 
 
 def test_rs_uses_tx_responses_and_its_own_zero(tmp_path):
@@ -251,7 +368,7 @@ def test_reject_peer_using_rank0_pause(tmp_path):
         ANALYSE["_analyse"](trace, tmp_path)
 
 
-@pytest.mark.parametrize("scenario", ["success", "mismatch", "failure", "wrong_build"])
+@pytest.mark.parametrize("scenario", ["success", "mismatch", "failure", "wrong_build", "margin", "norm"])
 def test_two_node_launcher(tmp_path, scenario):
     """Use the real file barriers with stand-ins for both GPU hosts."""
     core = tmp_path / "megatron/core"
@@ -294,6 +411,13 @@ def test_two_node_launcher(tmp_path, scenario):
         "uv": """
             if [[ $* == *torch.distributed.run* ]]; then
                 [[ $FSDP3_PERSISTENT_NCCL_LIB == "$EXPECTED_LIB" && $* == *--rs-pause* ]] || exit 42
+                [[ $NVTE_FWD_LAYERNORM_SM_MARGIN == 4 && $NVTE_BWD_LAYERNORM_SM_MARGIN == 4 ]] || exit 43
+                [[ $NVTE_NORM_FWD_USE_CUDNN == 0 && $* == *"--variant $EXPECTED_VARIANT "* ]] || exit 44
+                if [[ $SCENARIO == margin ]]; then
+                    [[ $NVTE_EXT_MARGIN_SM == 1 ]] || exit 45
+                else
+                    [[ -z $NVTE_EXT_MARGIN_SM ]] || exit 46
+                fi
                 touch "$RESULTS_ROOT/launched-$NODE_RANK"
                 [[ $SCENARIO == failure && $NODE_RANK == 1 ]] && exit 37
                 echo evidence > "${!#}/run.json"
@@ -313,6 +437,7 @@ def test_two_node_launcher(tmp_path, scenario):
         binary.chmod(0o755)
 
     results = tmp_path / "results"
+    variant = {"norm": "rmsnorm_hidden", "margin": "gemm_more_wave_with_margin"}.get(scenario, "gemm")
 
     def launch(rank):
         env = dict(
@@ -326,6 +451,8 @@ def test_two_node_launcher(tmp_path, scenario):
             FSDP3_SYNC_TIMEOUT_SECONDS="8",
             FSDP3_PERSISTENT_NCCL_LIB=str(alternate),
             EXPECTED_LIB=str(lib),
+            EXPECTED_VARIANT=variant,
+            NVTE_EXT_MARGIN_SM="8",
             MEGATRON_LM_DIR=str(tmp_path),
             NSYS_BIN=str(tmp_path / "nsys"),
             CUDA_VISIBLE_DEVICES="0,1,2,3",
@@ -333,12 +460,16 @@ def test_two_node_launcher(tmp_path, scenario):
         return subprocess.run(
             [
                 "bash",
-                suite / "run_gb200_rank0_ag_rs_gemm.sh",
+                suite / f"run_gb200_rank0_pause_influence_on_{variant}.sh",
                 "--gpu",
                 "8",
                 "--nnode",
                 "2",
                 "--report-only",
+                "--ag-cta",
+                "2",
+                "--rs-cta",
+                "4",
                 "--rs-pause",
                 "0" if scenario == "mismatch" and rank else "0,512",
             ],
@@ -350,7 +481,7 @@ def test_two_node_launcher(tmp_path, scenario):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         processes = list(pool.map(launch, range(2)))
-    assert all((p.returncode == 0) == (scenario == "success") for p in processes), processes
+    assert all((p.returncode == 0) == (scenario in {"success", "margin", "norm"}) for p in processes), processes
     assert len(list(results.glob("launched-*"))) == (0 if scenario in ("mismatch", "wrong_build") else 2)
     assert len(list(results.glob("reset-*"))) == (0 if scenario == "wrong_build" else 2)
     if scenario == "failure":
@@ -417,3 +548,49 @@ def test_simplify_rejects_missing_node0_report(tmp_path):
     archive = tmp_path / "partial.zip"
     result = subprocess.run([sys.executable, SUITE / "simplify.py", node, "-o", archive], capture_output=True)
     assert result.returncode == 2 and not archive.exists()
+
+
+def test_pack_and_analyse_five_operators_with_identical_run_names(tmp_path):
+    root = tmp_path / "results"
+    for variant in SHAPES:
+        run = root / "gb200" / f"rank0_pause_influence_on_{variant}" / "dp32-ag1-rs2-20261226-120000"
+        node = run / "node0"
+        node.mkdir(parents=True)
+        # A fake exporter copies these SQLite fixtures to the requested output.
+        trace = _fixture(node, include_rs=True, variant=variant)
+        trace.rename(node / f"gb200-rank0-ag-rs-{variant}.nsys-rep")
+        (run / "node1").mkdir()
+        (run / "node1/peer.nsys-rep").write_bytes(b"other")
+        (run.parent / "dp8-ag1-rs2-newer").mkdir()
+    archive = tmp_path / "suite.zip"
+    subprocess.run(
+        [
+            sys.executable,
+            SUITE / "simplify.py",
+            "--results-root",
+            root,
+            "--gpu",
+            "32",
+            "--ag-cta",
+            "1",
+            "--rs-cta",
+            "2",
+            "-o",
+            archive,
+        ],
+        check=True,
+    )
+    with ZipFile(archive) as z:
+        assert len(json.loads(z.read("manifest.json"))["reports"]) == 5
+        assert all(name == "manifest.json" or "/node0/" in name for name in z.namelist())
+    nsys = tmp_path / "fake-nsys"
+    nsys.write_text(
+        '#!/usr/bin/env bash\nfor arg in "$@"; do if [[ $arg == --output=* ]]; then cp "${!#}" "${arg#--output=}"; exit; fi; done\nexit 1\n'
+    )
+    nsys.chmod(0o755)
+    subprocess.run([sys.executable, SUITE / "analyse.py", archive, "--nsys-bin", nsys], check=True)
+    summaries = list(archive.with_suffix("").rglob("rank0-summary.csv"))
+    assert len(summaries) == 5
+    assert {next(csv.DictReader(p.read_text().splitlines()))["variant"] for p in summaries} == set(SHAPES)
+    with pytest.raises(FileExistsError):
+        ANALYSE["_reports"](archive)

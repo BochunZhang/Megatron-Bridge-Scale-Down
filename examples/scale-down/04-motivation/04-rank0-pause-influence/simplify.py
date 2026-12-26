@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Collect only node0 evidence from the selected rank 0 GEMM runs."""
+"""Collect only node0 evidence from the selected rank 0 pause experiments."""
 
 import argparse
 import json
@@ -12,9 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from rank0_workloads import SHAPES, experiment_identity
+
 
 _LOG = logging.getLogger(__name__)
-_ROOT = Path(__file__).resolve().parents[4] / "results/scale-down/04-motivation/04-rank0-ag-gemm"
+_ROOT = Path(__file__).resolve().parents[4] / "results/scale-down/04-motivation/04-rank0-pause-influence"
+_PREFIX = "rank0_pause_influence_on_"
+_RUN = re.compile(r"dp(\d+)(?:-ag(\d+))?(?:-rs(\d+))?-.+")
 _OPTIONAL = ("command.txt", "clocks.csv", "benchmark.log", "rank0-summary.csv")
 
 
@@ -27,11 +31,35 @@ def _node(source: Path) -> Path:
     return node.resolve()
 
 
+def _latest(root: Path, args: argparse.Namespace) -> list[Path]:
+    """Select one matching run per variant. Keep legacy flat-layout results readable."""
+    base = root / "gb200" if (root / "gb200").is_dir() else root
+    folders = [base / f"{_PREFIX}{variant}" for variant in SHAPES]
+    if not any(p.is_dir() for p in folders):
+        folders = [base]
+    selected = []
+    for folder in folders:
+        if folder.is_symlink():
+            continue
+        runs = []
+        for path in folder.glob("dp*"):
+            match = _RUN.fullmatch(path.name)
+            if match and path.is_dir() and not path.is_symlink():
+                filters = (args.gpu, args.ag_cta, args.rs_cta)
+                if all(
+                    want is None or str(want) == value for want, value in zip(filters, match.groups(), strict=True)
+                ):
+                    runs.append(path)
+        if runs:
+            selected.append(_node(max(runs, key=lambda p: (p.stat().st_mtime_ns, p.name))))
+    if not selected:
+        raise ValueError(f"No matching rank 0 pause experiments under {root}")
+    return selected
+
+
 def _pack(nodes: list[Path], output: Path) -> None:
     if output.suffix != ".zip" or output.exists() or output.is_symlink():
         raise ValueError(f"Expected a new .zip file, got {output}")
-    if len({node.parent.name for node in nodes}) != len(nodes):
-        raise ValueError("Duplicate run names in archive")
     output.parent.mkdir(parents=True, exist_ok=True)
     reports = []
     with TemporaryDirectory(dir=output.parent, prefix=".simplify-") as temp:
@@ -41,13 +69,20 @@ def _pack(nodes: list[Path], output: Path) -> None:
                 meta = node / "run.json"
                 if meta.is_symlink() or not meta.is_file():
                     raise ValueError(f"Missing regular file {meta}")
-                experiment = json.loads(meta.read_text()).get("experiment")
-                if experiment not in ("rank0-ag-gemm", "rank0-rs-gemm", "rank0-ag-rs-gemm"):
-                    raise ValueError(f"Unexpected experiment in {meta}")
+                cfg = json.loads(meta.read_text())
+                variant, _ = experiment_identity(cfg)
+                experiment = cfg["experiment"]
                 report = node / f"gb200-{experiment}.nsys-rep"
                 if report.is_symlink() or not report.is_file() or not report.stat().st_size:
                     raise ValueError(f"Missing nonempty report {report}")
                 prefix = Path(node.parent.name) / "node0"
+                if "variant" in cfg:
+                    folder = f"{_PREFIX}{variant}"
+                    if node.parents[1].name.startswith(_PREFIX) and node.parents[1].name != folder:
+                        raise ValueError(f"Variant and directory disagree in {meta}")
+                    prefix = Path("gb200") / folder / prefix
+                if (prefix / "run.json").as_posix() in archive.namelist():
+                    raise ValueError("Duplicate operator and run name in archive")
                 reports.append((prefix / report.name).as_posix())
                 for path in (report, meta, *(node / name for name in _OPTIONAL)):
                     if path.is_symlink() or not path.is_file():
@@ -63,32 +98,29 @@ def _pack(nodes: list[Path], output: Path) -> None:
 
 
 def main() -> None:
-    """Pack explicit runs, or just the latest run in the results root."""
+    """Pack explicit runs or the latest matching run for each operator."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="*", type=Path, help="Run directories or their node0 directories")
-    parser.add_argument("--results-root", type=Path, help="Use the latest run under this directory")
+    parser.add_argument("--results-root", type=Path, help="Use the latest matching run per operator")
+    parser.add_argument("--gpu", type=int)
+    parser.add_argument("--ag-cta", type=int)
+    parser.add_argument("--rs-cta", type=int)
     parser.add_argument("-o", "--output", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    if args.runs and args.results_root:
-        parser.error("Use explicit runs or --results-root")
+    if args.runs and any(arg is not None for arg in (args.results_root, args.gpu, args.ag_cta, args.rs_cta)):
+        parser.error("Use explicit runs or discovery filters")
     try:
         if args.runs:
             nodes = [_node(path) for path in args.runs]
+            root = nodes[0].parent.parent
         else:
             root = args.results_root or Path(os.environ.get("RESULTS_ROOT") or _ROOT)
-            runs = [
-                p
-                for p in root.glob("dp*")
-                if p.is_dir() and not p.is_symlink() and re.fullmatch(r"dp\d+-(?:ag\d+(?:-rs\d+)?|rs\d+)-.+", p.name)
-            ]
-            if not runs:
-                raise ValueError(f"No rank 0 GEMM runs under {root}")
-            nodes = [_node(max(runs, key=lambda p: (p.stat().st_mtime_ns, p.name)))]
+            nodes = _latest(root, args)
         for node in nodes:
             _LOG.info("Collecting %s", node)
-        name = f"gb200-rank0-node0-{datetime.now():%Y%m%d-%H%M%S}.zip"
-        _pack(nodes, args.output or nodes[0].parent.parent / name)
+        name = f"gb200-rank0-pause-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
+        _pack(nodes, args.output or root / name)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

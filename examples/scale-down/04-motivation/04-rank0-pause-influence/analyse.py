@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Extract global rank 0 GEMM durations and traffic from separate AG and RS sweeps."""
+"""Extract rank 0 GEMM and RMSNorm durations and traffic from separate AG and RS sweeps."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from rank0_workloads import NCCL_DIR, SHAPES, experiment_identity, gemm_margin
 
 
 _LOG = logging.getLogger(__name__)
@@ -54,20 +57,20 @@ _COUNTERS = {
 
 
 def _validate(cfg: dict) -> None:
+    variant, directions = experiment_identity(cfg)
     if (
-        cfg["experiment"] not in ("rank0-ag-gemm", "rank0-rs-gemm", "rank0-ag-rs-gemm")
-        or cfg["shape"] != [4096, 17408, 5120]
+        tuple(cfg["shape"]) != SHAPES[variant]
         or not cfg["cuda_graph"]
         or not cfg["launch_comm_first"]
         or cfg["compute_sync"] != "external_event"
-        or cfg["gemm_margin"] is not None
+        or cfg["gemm_margin"] != gemm_margin(variant)
+        or cfg.get("gemm_sm_target") != (151 if gemm_margin(variant) else None)
         or cfg["plan_entry_bytes"] != 112
     ):
-        raise ValueError("Unexpected rank 0 GEMM configuration")
-    directions = cfg["experiment"].split("-")[1:-1]
-    if "rs" in directions or "nccl_dir" in cfg:
+        raise ValueError(f"Unexpected rank 0 configuration for {variant}")
+    if "variant" in cfg or "rs" in directions or "nccl_dir" in cfg:
         if (
-            cfg.get("nccl_dir") != "nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
+            cfg.get("nccl_dir") != NCCL_DIR
             or cfg.get("rs_pause_position") != "after-stg"
             or not re.fullmatch("[0-9a-f]{64}", cfg.get("nccl_sha256", ""))
             or cfg["nccl"][:3] != [2, 32, 3]
@@ -88,6 +91,14 @@ def _validate(cfg: dict) -> None:
         expected.extend([direction, p] for p in values)
     if cfg["cases"] != expected:
         raise ValueError("Collective order does not match the experiment")
+    if "variant" in cfg:
+        margin = max(cfg[f"{direction}_ctas"] for direction in directions)
+        if (
+            cfg.get("rmsnorm_fwd_margin") != margin
+            or cfg.get("rmsnorm_bwd_margin") != margin
+            or cfg.get("rmsnorm_bwd_executed") is not False
+        ):
+            raise ValueError("Inconsistent RMSNorm margin or execution direction")
     if len(cfg["ranks"]) != cfg["world"] or len({r["uuid"] for r in cfg["ranks"]}) != cfg["world"]:
         raise ValueError("Missing or duplicate GPUs")
     for rank, row in enumerate(cfg["ranks"]):
@@ -105,7 +116,12 @@ def _replays(db, cfg, device):
     expected = {(m, p, r) for m, p in cfg["cases"] for r in range(cfg["groups"])}
     launches = {}
     for label, pid, correlation in db.execute(_LAUNCHES):
-        _, _, mode, pause, repeat = label.split("/")
+        if "variant" in cfg:
+            _, _, variant, mode, pause, repeat = label.split("/")
+            if variant != cfg["variant"]:
+                raise ValueError(f"NVTX variant disagrees with run.json: {label}")
+        else:
+            _, _, mode, pause, repeat = label.split("/")
         if (pid, correlation) in launches:
             raise ValueError(f"Duplicate rank 0 launch {label}")
         launches[pid, correlation] = mode, int(pause), int(repeat)
@@ -140,13 +156,15 @@ def _replays(db, cfg, device):
             or len({n["graphNodeId"] for n in ops}) != len(ops)
             or any(a["end"] > b["start"] for a, b in pairwise(ops))
         ):
-            raise ValueError(f"Missing, extra or overlapping GEMMs for {key}")
+            raise ValueError(f"Missing, extra or overlapping compute kernels for {key}")
         for op in ops:
+            if ("rmsnorm_fwd" in op["name"].lower()) != (cfg["shape"][2] == 0):
+                raise ValueError(f"Unexpected compute kernel for {key}: {op['name']}")
             signature = tuple(op[k] for k in ("name", "grid", "threads", "cluster", "smem"))
             if geometry is None:
                 geometry = signature
             if signature != geometry:
-                raise ValueError(f"GEMM kernel or geometry changed for {key}")
+                raise ValueError(f"Compute kernel or geometry changed for {key}")
         yield key, ops, bg
 
 
@@ -171,6 +189,16 @@ def _counters(db, gpu):
     return sorted(values), values
 
 
+def _rates(shape, us):
+    # Use the same logical bytes as 02. RMSNorm also writes one FP32 rsigma per row.
+    m, n, k = shape
+    size = 2 * (m * k + k * n + m * n) if k else 2 * (2 * m * n + n) + 4 * m
+    return dict(
+        logical_gbps=size / (us * 1000) if us else None,
+        tflops=2 * m * n * k / (us * 1e6) if k and us else None,
+    )
+
+
 def _kernels(db, cfg):
     uuid = cfg["ranks"][0]["uuid"].lower()
     devices = [
@@ -191,7 +219,7 @@ def _kernels(db, cfg):
             times = stamps[bisect_left(stamps, a) : bisect_right(stamps, b)]
             if any(y - x > max_gap for x, y in pairwise([a, *times, b])):
                 raise ValueError(f"GPU metrics gap at {a}")
-            # Only use complete [t_i, t_i+1) samples inside this GEMM, excluding event gaps.
+            # Only use complete [t_i, t_i+1) samples inside this kernel, excluding event gaps.
             samples = []
             for start, end in pairwise(times):
                 if not required.issubset(values[start]):
@@ -212,6 +240,7 @@ def _kernels(db, cfg):
                 for field, _ in _COUNTERS.values()
             }
             yield dict(
+                variant=cfg.get("variant", "gemm"),
                 mode=mode,
                 rank0_pause=pause,
                 other_pause=0,
@@ -220,7 +249,7 @@ def _kernels(db, cfg):
                 start_ns=a,
                 end_ns=b,
                 kernel_us=(b - a) / 1000,
-                tflops=2 * math.prod(cfg["shape"]) / (b - a) / 1000,
+                **_rates(cfg["shape"], (b - a) / 1000),
                 kernel=op["name"],
                 grid=op["grid"],
                 samples=len(samples),
@@ -244,6 +273,11 @@ def _summary(rows, cfg):
         us = stats["kernel_us"]
         results.append(
             dict(
+                variant=cfg.get("variant", "gemm"),
+                gemm_margin=cfg["gemm_margin"],
+                rmsnorm_fwd_margin=cfg.get("rmsnorm_fwd_margin") if not cfg["shape"][2] else None,
+                kernel=all_ops[0]["kernel"],
+                grid=all_ops[0]["grid"],
                 mode=mode,
                 rank0_pause=pause,
                 other_pause=0,
@@ -251,7 +285,7 @@ def _summary(rows, cfg):
                 kept=len(kept),
                 kept_groups=len({r["repeat"] for r in kept}),
                 all_kernel_us=median(r["kernel_us"] for r in all_ops),
-                tflops=2 * math.prod(cfg["shape"]) / us / 1e6 if us else None,
+                **_rates(cfg["shape"], us),
                 ag_us=median(r["ag_us"] for r in all_ops) if mode == "ag" else None,
                 rs_us=median(r["rs_us"] for r in all_ops) if mode == "rs" else None,
                 **stats,
@@ -282,20 +316,53 @@ def _analyse(database: Path, out: Path) -> None:
             writer.writerows(records)
     for row in summary:
         _LOG.info(
-            "%s pause=%d  %s us  %s TFLOP/s  kept=%d/%d",
+            "%s %s pause=%d  %s us  %s  kept=%d/%d",
+            row["variant"],
             row["mode"],
             row["rank0_pause"],
             row["kernel_us"],
-            row["tflops"],
+            f"{row['tflops']} TFLOP/s" if cfg["shape"][2] else f"{row['logical_gbps']} logical GB/s",
             row["kept"],
             row["total"],
         )
     if any(not row["kept"] for row in summary):
-        raise ValueError("No usable GEMMs for one or more cases. Inspect rank0-kernels.csv")
+        raise ValueError("No usable kernels for one or more cases. Inspect rank0-kernels.csv")
+
+
+def _reports(source: Path) -> list[Path]:
+    """Expand a simplify archive once and find the matching node0 reports."""
+    if source.is_file() and source.suffix == ".zip":
+        destination = source.with_suffix("")
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"Already extracted? Pass {destination} to analyse.py")
+        with ZipFile(source) as archive, TemporaryDirectory(dir=source.parent) as temp:
+            names = archive.namelist()
+            if len(names) != len(set(names)) or any(
+                name.startswith("/") or ".." in Path(name).parts or "\\" in name for name in names
+            ):
+                raise ValueError("Invalid paths in the simplify archive")
+            manifest = json.loads(archive.read("manifest.json"))
+            reports = [name for name in names if name.endswith(".nsys-rep")]
+            if not reports or manifest["node"] != 0 or sorted(reports) != sorted(manifest["reports"]):
+                raise ValueError("Nsys reports disagree with manifest.json")
+            for name in reports:
+                node = Path(name).parent
+                if node.name != "node0" or str(node / "run.json") not in names:
+                    raise ValueError(f"Expected node0 report and run.json: {name}")
+            staged = Path(temp) / "unpacked"
+            archive.extractall(staged)
+            staged.rename(destination)
+        source = destination
+    if source.is_file():
+        return [source]
+    reports = sorted(p for p in source.rglob("*.nsys-rep") if p.parent.name == "node0")
+    if not reports or len({p.parent for p in reports}) != len(reports):
+        raise ValueError(f"Expected one report per node0 directory under {source}")
+    return reports
 
 
 def main() -> None:
-    """Analyze a node0 Nsys report or its SQLite export next to run.json."""
+    """Analyze a simplify ZIP, unpacked directory, node0 report or SQLite export."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
@@ -310,12 +377,22 @@ def main() -> None:
         Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
     )
     nsys = args.nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
-    with TemporaryDirectory() as temp:
-        database = Path(temp) / "trace.sqlite"
-        subprocess.run(
-            [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(path)], check=True
-        )
-        _analyse(database, path.parent)
+    failed = []
+    for report in _reports(path):
+        _LOG.info("Analysing %s", report)
+        try:
+            with TemporaryDirectory() as temp:
+                database = Path(temp) / "trace.sqlite"
+                subprocess.run(
+                    [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(report)],
+                    check=True,
+                )
+                _analyse(database, report.parent)
+        except (KeyError, OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as exc:
+            failed.append(report)
+            _LOG.error("%s: %s", report, exc)
+    if failed:
+        raise ValueError(f"Analysis failed for {len(failed)} reports. Inspect the errors above.")
 
 
 if __name__ == "__main__":
