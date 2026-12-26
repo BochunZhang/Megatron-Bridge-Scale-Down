@@ -9,6 +9,7 @@ import sys
 from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import MagicMock
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -331,3 +332,132 @@ def test_real_launch_path_with_stub_tools(tmp_path):
     node = next((tmp_path / "results").rglob("node0"))
     for filename in ("probe.so", "green_context.so", "probe.sass", "command.txt", "benchmark.log"):
         assert (node / filename).exists()
+
+
+def _collect(source, output, *args):
+    return subprocess.run(
+        [sys.executable, SUITE / "simplify.py", source, "-o", output, *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _mock_node(run, node_id, ranks, *, probe=True, trace=True):
+    node = run / f"node{node_id}"
+    node.mkdir(parents=True)
+    for name in (
+        "command.txt",
+        "clocks.csv",
+        "benchmark.log",
+        "latency-summary.csv",
+        "latency-kernels.csv",
+        "latency-groups.csv",
+        "metrics.csv",
+        "trace.sqlite",
+        "probe.so",
+    ):
+        (node / name).write_text("fixture")
+    if trace:
+        (node / "trace.nsys-rep").write_bytes(b"fake report")
+    for rank in ranks:
+        cfg = dict(
+            rank=rank, probe_enabled=probe, cases=[["solo", 0]], groups=1, probe_capacity=256, sm_mhz_after=1800
+        )
+        (node / f"rank{rank}.json").write_text(json.dumps(cfg))
+        item = dict(mode="solo", pause=0, repeat=0)
+        if probe:
+            item.update(counts=[64] * 4, offsets=[0] * 4, anchors=list(range(6)))
+            for w in range(4):
+                (node / f"rank{rank}-warp{w}.bin").write_bytes(bytes([rank, w]) * 1024)
+            (node / f"rank{rank}-live.csv").write_text("live")
+        (node / f"rank{rank}-index.jsonl").write_text(json.dumps(item) + "\n")
+    return node
+
+
+def test_simplify_dp32_all_ranks_and_filters(tmp_path):
+    root = tmp_path / "gb200"
+    parent = root / "latency_rmsnorm_hidden_probe_on"
+    run = parent / "dp32-ag1-rs1-test"
+    for n in range(8):
+        _mock_node(run, n, range(4 * n, 4 * n + 4))
+    _mock_node(parent / "dp4-ag1-rs1-test", 0, range(4))
+    _mock_node(parent / "dp32-ag1-rs4-test", 0, range(4))
+    node = run / "node0"
+    (node / "rank99-live.csv").symlink_to(node / "benchmark.log")
+    out = tmp_path / "all.zip"
+    result = _collect(tmp_path, out, "--gpu", "32", "--cta", "1")
+    assert result.returncode == 0, result.stderr
+    assert "Download:" in result.stderr
+    with ZipFile(out) as archive:
+        assert archive.testzip() is None
+        info = json.loads(archive.read("manifest.json"))
+        assert not info["incomplete"] and len(info["reports"]) == 8
+        files = archive.namelist()
+        assert sum(p.endswith(".bin") for p in files) == 128
+        assert sum(p.endswith("-index.jsonl") for p in files) == 32
+        assert sum(p.endswith("-live.csv") for p in files) == 32
+        assert sum(p.endswith("latency-summary.csv") for p in files) == 8
+        assert not any(p.endswith((".sqlite", ".so")) for p in files)
+        assert archive.read(str(run.relative_to(tmp_path) / "node7/rank31-warp3.bin")) == bytes([31, 3]) * 1024
+    original = out.read_bytes()
+    assert _collect(run, out).returncode == 2
+    assert out.read_bytes() == original
+    assert _collect(tmp_path, tmp_path / "absent.zip", "--gpu", "16").returncode == 2
+
+
+def test_simplify_partial_and_compact(tmp_path):
+    run = tmp_path / "gb200/latency_gemm_probe_on/dp4-ag2-rs4-test"
+    node = _mock_node(run, 0, range(2))
+    _mock_node(run, 1, [2], trace=False)
+    (node / "rank1-warp0.bin").write_bytes(b"truncated")
+    out = tmp_path / "partial.zip"
+    result = _collect(run, out, "--nsys", "node0")
+    assert result.returncode == 0
+    with ZipFile(out) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert len(manifest["reports"]) == 1
+        issues = " ".join(manifest["incomplete"])
+        assert "raw file length" in issues and "missing ranks [3]" in issues
+        assert "expected one Nsys" not in issues
+    out = tmp_path / "compact.zip"
+    assert _collect(node, out, "--summary-only").returncode == 0
+    with ZipFile(out) as archive:
+        assert json.loads(archive.read("manifest.json"))["summary_only"]
+        assert not any(p.endswith((".bin", ".nsys-rep", ".jsonl", "-live.csv")) for p in archive.namelist())
+        assert any(p.endswith("node0/latency-summary.csv") for p in archive.namelist())
+
+
+def test_simplify_probe_off(tmp_path):
+    run = tmp_path / "gb200/latency_rmsnorm_probe_off/dp4-ag1-rs1-example"
+    _mock_node(run, 0, range(4), probe=False)
+    output = tmp_path / "control.zip"
+    result = _collect(run.parent, output)
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert not json.loads(archive.read("manifest.json"))["incomplete"]
+        assert not any(p.endswith(".bin") for p in archive.namelist())
+
+
+def test_simplify_round_trip(modules, tmp_path):
+    _, ana = modules
+    node = tmp_path / "gb200/latency_rmsnorm_hidden_probe_on/dp4-ag1-rs1-example/node0"
+    node.mkdir(parents=True)
+    trace = node / "test.sqlite"
+    with closing(sqlite3.connect(trace)) as db, db:
+        _fixture(node, db, ana.base._COMM, variant="rmsnorm_hidden")
+    # Use the synthetic SQLite as the payload stand-in for Nsys export on the receiving machine.
+    (node / "test.nsys-rep").write_bytes(trace.read_bytes())
+    ana.analyse(trace)
+    expected = (node / "latency-summary.csv").read_bytes()
+    (node / "latency-summary.csv").unlink()
+    output = tmp_path / "download.zip"
+    result = _collect(node, output)
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert not json.loads(archive.read("manifest.json"))["incomplete"]
+        archive.extractall(tmp_path / "received")
+    restored = tmp_path / "received" / node.relative_to(tmp_path)
+    assert not (restored / "test.sqlite").exists()
+    (restored / "test.nsys-rep").rename(restored / "test.sqlite")
+    ana.analyse(restored / "test.sqlite")
+    assert (restored / "latency-summary.csv").read_bytes() == expected

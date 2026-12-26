@@ -17,7 +17,8 @@ from statistics import median
 
 import numpy as np
 import rmsnorm_hidden
-from sensor import BATCH, MHZ, STAMPS, WARPS
+from latency_index import BATCH, WARPS, read_index
+from sensor import MHZ, STAMPS
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "02-comm-influence-on-kernels"))
@@ -152,33 +153,6 @@ def _stats(cycles):
     )
 
 
-def _index(out, cfg):
-    rank = cfg["rank"]
-    records = {}
-    offsets = [0] * WARPS
-    for line in (out / f"rank{rank}-index.jsonl").read_text().splitlines():
-        item = json.loads(line)
-        key = rank, item["mode"], item["pause"], item["repeat"]
-        if key in records:
-            raise ValueError(f"Duplicate index entry: {key}")
-        records[key] = item
-        if cfg["probe_enabled"]:
-            if item["offsets"] != offsets or len(item["counts"]) != WARPS:
-                raise ValueError("Discontinuous probe index")
-            for w, n in enumerate(item["counts"]):
-                if not BATCH < n <= cfg["probe_capacity"] or n % BATCH:
-                    raise ValueError("Invalid sample count")
-                offsets[w] += n
-    expected = {(rank, m, p, i) for m, p in cfg["cases"] for i in range(cfg["groups"])}
-    if not expected or set(records) != expected:
-        raise ValueError("Missing or unexpected replay index")
-    if cfg["probe_enabled"]:
-        for w, n in enumerate(offsets):
-            if (out / f"rank{rank}-warp{w}.bin").stat().st_size != n * 32:
-                raise ValueError(f"Unexpected raw file length for rank {rank}, warp {w}")
-    return records
-
-
 def _summary(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -232,7 +206,7 @@ def analyse(path: Path) -> None:
         ):
             raise ValueError(f"Invalid SM partition or frequency in {meta}")
         cfgs[cfg["rank"]] = cfg
-        records.update(_index(out, cfg))
+        records.update(read_index(out, cfg))
 
     replays, windows = {}, defaultdict(list)
     contexts, geometry = {}, {}

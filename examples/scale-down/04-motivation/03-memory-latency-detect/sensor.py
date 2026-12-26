@@ -11,10 +11,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+from latency_index import BATCH, WARPS
 
 
-WARPS = 4
-BATCH = 32
 STAMPS = 3
 MHZ = 1800
 
