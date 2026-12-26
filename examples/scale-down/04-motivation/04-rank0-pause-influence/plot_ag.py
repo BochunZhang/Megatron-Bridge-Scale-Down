@@ -39,11 +39,8 @@ def _save(fig, out, name):
     fig.savefig(out / (name + ".svg"), metadata={"Date": None})
 
 
-def _peers(meta):
-    ranks = meta["ranks"][1:]
-    if len(ranks) > 1 and ranks == list(range(1, ranks[-1] + 1)):
-        return f"rank 1–{ranks[-1]}"
-    return "rank " + ", ".join(map(str, ranks))
+def _peer_ranks(meta):
+    return [rank for rank in meta["ranks"] if rank != meta.get("pause_rank", 0)]
 
 
 def _matrix(out, meta, series, *, filtered):
@@ -59,7 +56,7 @@ def _matrix(out, meta, series, *, filtered):
         0.035,
         1 - 1 / h,
         f"{meta['platform'].upper()}  /  DP{meta['world']}  /  node0    "
-        f"基础暂停 {meta.get('base_pause', 0)} cycles，{_peers(meta)} 保持基础值。各行对比本卡基础档。",
+        f"仅调整 rank {meta.get('pause_rank', 0)}，其他卡保持 {meta.get('base_pause', 0)} cycles。各行对比本卡基础档。",
         fontsize=11,
         color=_MUTED,
     )
@@ -88,7 +85,7 @@ def _matrix(out, meta, series, *, filtered):
         y = group * (len(ranks) + 0.4)
         label(-4.85, y + (len(ranks) - 1) / 2, name, left=True, bold=True)
         for i, rank in enumerate(ranks):
-            label(-1.85, y + i, str(rank), bold=rank == 0)
+            label(-1.85, y + i, str(rank), bold=rank == meta.get("pause_rank", 0))
             label(-0.72, y + i, format(float(rows[0][f"r{rank}_{field}_us"]), ".2f"))
             for j, row in enumerate(rows[1:]):
                 v = float(row[f"r{rank}_{field}_delta_pct"])
@@ -106,7 +103,7 @@ def _matrix(out, meta, series, *, filtered):
     fig.text(
         0.035,
         0.33 / h,
-        f"列为 rank 0 的 AG 请求值，实际取请求值和基础值中的较大者   ·   耗时变化 (%)   ·   蓝色更快，橙色更慢   ·   方框标出 {highlight}",
+        f"列为 AG 请求值，实际取请求值和基础值中的较大者   ·   耗时变化 (%)   ·   蓝色更快，橙色更慢   ·   方框标出 {highlight}",
         color=_MUTED,
         fontsize=10,
     )
@@ -124,9 +121,15 @@ def _trends(out, meta, series):
     fig = Figure(figsize=(16, 5.4))
     axes = fig.subplots(1, 3)
     fig.subplots_adjust(left=0.057, right=0.98, top=0.68, bottom=0.21, wspace=0.26)
-    fig.text(0.037, 0.89, "只调整 rank 0 时，计算与通信的耗时变化", fontsize=20, weight="bold")
-    titles = ["rank 0 计算耗时变化 (%)", f"{_peers(meta)} 计算耗时变化 (%)", "rank 0 的 AG Plan 时长 (ms)"]
-    fields = ["r0_kept_median_delta_pct", "peers_kept_median_delta_pct", "r0_ag_plan_us"]
+    target = meta.get("pause_rank", 0)
+    observed = target if target in meta["ranks"] else 0
+    fig.text(0.037, 0.89, f"只调整 rank {target} 时，node0 计算与通信的耗时变化", fontsize=20, weight="bold")
+    titles = [
+        f"rank {observed} 计算耗时变化 (%)",
+        f"固定暂停的 {len(_peer_ranks(meta))} 张卡计算耗时变化 (%)",
+        f"rank {observed} 的 AG Plan 时长 (ms)",
+    ]
+    fields = [f"r{observed}_kept_median_delta_pct", "peers_kept_median_delta_pct", f"r{observed}_ag_plan_us"]
     for i, (ax, title, field) in enumerate(zip(axes, titles, fields, strict=True)):
         _style(ax)
         ax.set_title(title, loc="left", pad=12, fontsize=12, weight="bold")
@@ -155,7 +158,7 @@ def _trends(out, meta, series):
     fig.text(
         0.037,
         0.05,
-        f"横轴为 rank 0 的 AG 请求值 (SM cycles)，基础暂停 {meta.get('base_pause', 0)}，虚线标出 {meta['compare_pause']}。"
+        f"横轴为 rank {target} 的 AG 请求值 (SM cycles)，基础暂停 {meta.get('base_pause', 0)}，虚线标出 {meta['compare_pause']}。"
         "计算取 AG 活跃期中位数，其他卡等权平均。前两幅图纵轴范围不同。",
         color=_MUTED,
         fontsize=11,
@@ -169,7 +172,7 @@ def _positions(out, meta):
     axes = fig.subplots(1, 2)
     fig.subplots_adjust(left=0.081, right=0.978, wspace=0.19, bottom=0.215, top=0.70)
     base = meta.get("base_pause", 0)
-    fig.text(0.043, 0.887, f"Q RMSNorm   /   {_peers(meta)} 固定暂停 {base} cycles", fontsize=18, weight="bold")
+    fig.text(0.043, 0.887, f"Q RMSNorm   /   node0 上固定暂停 {base} cycles 的卡", fontsize=18, weight="bold")
     for pause, color in [(0, "#225791"), (meta["compare_pause"], "#CE5723")]:
         block = [r for r in rows if int(r.get("requested_pause", r["rank0_pause"])) == pause]
         for ax, field in zip(axes, ["kernel_us", "rx_gbps"], strict=True):
@@ -180,7 +183,7 @@ def _positions(out, meta):
                 marker="o" if pause == 0 else "s",
                 ms=5,
                 color=color,
-                label=f"AG 请求 {pause}，实际 {max(base, pause)}",
+                label=f"rank {meta.get('pause_rank', 0)} AG 请求 {pause}，实际 {max(base, pause)}",
             )
     for ax, title in zip(axes, ["同一位置的平均计算耗时 (µs)", "同一位置的 NVLink RX Requests (GB/s)"], strict=True):
         _style(ax)
@@ -198,11 +201,43 @@ def _positions(out, meta):
     fig.text(
         0.043,
         0.058,
-        f"横轴为 kernel 序号，每点统计 {len(meta['ranks']) - 1} 张卡 × {meta['groups']} 次回放，保留全部样本。RX 先取各 kernel 内完整采样区间的中位数，再取均值。",
+        f"横轴为 kernel 序号，每点统计 {len(_peer_ranks(meta))} 张卡 × {meta['groups']} 次回放，保留全部样本。RX 先取各 kernel 内完整采样区间的中位数，再取均值。",
         color=_MUTED,
         fontsize=10.5,
     )
     _save(fig, out, "q-positions")
+
+
+def _sync_only(out, meta, series):
+    """Show absolute measurements. There is no full-payload reference in this mode."""
+    fig = Figure(figsize=(13, 5.5))
+    axes = fig.subplots(1, 2)
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.71, bottom=0.15, wspace=0.23)
+    fig.text(
+        0.04, 0.9, f"AG   /   rank {meta['pause_rank']} 仅同步，其他卡正常发送   /   node0", fontsize=18, weight="bold"
+    )
+    for ax, metric, title in zip(
+        axes, ("mean_us", "ag_plan_us"), ("计算 kernel 均值 (µs)", "AG Plan 中位数 (µs)"), strict=True
+    ):
+        _style(ax)
+        ax.set_title(title, loc="left", weight="bold", pad=10)
+        ax.set_xlabel("全局 rank")
+        positions = range(len(meta["ranks"]))
+        ax.set_xticks(positions, meta["ranks"])
+        width = 0.8 / len(series)
+        for i, (name, rows) in enumerate(series.items()):
+            x = [j + (i - (len(series) - 1) / 2) * width for j in positions]
+            ax.bar(
+                x, [float(rows[0][f"r{rank}_{metric}"]) for rank in meta["ranks"]], width, label=name, color=_COLORS[i]
+            )
+    fig.legend(
+        *axes[0].get_legend_handles_labels(),
+        loc="upper left",
+        bbox_to_anchor=(0.035, 0.87),
+        ncol=len(series),
+        frameon=False,
+    )
+    _save(fig, out, "ag-sync-only")
 
 
 def plot(out: Path) -> None:
@@ -211,7 +246,7 @@ def plot(out: Path) -> None:
     rows = _read(out / "ag-sweep.csv")
     series = {_LABELS[v]: [r for r in rows if r["variant"] == v] for v in meta["reports"]}
     for name, block in series.items():
-        if [int(r.get("requested_pause", r["rank0_pause"])) for r in block] != meta["pauses"]:
+        if [int(r.get("requested_pause", r["rank0_pause"]) or 0) for r in block] != meta["pauses"]:
             raise ValueError(f"Invalid AG sweep for {name}")
     installed = {font.name for font in fontManager.ttflist}
     fonts = ["PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Hiragino Sans GB", "SimHei"]
@@ -227,6 +262,9 @@ def plot(out: Path) -> None:
             "svg.hashsalt": "ag-pause",
         }
     ):
+        if meta.get("sync_only"):
+            _sync_only(out, meta, series)
+            return
         _matrix(out, meta, series, filtered=True)
         _matrix(out, meta, series, filtered=False)
         _trends(out, meta, series)

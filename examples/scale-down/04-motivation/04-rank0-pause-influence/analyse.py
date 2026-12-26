@@ -90,6 +90,12 @@ def _validate(cfg: dict) -> None:
     base = cfg.get("base_pause", 0)
     if type(base) is not int or not 0 <= base <= 0xFFFFFFFF:
         raise ValueError("Invalid base pause")
+    pause_rank = cfg.get("pause_rank", 0)
+    if type(pause_rank) is not int or not 0 <= pause_rank < cfg["world"]:
+        raise ValueError("Invalid global pause rank")
+    sync_only = cfg.get("sync_only", False)
+    if type(sync_only) is not bool:
+        raise ValueError("Invalid sync_only flag")
     expected = [["solo", 0], ["placeholder", 0]]
     cycles = {}
     for direction in directions:
@@ -103,19 +109,36 @@ def _validate(cfg: dict) -> None:
             raise ValueError(f"Invalid {direction} schedule or missing base reference")
         cycles[direction] = values
         expected.extend([direction, p] for p in values)
-    # Historical runs have no CE case or base pause.
-    if "ce_granularity_bytes" in cfg or "base_pause" in cfg:
+    if sync_only or "ce_granularity_bytes" in cfg or "base_pause" in cfg:
         local_world = cfg.get("local_world")
+        if (
+            type(local_world) is not int
+            or local_world <= 0
+            or cfg["world"] % local_world
+            or (platform == "h800" and local_world != cfg["world"])
+        ):
+            raise ValueError("Invalid local world size")
+    # A sync-only run never performs the full-payload CE control.
+    if sync_only:
+        if (
+            "variant" not in cfg
+            or "pause_rank" not in cfg
+            or cfg.get("base_pause") != 0
+            or any(values != [0] for values in cycles.values())
+            or cfg.get("replay_sync") != "gloo_barrier"
+            or any(name in cfg for name in ("ce_granularity_bytes", "ce_backend", "ce_mc_self_import"))
+            or cfg["full_bytes"] <= 0
+            or cfg["full_bytes"] % (2 * cfg["world"])
+        ):
+            raise ValueError("Invalid sync-only run configuration")
+    # Historical runs have no CE case or base pause.
+    elif "ce_granularity_bytes" in cfg or "base_pause" in cfg:
         if (
             "base_pause" not in cfg
             or cfg.get("ce_granularity_bytes") != CE_GRANULARITY_BYTES
             or cfg.get("ce_backend") != "direct"
             or cfg.get("ce_mc_self_import") != 1
             or cfg["full_bytes"] // cfg["world"] < CE_GRANULARITY_BYTES
-            or type(local_world) is not int
-            or local_world <= 0
-            or cfg["world"] % local_world
-            or (platform == "h800" and local_world != cfg["world"])
         ):
             raise ValueError("Expected one direct 1 MiB CE AG control with rank 0 self-import")
         expected.append(["ce_ag", CE_GRANULARITY_BYTES])
@@ -132,9 +155,18 @@ def _validate(cfg: dict) -> None:
     if len(cfg["ranks"]) != cfg["world"] or len({r["uuid"] for r in cfg["ranks"]}) != cfg["world"]:
         raise ValueError("Missing or duplicate GPUs")
     for rank, row in enumerate(cfg["ranks"]):
+        if sync_only:
+            shard_bytes = cfg["full_bytes"] // cfg["world"]
+            counts = {mode: shard_bytes if mode == "ag" else shard_bytes // 2 for mode in directions}
+            if rank == pause_rank:
+                counts = dict.fromkeys(directions, 0)
+            if row.get("plan_nelts") != counts:
+                raise ValueError(f"Incorrect sync-only Plan lengths on rank {rank}")
+        elif "plan_nelts" in row:
+            raise ValueError("Unexpected sync-only Plan lengths in a pause sweep")
         for direction in ("ag", "rs"):
             values = cycles.get(direction, [])
-            local = [max(p, base) if rank == 0 else base for p in values]
+            local = [max(p, base) if rank == pause_rank else base for p in values]
             if row["rank"] != rank or row.get(f"{direction}_cycles", []) != local:
                 raise ValueError(f"Incorrect encoded {direction.upper()} pauses on rank {rank}")
         clocks = (row["sm_mhz_before"], row["sm_mhz_after"])
@@ -178,6 +210,10 @@ def _replays(db, cfg, device, *, rank=0, ce_payloads=None):
                 raise ValueError(f"NVTX variant disagrees with run.json: {label}")
         else:
             _, _, mode, pause, repeat = label.split("/")
+        if cfg.get("sync_only") and mode in ("ag", "rs"):
+            if pause != f"sync-only-r{cfg['pause_rank']}":
+                raise ValueError(f"NVTX sync-only rank disagrees with run.json: {label}")
+            pause = "0"
         if (pid, correlation) in launches:
             raise ValueError(f"Duplicate rank {rank} launch {label}")
         launches[pid, correlation] = mode, int(pause), int(repeat)
@@ -298,9 +334,14 @@ def _ag_volume(intervals, bg, cfg, rank, key):
     for _, counts in intervals(bg["start"], bg["end"]):
         tx_bytes += counts["tx_requests_gbps"]
         rx_bytes += counts["rx_requests_gbps"]
-    # One local shard issued by STMC and a complete multicast copy delivered here.
-    volume_ok = math.isclose(tx_bytes, cfg["full_bytes"] / cfg["world"], rel_tol=0.01) and math.isclose(
-        rx_bytes, cfg["full_bytes"], rel_tol=0.01
+    # One absent sender suppresses one shard on every receiver. Use the same
+    # 1% shard tolerance around zero TX to allow for barrier traffic.
+    shard = cfg["full_bytes"] // cfg["world"]
+    sync_only = cfg.get("sync_only", False)
+    expected_tx = 0 if sync_only and rank == cfg["pause_rank"] else shard
+    expected_rx = cfg["full_bytes"] - (shard if sync_only else 0)
+    volume_ok = math.isclose(tx_bytes, expected_tx, rel_tol=0, abs_tol=shard * 0.01) and math.isclose(
+        rx_bytes, expected_rx, rel_tol=0.01
     )
     if not volume_ok:
         _LOG.warning("AG counter volume mismatch on rank %d for %s: TX=%s RX=%s", rank, key, tx_bytes, rx_bytes)
@@ -329,16 +370,26 @@ def _kernel_metrics(intervals, mode, bg, op):
     return len(samples), reason, rates
 
 
-def _case_fields(cfg, mode, value):
+def _case_fields(cfg, mode, value, *, rank=None):
     """Keep requested SM cycles distinct from verified cycles and CE byte counts."""
     sm = mode in ("ag", "rs")
     base = cfg.get("base_pause", 0) if sm else 0
-    return dict(
-        requested_pause=value if sm else None,
-        rank0_pause=max(value, base) if sm else 0,
+    pause_rank = cfg.get("pause_rank", 0)
+    target = max(value, base) if sm else 0
+    sync_only = sm and cfg.get("sync_only", False)
+    fields = dict(
+        sync_only=sync_only,
+        requested_pause=value if sm and not sync_only else None,
+        pause_rank=pause_rank,
+        target_pause=target,
+        rank0_pause=target if pause_rank == 0 else base,
         other_pause=base,
         ce_granularity_bytes=value if mode == "ce_ag" else None,
     )
+    if rank is not None:
+        fields["local_pause"] = target if rank == pause_rank else base
+        fields["local_sync_only"] = sync_only and rank == pause_rank
+    return fields
 
 
 def _case_rows(rows, mode, value):
@@ -440,15 +491,13 @@ def _rank_replays(db, cfg, rank, reference, ce_payloads):
         tx_bytes = rx_bytes = volume_ok = None
         if mode == "ag":
             tx_bytes, rx_bytes, volume_ok = _ag_volume(intervals, bg, cfg, rank, key)
-        fields = _case_fields(cfg, mode, pause)
         yield dict(
             variant=cfg["variant"],
             mode=mode,
-            **fields,
+            **_case_fields(cfg, mode, pause, rank=rank),
             repeat=repeat,
             rank=rank,
             uuid=cfg["ranks"][rank]["uuid"],
-            local_pause=fields["rank0_pause" if rank == 0 else "other_pause"],
             kernel_mean_us=mean(op["end"] - op["start"] for op in ops) / 1000,
             samples=len(samples),
             sampled_us=duration / 1000,
@@ -472,6 +521,11 @@ def _all_ranks(db, cfg, ce_payloads):
     for mode, pause in cfg["cases"]:
         group = _case_rows(rows, mode, pause)
         valid = all(row["ag_volume_ok"] is not False for row in group)
+        subsets = {
+            "rank0": [row for row in group if row["rank"] == 0],
+            "target": [row for row in group if row["rank"] == row["pause_rank"]],
+            "peers": [row for row in group if row["rank"] != row["pause_rank"]],
+        }
         stats = {}
         for field in (
             "kernel_mean_us",
@@ -480,11 +534,9 @@ def _all_ranks(db, cfg, ce_payloads):
             "tx_responses_gbps",
             "rx_responses_gbps",
         ):
-            for label, is_root in (("rank0", True), ("peers", False)):
+            for label, subset in subsets.items():
                 stats[f"{label}_{field}"] = (
-                    mean(row[field] for row in group if (row["rank"] == 0) == is_root)
-                    if valid or field == "kernel_mean_us"
-                    else None
+                    mean(row[field] for row in subset) if valid or field == "kernel_mean_us" else None
                 )
         summary.append(
             dict(
@@ -517,8 +569,13 @@ def _analyse(database: Path, out: Path, *, report: Path | None = None, nsys_bin:
             writer.writerows(records)
     for row in summary:
         setting = ""
-        if row["requested_pause"] is not None:
-            setting = f"requested={row['requested_pause']} rank0={row['rank0_pause']} peers={row['other_pause']}"
+        if row["sync_only"]:
+            setting = f"sync-only rank={row['pause_rank']}"
+        elif row["requested_pause"] is not None:
+            setting = (
+                f"requested={row['requested_pause']} rank{row['pause_rank']}={row['target_pause']} "
+                f"peers={row['other_pause']}"
+            )
         elif row["mode"] == "ce_ag":
             setting = f"chunk_bytes={row['ce_granularity_bytes']}"
         _LOG.info(

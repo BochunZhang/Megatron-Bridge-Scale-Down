@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare rank 0 AG requests against the common pause on each GPU traced on node0."""
+"""Compare a single rank's AG pause sweep on each GPU traced on node0."""
 
 from __future__ import annotations
 
@@ -54,14 +54,18 @@ def _inspect(db, cfg, rank):
     for (mode, pause, repeat), ops, bg in trace._replays(db, cfg, device, rank=rank):
         if mode not in ("ag", "solo", "placeholder"):
             continue
-        fields = trace._case_fields(cfg, mode, pause)
+        fields = trace._case_fields(cfg, mode, pause, rank=rank)
         key = dict(
             variant=cfg.get("variant", "gemm"),
             mode=mode,
-            requested_pause=pause,
+            requested_pause=None if fields["sync_only"] else pause,
+            sync_only=fields["sync_only"],
+            local_sync_only=fields["local_sync_only"],
+            pause_rank=fields["pause_rank"],
+            target_pause=fields["target_pause"],
             rank0_pause=fields["rank0_pause"],
             rank=rank,
-            local_pause=fields["rank0_pause" if rank == 0 else "other_pause"],
+            local_pause=fields["local_pause"],
             repeat=repeat,
         )
         plan = rx = tx = volume_ok = None
@@ -123,7 +127,11 @@ def _summarize(key, kernels, groups):
     return dict(
         variant=variant,
         mode=mode,
-        requested_pause=pause,
+        requested_pause=groups[0]["requested_pause"],
+        sync_only=groups[0]["sync_only"],
+        local_sync_only=groups[0]["local_sync_only"],
+        pause_rank=groups[0]["pause_rank"],
+        target_pause=groups[0]["target_pause"],
         rank0_pause=groups[0]["rank0_pause"],
         rank=rank,
         local_pause=groups[0]["local_pause"],
@@ -150,6 +158,7 @@ def _change(value, baseline):
 
 def _tables(out, meta, replays, kernels):
     stats = {k: _summarize(k, rows, replays[k]) for k, rows in kernels.items()}
+    peer_ranks = [r for r in meta["ranks"] if r != meta["pause_rank"]]
     wide = []
     for (variant, mode, pause, rank), row in stats.items():
         row.update(
@@ -159,7 +168,7 @@ def _tables(out, meta, replays, kernels):
             kept_median_delta_pct=None,
             ag_plan_delta_pct=None,
         )
-        if mode != "ag":
+        if mode != "ag" or meta["sync_only"]:
             continue
         base = stats[variant, mode, 0, rank]
         row["mean_delta_us"] = row["mean_us"] - base["mean_us"]
@@ -170,7 +179,10 @@ def _tables(out, meta, replays, kernels):
             by_rank = {r: stats[variant, "ag", pause, r] for r in meta["ranks"]}
             row = dict(
                 variant=variant,
-                requested_pause=pause,
+                requested_pause=None if meta["sync_only"] else pause,
+                sync_only=meta["sync_only"],
+                pause_rank=meta["pause_rank"],
+                target_pause=by_rank[0]["target_pause"],
                 rank0_pause=by_rank[0]["rank0_pause"],
                 other_pause=meta["base_pause"],
             )
@@ -180,17 +192,19 @@ def _tables(out, meta, replays, kernels):
                     row[f"r{r}_{field}"] = item[field]
                     row[f"r{r}_{metric}_delta_pct"] = item[metric + "_delta_pct"]
                 # Compare means of per-rank times, not a pool biased by different kept counts.
-                peers = mean(by_rank[r][field] for r in by_rank if r)
-                base = mean(stats[variant, "ag", 0, r][field] for r in by_rank if r)
+                peers = mean(by_rank[r][field] for r in peer_ranks)
+                base = mean(stats[variant, "ag", 0, r][field] for r in peer_ranks)
                 row["peers_" + field] = peers
-                row["peers_" + metric + "_delta_pct"] = _change(peers, base)
-            row.update(r0_ag_plan_us=by_rank[0]["ag_plan_us"], r0_ag_plan_delta_pct=by_rank[0]["ag_plan_delta_pct"])
+                row["peers_" + metric + "_delta_pct"] = None if meta["sync_only"] else _change(peers, base)
+            for r, item in by_rank.items():
+                row[f"r{r}_ag_plan_us"] = item["ag_plan_us"]
+                row[f"r{r}_ag_plan_delta_pct"] = item["ag_plan_delta_pct"]
             wide.append(row)
     _save(out / "ag-sweep.csv", wide)
     _save(out / "rank-summary.csv", [stats[k] for k in sorted(stats)])
     _save(out / "replays.csv", [r for k in sorted(replays) for r in replays[k]])
     _save(out / "kernels.csv", [r for k in sorted(kernels) for r in kernels[k]])
-    if "rmsnorm" in meta["reports"]:
+    if "rmsnorm" in meta["reports"] and not meta["sync_only"]:
         _positions(out, meta["compare_pause"])
 
 
@@ -203,7 +217,7 @@ def _positions(out, compare_pause):
             if (
                 row["variant"] == "rmsnorm"
                 and row["mode"] == "ag"
-                and row["rank"] != "0"
+                and row["rank"] != row["pause_rank"]
                 and pause in (0, compare_pause)
             ):
                 samples[pause, int(row["index"])].append(row)
@@ -212,6 +226,8 @@ def _positions(out, compare_pause):
         data.append(
             dict(
                 requested_pause=pause,
+                pause_rank=int(group[0]["pause_rank"]),
+                target_pause=int(group[0]["target_pause"]),
                 rank0_pause=int(group[0]["rank0_pause"]),
                 index=index,
                 count=len(group),
@@ -228,17 +244,24 @@ def _positions(out, compare_pause):
 
 def _batch(cfg, ranks, compare_pause):
     pauses = sorted(p for mode, p in cfg["cases"] if mode == "ag")
-    if len(pauses) < 2:
-        raise ValueError("Expected a base reference and at least one nonzero AG request")
-    if compare_pause is None:
-        compare_pause = 4096 if 4096 in pauses and cfg.get("base_pause", 0) < 4096 else pauses[-1]
-    if compare_pause not in pauses[1:]:
-        raise ValueError(f"Choose --compare-pause from {pauses[1:]}")
+    sync_only = cfg.get("sync_only", False)
+    if sync_only:
+        if pauses != [0] or compare_pause is not None:
+            raise ValueError("Sync-only comparison needs AG and does not accept --compare-pause")
+    else:
+        if len(pauses) < 2:
+            raise ValueError("Expected a base reference and at least one nonzero AG request")
+        if compare_pause is None:
+            compare_pause = 4096 if 4096 in pauses and cfg.get("base_pause", 0) < 4096 else pauses[-1]
+        if compare_pause not in pauses[1:]:
+            raise ValueError(f"Choose --compare-pause from {pauses[1:]}")
     return dict(
         platform=cfg.get("platform", "gb200"),
         world=cfg["world"],
         ranks=ranks,
         pauses=pauses,
+        sync_only=sync_only,
+        pause_rank=cfg.get("pause_rank", 0),
         base_pause=cfg.get("base_pause", 0),
         compare_pause=compare_pause,
         ag_ctas=cfg["ag_ctas"],
@@ -277,7 +300,7 @@ def _analyse(reports, out, *, nsys_bin, compare_pause):
             )
             for rank in ranks:
                 for replay, rows in _inspect(db, cfg, rank):
-                    key = (variant, replay["mode"], replay["requested_pause"], rank)
+                    key = (variant, replay["mode"], replay["requested_pause"] or 0, rank)
                     replays[key].append(replay)
                     kernels[key].extend(rows)
     if not batch:
@@ -317,7 +340,7 @@ def main() -> None:
                 stale = [
                     path.name
                     for path in out.iterdir()
-                    if path.name.startswith(("ag-by-rank", "ag-trends", "q-positions"))
+                    if path.name.startswith(("ag-by-rank", "ag-trends", "q-positions", "ag-sync-only"))
                     and path.suffix in (".png", ".svg", ".csv")
                     and not (stage / path.name).exists()
                 ]

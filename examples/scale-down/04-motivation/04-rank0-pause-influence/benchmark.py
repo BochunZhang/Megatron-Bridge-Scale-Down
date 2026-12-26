@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Measure BF16 compute with SM pause sweeps and one separate 1 MiB CE AllGather control."""
+"""Measure BF16 compute with single-rank SM pause sweeps or a synchronization-only rank."""
 
 from __future__ import annotations
 
@@ -16,10 +16,11 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
-from rank0_workloads import CE_GRANULARITY_BYTES, NCCL_DIR, SHAPES, SM_COUNTS, gemm_margin
+from rank0_workloads import CE_GRANULARITY_BYTES, NCCL_DIR, SHAPES, SM_COUNTS, gemm_margin, report_name
 
 
 _LOG = logging.getLogger(__name__)
+_V5_NELTS = slice(24, 32)
 
 
 def _check_environment(variant: str, margin: int) -> None:
@@ -62,7 +63,13 @@ def _workload(variant, count, device, *, rmsnorm_margin):
 
 
 def _schedule(
-    ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None, base_pause: int = 0
+    ag_pauses: str | None,
+    *,
+    rank: int,
+    rs_pauses: str | None = None,
+    base_pause: int = 0,
+    pause_rank: int = 0,
+    sync_only: bool = False,
 ) -> list[tuple[str, int, int]]:
     # Keep requested points distinct even when several clamp to the same local pause.
     if not 0 <= base_pause <= 0xFFFFFFFF:
@@ -74,13 +81,27 @@ def _schedule(
         if pauses is None:
             continue
         cycles = [int(p) for p in pauses.split(",")]
+        if sync_only and (base_pause or cycles != [0]):
+            raise ValueError("Sync-only requires zero pause on all ranks")
         if len(set(cycles)) != len(cycles) or not all(0 <= p <= 0xFFFFFFFF for p in cycles):
             raise ValueError(f"Expected unique uint32 {mode} pauses")
         if 0 not in cycles:
             cycles.insert(0, 0)
-        cases.extend((mode, p, max(p, base_pause) if rank == 0 else base_pause) for p in cycles)
-    cases.append(("ce_ag", CE_GRANULARITY_BYTES, 0))
+        cases.extend((mode, p, max(p, base_pause) if rank == pause_rank else base_pause) for p in cycles)
+    if not sync_only:
+        cases.append(("ce_ag", CE_GRANULARITY_BYTES, 0))
     return cases
+
+
+def _nvtx_group(cfg: dict, mode: str, sweep: int) -> str:
+    """Label a group of replays without changing the per-replay correlation keys."""
+    if mode not in ("ag", "rs"):
+        return f"{mode}-{sweep}-bytes" if mode == "ce_ag" else mode
+    base = cfg["base_pause"]
+    rank = cfg["pause_rank"]
+    if cfg["sync_only"]:
+        return f"rank{rank}-sync-only / base-pause-{base} / {mode}"
+    return f"rank{rank}-pause-{max(sweep, base)} / base-pause-{base} / {mode} / requested-{sweep}"
 
 
 def _clock(uuid: str, *, platform: str) -> int:
@@ -105,6 +126,31 @@ def _check_plan(data: bytes, *, expected: int, mode: str = "ag") -> int:
     if (cycles, qos) != (expected, 0):
         raise RuntimeError(f"Expected {expected} cycles and QoS off, got {cycles} cycles and QoS={qos}")
     return cycles
+
+
+def _sync_plan(data: bytes, *, mode: str, shard_bytes: int, skip_payload: bool) -> bytes:
+    """Keep the V5 task and its two LSA barriers, changing only the selected rank's work length."""
+    _check_plan(data, expected=0, mode=mode)
+    # V5 MultimemPlanEntry.task.work starts at byte 16. After redOpArg, nElts
+    # counts bytes for STMC and BF16 elements for LDMC. Both loops accept zero.
+    count = shard_bytes if mode == "ag" else shard_bytes // 2
+    if count <= 0 or struct.unpack("<Q", data[_V5_NELTS])[0] != count:
+        raise RuntimeError(f"Unexpected V5 {mode} work length, expected {count}")
+    if not skip_payload:
+        return data
+    plan = bytearray(data)
+    plan[_V5_NELTS] = bytes(8)
+    return bytes(plan)
+
+
+def _expected_output(mode: str, *, index: int, world: int, sync_rank: int | None) -> int:
+    """Return the expected AG shard or RS destination, including untouched sentinel regions."""
+    if index == sync_rank:
+        return -1
+    if mode == "ag":
+        return index + 1
+    # A peer's LDMC still includes every input, including the sync-only rank's.
+    return world * (1 + index % 2) + world // 2
 
 
 def _nccl(platform: str) -> ctypes.CDLL:
@@ -160,6 +206,8 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     dist.init_process_group("gloo")
     cleanup.callback(dist.destroy_process_group)
     rank, world = dist.get_rank(), dist.get_world_size()
+    if not 0 <= args.pause_rank < world:
+        raise ValueError(f"Expected --pause-rank in [0, {world - 1}]")
     props = torch.cuda.get_device_properties(device)
     if args.platform.upper() not in props.name or props.multi_processor_count != SM_COUNTS[args.platform]:
         raise RuntimeError(f"Unexpected GPU for {args.platform}: {props}")
@@ -167,10 +215,19 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         raise RuntimeError(f"Expected 4 or 8 SM90 GPUs, got {world} × {props}")
     uuid = str(props.uuid).removeprefix("GPU-")
     lib = _nccl(args.platform)
-    _bind_ce(lib)
+    if not args.sync_only:
+        _bind_ce(lib)
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
-    schedule = _schedule(args.ag_pause, rank=rank, rs_pauses=args.rs_pause, base_pause=args.base_pause)
-    if args.size_mib < world:
+    schedule = _schedule(
+        args.ag_pause,
+        rank=rank,
+        rs_pauses=args.rs_pause,
+        base_pause=args.base_pause,
+        pause_rank=args.pause_rank,
+        sync_only=args.sync_only,
+    )
+    sync_rank = args.pause_rank if args.sync_only else None
+    if not args.sync_only and args.size_mib < world:
         raise ValueError("CE AG requires at least 1 MiB per rank")
     experiment = "rank0-" + "-".join(widths) + "-" + args.variant
     cfg = dict(
@@ -187,9 +244,9 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         shape=SHAPES[args.variant],
         full_bytes=args.size_mib << 20,
         base_pause=args.base_pause,
-        ce_granularity_bytes=CE_GRANULARITY_BYTES,
-        ce_backend="direct",
-        ce_mc_self_import=int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
+        pause_rank=args.pause_rank,
+        sync_only=args.sync_only,
+        replay_sync="gloo_barrier" if args.sync_only else "nccl_all_reduce",
         cases=[(mode, p) for mode, p, _ in schedule],
         groups=args.groups,
         kernels=args.kernels,
@@ -212,6 +269,13 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         nccl=torch.cuda.nccl.version(),
         plan_entry_bytes=entry_bytes,
     )
+    if not args.sync_only:
+        cfg.update(
+            ce_granularity_bytes=CE_GRANULARITY_BYTES,
+            ce_backend="direct",
+            ce_mc_self_import=int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
+        )
+    cfg["nsys_report"] = report_name(cfg)
     configs = [None] * world
     dist.all_gather_object(configs, cfg)
     if any(c != cfg for c in configs) or tuple(cfg["nccl"][:3]) != (2, 32, 3):
@@ -230,9 +294,10 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     elements = cfg["full_bytes"] // 2
     with torch.cuda.use_mem_pool(pool):
         # The independent CE control also needs AG buffers in an RS-only SM sweep.
-        full = torch.empty(elements, dtype=torch.bfloat16, device=device)
-        shard = torch.full((elements // world,), rank + 1, dtype=full.dtype, device=device)
-        tasks["ag"] = MultimemTask(shard, full, None, "ag")
+        if "ag" in widths or not args.sync_only:
+            full = torch.empty(elements, dtype=torch.bfloat16, device=device)
+            shard = torch.full((elements // world,), rank + 1, dtype=full.dtype, device=device)
+            tasks["ag"] = MultimemTask(shard, full, None, "ag")
         if "rs" in widths:
             source = torch.empty(elements, dtype=torch.bfloat16, device=device)
             reduced = torch.empty(elements // world, dtype=source.dtype, device=device)
@@ -249,7 +314,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     if FullCudaGraphWrapper.active_plan_storage is not None:
         raise RuntimeError("Cannot nest the benchmark in a training capture")
     compute, background = torch.cuda.Stream(), torch.cuda.Stream(priority=-1)
-    token = torch.zeros(1, device=device)
+    token = None if args.sync_only else torch.zeros(1, device=device)
     torch.manual_seed(2026 + rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     with torch.cuda.stream(compute):
@@ -263,14 +328,16 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
             torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.02)
         if direction in ("ag", "ce_ag"):
             for peer, chunk in enumerate(tasks["ag"].recv.chunk(world)):
-                if not chunk.eq(peer + 1).all().item():
+                value = _expected_output("ag", index=peer, world=world, sync_rank=sync_rank)
+                if not chunk.eq(value).all().item():
                     raise RuntimeError(f"Incorrect AG shard {peer}")
         elif direction == "rs":
-            expected_sum = world * (1 + rank % 2) + world // 2
+            expected_sum = _expected_output("rs", index=rank, world=world, sync_rank=sync_rank)
             if not tasks["rs"].recv.eq(expected_sum).all().item():
                 raise RuntimeError(f"Incorrect RS sum on rank {rank}")
 
-    edges = _init_ce(lib, comm, tasks["ag"], background, granularity=CE_GRANULARITY_BYTES)
+    edges = None if args.sync_only else _init_ce(lib, comm, tasks["ag"], background, granularity=CE_GRANULARITY_BYTES)
+    plan_nelts = {}
 
     def capture(mode, local, steps):
         if mode == "ce_ag":
@@ -315,8 +382,20 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
             elif mode in tasks:
                 batch.wait(1, compute)
         if mode in tasks:
-            encoded[mode].append(_check_plan(bytes(host.tolist()), expected=local, mode=mode))
+            data = bytes(host.tolist())
+            if args.sync_only:
+                data = _sync_plan(
+                    data, mode=mode, shard_bytes=cfg["full_bytes"] // world, skip_payload=rank == sync_rank
+                )
+                if rank == sync_rank:
+                    host[_V5_NELTS].zero_()
+            encoded[mode].append(_check_plan(data, expected=local, mode=mode))
             plan.copy_(host)
+            if args.sync_only:
+                actual = bytes(plan.tolist())
+                if actual != data:
+                    raise RuntimeError(f"Incorrect device Plan for {mode} on rank {rank}")
+                plan_nelts[mode] = struct.unpack("<Q", actual[_V5_NELTS])[0]
         return graph, plan
 
     graphs, encoded = {}, {mode: [] for mode in widths}
@@ -338,16 +417,26 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         torch.cuda.synchronize()
         validate(mode)
 
+    if args.sync_only:
+        # Require the measured replays to populate every real shard again.
+        for task in tasks.values():
+            task.recv.fill_(-1)
+        torch.cuda.synchronize()
     before = _clock(uuid, platform=args.platform)
     dist.barrier()
     torch.cuda.profiler.start()
     dist.barrier()
     for (mode, sweep), (graph, _, _) in graphs.items():
-        for repeat in range(args.groups):
-            dist.all_reduce(token, group=group)
-            with torch.cuda.nvtx.range(f"rank0_comm/{rank}/{args.variant}/{mode}/{sweep}/{repeat}"):
-                graph.replay()
-                torch.cuda.synchronize()
+        point = f"sync-only-r{sync_rank}" if args.sync_only and mode in tasks else str(sweep)
+        with torch.cuda.nvtx.range(_nvtx_group(cfg, mode, sweep)):
+            for repeat in range(args.groups):
+                if args.sync_only:
+                    dist.barrier()
+                else:
+                    dist.all_reduce(token, group=group)
+                with torch.cuda.nvtx.range(f"rank0_comm/{rank}/{args.variant}/{mode}/{point}/{repeat}"):
+                    graph.replay()
+                    torch.cuda.synchronize()
     dist.barrier()
     torch.cuda.profiler.stop()
     after = _clock(uuid, platform=args.platform)
@@ -361,6 +450,8 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         sm_mhz_before=before,
         sm_mhz_after=after,
     )
+    if args.sync_only:
+        evidence["plan_nelts"] = plan_nelts
     ranks = [None] * world
     dist.all_gather_object(ranks, evidence)
     if rank == 0:
@@ -377,6 +468,8 @@ def main() -> None:
     parser.add_argument("--variant", choices=SHAPES, required=True)
     parser.add_argument("--all-rank-metrics", action="store_true")
     parser.add_argument("--base-pause", type=int, default=0)
+    parser.add_argument("--pause-rank", type=int, default=0, help="Global rank for the AG/RS pause sweep")
+    parser.add_argument("--sync-only", action="store_true", help="Only synchronize on the selected rank in SM AG/RS")
     for option in ("size-mib", "groups", "kernels", "warmup", "metric"):
         parser.add_argument(f"--{option}", required=True, type=int)
     for mode in ("ag", "rs"):

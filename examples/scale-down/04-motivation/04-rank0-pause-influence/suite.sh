@@ -26,6 +26,8 @@ if [[ $platform == h800 ]]; then
 fi
 dry=false
 base_pause=0
+pause_rank=0
+sync_only=false
 all_rank_metrics=false
 # benchmark_sync.sh includes this field in the cross-node launch plan.
 report_only=true
@@ -43,14 +45,17 @@ esac
 while (( $# )); do
     case $1 in
         --help|-h)
-            echo "$model_name rank 0 AG / RS + $variant --gpu $gpu_help [--nnode N] [--op both|ag|rs]"
+            echo "$model_name AG / RS + $variant --gpu $gpu_help [--nnode N] [--op both|ag|rs]"
             echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
-            echo "  [--base-pause 0] SM cycles on peers and minimum on rank 0. One separate 1 MiB CE AG control."
+            echo "  [--pause-rank 0] Global rank to sweep. All other ranks use --base-pause (default 0)."
+            echo "  [--sync-only] Selected rank joins SM barriers without issuing payload. No pause sweep or CE."
+            echo "  [--base-pause 0] Minimum SM cycles on the selected rank. Separate 1 MiB CE AG control."
             echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
             echo "  [--results-root DIR] [--dry-run] [--all-rank-metrics (H800 only)]"
             echo "  Capture only. Download the node0 report and run.json for local analysis."
             exit ;;
         --dry-run) dry=true; shift; continue ;;
+        --sync-only) sync_only=true; shift; continue ;;
         --all-rank-metrics) all_rank_metrics=true; shift; continue ;;
         --report-only) shift; continue ;;  # Compatibility with earlier launch commands.
     esac
@@ -60,6 +65,7 @@ while (( $# )); do
         --nnode|--nnodes) nodes=$2 ;;
         --op) op=$2 ;;
         --pause) pause=$2 ;;
+        --pause-rank) pause_rank=$2 ;;
         --base-pause) base_pause=$2 ;;
         --ag-pause) ag=$2 ;;
         --rs-pause) rs=$2 ;;
@@ -104,11 +110,19 @@ normalize_pauses() {
     echo "$values"
 }
 [[ $op == ag || $op == rs || $op == both ]] || fail "Expected --op ag|rs|both"
+[[ $pause_rank =~ ^(0|[1-9][0-9]?)$ ]] && (( pause_rank < gpu )) ||
+    fail "Expected --pause-rank to be a global rank in [0, $((gpu - 1))]"
 [[ $base_pause =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( base_pause <= 4294967295 )) ||
     fail "Expected --base-pause in [0, 4294967295]"
 [[ -z $pause || -z $ag$rs ]] || fail "Choose --pause or per-direction lists"
 [[ $op != ag || -z $rs$rs_cta ]] || fail "RS options require RS"
 [[ $op != rs || -z $ag$ag_cta ]] || fail "AG options require AG"
+if $sync_only; then
+    [[ $base_pause == 0 && ${pause:-0} == 0 && ${ag:-0} == 0 && ${rs:-0} == 0 ]] ||
+        fail "--sync-only requires zero pause on all ranks"
+    ag_default=0
+    rs_default=0
+fi
 ag_cta=${ag_cta:-$cta}
 rs_cta=${rs_cta:-$cta}
 for width in "$cta" "$ag_cta" "$rs_cta"; do
@@ -120,7 +134,7 @@ for value in "$nodes" "$groups" "$kernels" "$warmup" "$size" "$freq"; do
     [[ $value =~ ^[1-9][0-9]{0,8}$ ]] || fail "Expected a positive integer, got $value"
 done
 (( gpu % nodes == 0 && size < 65536 && freq >= 10000 && freq <= 200000 )) || fail "Invalid nodes, size or frequency"
-(( size >= gpu )) || fail "CE AG requires at least 1 MiB per rank"
+if ! $sync_only; then (( size >= gpu )) || fail "CE AG requires at least 1 MiB per rank"; fi
 if $all_rank_metrics && (( kernels < 2 )); then fail "--all-rank-metrics needs at least two kernels"; fi
 per_node=$((gpu / nodes))
 export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
@@ -157,8 +171,11 @@ case $op in
 esac
 export NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0
 variant_dir="$results/$platform/rank0_pause_influence_on_$variant"
-out="$variant_dir/dp$gpu-$cta_tag-base-pause-$base_pause-$RUN_TIME/node$NODE_RANK"
-report="$out/$platform-rank0-$directions-$variant"
+rank_tag=
+if (( pause_rank != 0 )); then rank_tag="-pause-rank-$pause_rank"; fi
+if $sync_only; then rank_tag+="-sync-only"; fi
+out="$variant_dir/dp$gpu-$cta_tag-base-pause-$base_pause$rank_tag-$RUN_TIME/node$NODE_RANK"
+report="$out/$platform-rank0-pause-$directions-$variant-base-pause-$base_pause$rank_tag"
 nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
 if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
 command=()
@@ -176,7 +193,8 @@ if (( NODE_RANK == 0 )); then
         --gpu-metrics-devices="$devices" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq"
         --output="$report" --export=none --stats=false)
 fi
-options=(--base-pause "$base_pause")
+options=(--base-pause "$base_pause" --pause-rank "$pause_rank")
+if $sync_only; then options+=(--sync-only); fi
 if $all_rank_metrics; then options+=(--all-rank-metrics); fi
 if [[ -n $ag ]]; then options+=(--ag-pause "$ag" --ag-cta "$ag_cta"); fi
 if [[ -n $rs ]]; then options+=(--rs-pause "$rs" --rs-cta "$rs_cta"); fi
@@ -187,7 +205,12 @@ command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --n
 echo "$model_name DP=$gpu, $nodes nodes, $clock_policy, BF16 $shape, CUDA Graph, communication first"
 echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin (forward only)"
 echo "NCCL=$FSDP3_PERSISTENT_NCCL_LIB, rs_pause_position=$rs_pause_position"
-echo "Solo and 1 CTA placeholder, followed by separate SM sweeps. Global ranks 1..$((gpu - 1)) cycles=$base_pause"
+echo "Selected global rank $pause_rank (node $((pause_rank / per_node)), local rank $((pause_rank % per_node)))"
+if (( pause_rank == 0 )); then
+    echo "Global ranks 1..$((gpu - 1)) cycles=$base_pause"
+else
+    echo "All ranks except global rank $pause_rank cycles=$base_pause"
+fi
 show_sweep() {
     local label=$1 requested=$2 value effective=
     local -a cycles
@@ -195,11 +218,16 @@ show_sweep() {
     for value in "${cycles[@]}"; do
         effective+=${effective:+,}$((value > base_pause ? value : base_pause))
     done
-    echo "$label rank 0 cycles=$effective (requested=$requested)"
+    echo "$label rank $pause_rank cycles=$effective (requested=$requested)"
 }
 if [[ -n $ag ]]; then show_sweep "STMC AG ($ag_cta CTA)" "$ag"; fi
 if [[ -n $rs ]]; then show_sweep "LDMC RS ($rs_cta CTA)" "$rs"; fi
-echo "Separate CE AG control: direct multicast, 0 CTA, 1 MiB chunks, no SM pause"
+if $sync_only; then
+    echo "Sync-only: global rank $pause_rank keeps both SM barriers, issues zero payload. No CE AG control."
+    if [[ -n $rs ]]; then echo "RS peers still read all ranks' inputs through LDMC."; fi
+else
+    echo "Separate CE AG control: direct multicast, 0 CTA, 1 MiB chunks, no SM pause"
+fi
 echo "Results: $out"
 if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
 
@@ -213,8 +241,9 @@ launch() {
         if [[ $platform == gb200 ]]; then nvidia-smi -i "$ids" --reset-gpu-clocks; fi
     }
     trap finish_launch EXIT
-    # Peers must rendezvous even when they disagree about the base pause in the output path.
-    prepare_launch_sync "base_pause=$base_pause ce_ag=1048576" "$variant_dir/.sync/dp$gpu-$cta_tag-$RUN_TIME"
+    # Use the same rendezvous path even if the nodes disagree on the pause settings.
+    prepare_launch_sync "base_pause=$base_pause pause_rank=$pause_rank sync_only=$sync_only" \
+        "$variant_dir/.sync/dp$gpu-$cta_tag-$RUN_TIME"
     stage=preflight
     if ! LC_ALL=C grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs-v5-after-stg+cuda' "$FSDP3_PERSISTENT_NCCL_LIB"; then
         fail "Missing or incorrect persistent NCCL 2.32.3 V5 after-stg at $FSDP3_PERSISTENT_NCCL_LIB"
@@ -289,9 +318,11 @@ sys.stdout.write(",".join("GPU-" + uid for uid in ids))
     release_clocks
     locked=false
     if (( NODE_RANK == 0 )); then
-        stage=ce-self-import
-        grep -hE 'CE multicast rank 0 self-imported (FABRIC|POSIX_FD) handle' "$out"/nccl-*.log ||
-            fail "Missing rank 0 multicast self-import evidence"
+        if ! $sync_only; then
+            stage=ce-self-import
+            grep -hE 'CE multicast rank 0 self-imported (FABRIC|POSIX_FD) handle' "$out"/nccl-*.log ||
+                fail "Missing rank 0 multicast self-import evidence"
+        fi
         stage=nsys-report
         [[ -s $report.nsys-rep && -s $out/run.json ]] || fail "Missing Nsys report or run.json"
         echo "Captured $report.nsys-rep and $out/run.json for local analysis"
