@@ -18,7 +18,7 @@ from collections import defaultdict
 from contextlib import closing
 from itertools import pairwise
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
@@ -35,7 +35,7 @@ _LAUNCHES = """
     FROM NVTX_EVENTS v LEFT JOIN StringIds t ON v.textId=t.id
     JOIN CUPTI_ACTIVITY_KIND_RUNTIME r ON r.globalTid=v.globalTid AND r.start BETWEEN v.start AND v.end
     JOIN StringIds s ON s.id=r.nameId
-    WHERE (COALESCE(v.text,t.value) GLOB 'rank0_comm/0/*' OR COALESCE(v.text,t.value) GLOB 'rank0_ag/0/*')
+    WHERE (COALESCE(v.text,t.value) GLOB ? OR COALESCE(v.text,t.value) GLOB ?)
       AND s.value LIKE 'cudaGraphLaunch%'
 """
 _NODES = """
@@ -122,10 +122,10 @@ def _validate(cfg: dict) -> None:
             raise ValueError(f"Unexpected SM clock on rank {rank}")
 
 
-def _replays(db, cfg, device):
+def _replays(db, cfg, device, *, rank=0):
     expected = {(m, p, r) for m, p in cfg["cases"] for r in range(cfg["groups"])}
     launches = {}
-    for label, pid, correlation in db.execute(_LAUNCHES):
+    for label, pid, correlation in db.execute(_LAUNCHES, (f"rank0_comm/{rank}/*", f"rank0_ag/{rank}/*")):
         if "variant" in cfg:
             _, _, variant, mode, pause, repeat = label.split("/")
             if variant != cfg["variant"]:
@@ -133,16 +133,16 @@ def _replays(db, cfg, device):
         else:
             _, _, mode, pause, repeat = label.split("/")
         if (pid, correlation) in launches:
-            raise ValueError(f"Duplicate rank 0 launch {label}")
+            raise ValueError(f"Duplicate rank {rank} launch {label}")
         launches[pid, correlation] = mode, int(pause), int(repeat)
     if len(launches) != len(expected) or set(launches.values()) != expected:
-        raise ValueError("Missing or duplicate rank 0 graph launches")
+        raise ValueError(f"Missing or duplicate rank {rank} graph launches")
     nodes = defaultdict(list)
     for row in db.execute(_NODES):
         key = launches.get((row["pid"], row["correlationId"]))
         if key is not None:
             if row["deviceId"] != device or row["start"] >= row["end"]:
-                raise ValueError(f"Wrong rank 0 GPU or invalid kernel interval for {key}")
+                raise ValueError(f"Wrong rank {rank} GPU or invalid kernel interval for {key}")
             nodes[key].append(row)
     geometry = None
     for key in sorted(expected):
@@ -194,7 +194,7 @@ def _counters(db, gpu):
         if (type_id, metric) in names:
             field, scale = names[type_id, metric]
             if field in values[stamp] or value is None or not math.isfinite(value) or value < 0:
-                raise ValueError(f"Invalid rank 0 counter at {stamp}")
+                raise ValueError(f"Invalid GPU {gpu} counter at {stamp}")
             values[stamp][field] = value * scale
     return sorted(values), values
 
@@ -209,16 +209,20 @@ def _rates(shape, us):
     )
 
 
-def _kernels(db, cfg):
-    uuid = cfg["ranks"][0]["uuid"].lower()
+def _device(db, cfg, rank):
+    uuid = cfg["ranks"][rank]["uuid"].lower()
     devices = [
         (device, gpu)
         for uid, device, gpu in db.execute("SELECT uuid,id,pwGpuId FROM TARGET_INFO_GPU")
         if uid.lower().removeprefix("gpu-") == uuid
     ]
     if len(devices) != 1:
-        raise ValueError("Cannot map rank 0 UUID to one Nsys device")
-    device, gpu = devices[0]
+        raise ValueError(f"Cannot map rank {rank} UUID to one Nsys device")
+    return devices[0]
+
+
+def _kernels(db, cfg):
+    device, gpu = _device(db, cfg, 0)
     stamps, values = _counters(db, gpu)
     # Legacy AG-only reports may have no response counters.
     required = {field for field, _ in _COUNTERS.values() if "responses" not in field or cfg.get("rs_ctas")}
@@ -314,14 +318,115 @@ def _summary(rows, cfg):
     return results
 
 
+def _rank_replays(db, cfg, rank, reference):
+    """Compare counters on one physical GPU against the same rank 0 compute intervals."""
+    device, gpu = _device(db, cfg, rank)
+    stamps, values = _counters(db, gpu)
+    if not stamps:
+        raise ValueError(f"Missing metrics for rank {rank} (GPU {gpu})")
+    required = [name for name, _ in _COUNTERS.values() if name.endswith(("_requests_gbps", "_responses_gbps"))]
+    max_gap = 1.5e9 / cfg["metric_hz"]
+
+    def intervals(start, end):
+        times = stamps[bisect_left(stamps, start) : bisect_right(stamps, end)]
+        if any(b - a > max_gap for a, b in pairwise([start, *times, end])):
+            raise ValueError(f"GPU metrics gap on rank {rank} at {start}")
+        for a, b in pairwise(times):
+            if any(field not in values[a] for field in required):
+                raise ValueError(f"Incomplete NVLink metrics on rank {rank} at {a}")
+            yield b - a, values[a]
+
+    for key, ops, bg in _replays(db, cfg, device, rank=rank):
+        mode, pause, repeat = key
+        if bg and any(not (bg["start"] <= op["start"] < op["end"] <= bg["end"]) for op in ops):
+            raise ValueError(f"Background does not cover rank {rank} compute for {key}")
+        # Keep zero-traffic samples. Selecting on TX would bias a throttled rank upwards.
+        samples = [sample for start, end in reference[key] for sample in intervals(start, end)]
+        duration = sum(dt for dt, _ in samples)
+        if not duration:
+            raise ValueError(f"No complete counter samples on rank {rank} for {key}")
+        tx_bytes = rx_bytes = volume_ok = None
+        if mode == "ag":
+            tx_bytes = rx_bytes = 0
+            for _, counts in intervals(bg["start"], bg["end"]):
+                tx_bytes += counts["tx_requests_gbps"]
+                rx_bytes += counts["rx_requests_gbps"]
+            # One local shard issued by STMC and a complete multicast copy delivered here.
+            volume_ok = math.isclose(tx_bytes, cfg["full_bytes"] / cfg["world"], rel_tol=0.01) and math.isclose(
+                rx_bytes, cfg["full_bytes"], rel_tol=0.01
+            )
+            if not volume_ok:
+                _LOG.warning(
+                    "AG counter volume mismatch on rank %d for %s: TX=%s RX=%s", rank, key, tx_bytes, rx_bytes
+                )
+        yield dict(
+            variant=cfg["variant"],
+            mode=mode,
+            rank0_pause=pause,
+            repeat=repeat,
+            rank=rank,
+            uuid=cfg["ranks"][rank]["uuid"],
+            local_pause=pause if rank == 0 else 0,
+            kernel_mean_us=mean(op["end"] - op["start"] for op in ops) / 1000,
+            samples=len(samples),
+            sampled_us=duration / 1000,
+            **{field: sum(counts[field] for _, counts in samples) / duration for field in required},
+            ag_tx_bytes=tx_bytes,
+            ag_rx_bytes=rx_bytes,
+            ag_volume_ok=volume_ok,
+        )
+
+
+def _all_ranks(db, cfg):
+    """Measure traffic during rank 0 kernels 2..N and mean kernel duration on each GPU."""
+    devices = [_device(db, cfg, rank) for rank in range(cfg["world"])]
+    if any(len(set(column)) != cfg["world"] for column in zip(*devices)):
+        raise ValueError("Expected distinct CUDA and metrics device IDs")
+    reference = {key: [(op["start"], op["end"]) for op in ops[1:]] for key, ops, _ in _replays(db, cfg, devices[0][0])}
+    # Load only one device's counters at a time, even for large eight-GPU traces.
+    rows = [row for rank in range(cfg["world"]) for row in _rank_replays(db, cfg, rank, reference)]
+    summary = []
+    for mode, pause in cfg["cases"]:
+        group = [row for row in rows if (row["mode"], row["rank0_pause"]) == (mode, pause)]
+        valid = all(row["ag_volume_ok"] is not False for row in group)
+        stats = {}
+        for field in (
+            "kernel_mean_us",
+            "tx_requests_gbps",
+            "rx_requests_gbps",
+            "tx_responses_gbps",
+            "rx_responses_gbps",
+        ):
+            for label, is_root in (("rank0", True), ("peers", False)):
+                stats[f"{label}_{field}"] = (
+                    mean(row[field] for row in group if (row["rank"] == 0) == is_root)
+                    if valid or field == "kernel_mean_us"
+                    else None
+                )
+        summary.append(
+            dict(
+                variant=cfg["variant"],
+                mode=mode,
+                rank0_pause=pause,
+                ag_volume_ok=valid if mode == "ag" else None,
+                **stats,
+            )
+        )
+    return rows, summary
+
+
 def _analyse(database: Path, out: Path) -> None:
     cfg = json.loads((out / "run.json").read_text())
     _validate(cfg)
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        tables = {}
+        if cfg.get("all_rank_metrics"):
+            tables["all-rank-replays.csv"], tables["all-rank-summary.csv"] = _all_ranks(db, cfg)
         rows = list(_kernels(db, cfg))
     summary = _summary(rows, cfg)
-    for name, records in (("rank0-kernels.csv", rows), ("rank0-summary.csv", summary)):
+    tables.update({"rank0-kernels.csv": rows, "rank0-summary.csv": summary})
+    for name, records in tables.items():
         with (out / name).open("w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=records[0].keys())
             writer.writeheader()

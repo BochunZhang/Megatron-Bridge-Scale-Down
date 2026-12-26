@@ -5,11 +5,25 @@
 # and the checksums of the independently built V5 SDK. See README.md.
 set -eo pipefail
 umask 077
+phase=${2:?Expected build, profile or profile-margin1}
+variants=(gemm gemm_more_wave gemm_more_wave_with_margin rmsnorm rmsnorm_hidden)
+options=(--gpu 8)
+if [[ $phase == profile-margin1 ]]; then
+    # B9 O dX has just one configuration when both GEMMs reserve one SM.
+    variants=(gemm_with_margin gemm_more_wave_with_margin rmsnorm rmsnorm_hidden)
+    options+=(--cta 1 --pause 0,4096,8192,16384 --all-rank-metrics)
+fi
+if [[ ${1:-} == --dry-run ]]; then
+    [[ $phase == profile || $phase == profile-margin1 ]]
+    for variant in "${variants[@]}"; do
+        bash "$(dirname "$0")/run_h800_rank0_pause_influence_on_$variant.sh" "${options[@]}" --dry-run
+    done
+    exit 0
+fi
 job=$(pwd -P)
 unset LD_PRELOAD CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 source "${1:?Expected Hopper environment script}"
 set -u
-phase=${2:?Expected build or profile}
 prefix=$(realpath "${NCCL_PREFIX:?Expected V5 build-sm_90 SDK}")
 [[ $prefix == */build-sm_90 && $(realpath "$NCCL_HOME") == "$prefix" ]]
 [[ $(wc -l < sources.txt) == 2 ]]
@@ -73,7 +87,7 @@ if [[ $phase == build ]]; then
     init_extensions build
     sha256sum "$build/nccl_allocator.so" "$placeholder/megatron_fsdp_sm_placeholder.so" \
         "$build/.ninja_log" "$placeholder/.ninja_log" > "$job/extensions.sha256"
-elif [[ $phase == profile ]]; then
+elif [[ $phase == profile || $phase == profile-margin1 ]]; then
     [[ $SLURM_JOB_PARTITION == normal && $SLURM_JOB_NUM_NODES == 1 ]]
 else
     exit 2
@@ -88,12 +102,12 @@ export RESULTS_ROOT="$job/run-$SLURM_JOB_ID" NNODES=1 OMP_NUM_THREADS=1
 mkdir "$RESULTS_ROOT"
 cp "$job"/{sources.txt,sdk.sha256,extensions.sha256} "$RESULTS_ROOT/"
 nvidia-smi -q > "$RESULTS_ROOT/inventory.txt"
-for variant in gemm gemm_more_wave gemm_more_wave_with_margin rmsnorm rmsnorm_hidden; do
+for variant in "${variants[@]}"; do
     rc=0
-    bash "$suite/run_h800_rank0_pause_influence_on_$variant.sh" --gpu 8 || rc=$?
+    bash "$suite/run_h800_rank0_pause_influence_on_$variant.sh" "${options[@]}" || rc=$?
     verify
     (( rc == 0 )) || exit "$rc"
 done
 reports=("$RESULTS_ROOT"/h800/*/dp8-ag1-rs1-*/node0/*.nsys-rep)
-[[ ${#reports[@]} == 5 ]]
+[[ ${#reports[@]} == "${#variants[@]}" ]]
 sha256sum "${reports[@]}" > "$RESULTS_ROOT/reports.sha256"

@@ -25,12 +25,14 @@ if [[ $platform == h800 ]]; then
     export TORCH_CUDA_ARCH_LIST=9.0 CUDA_DEVICE_ORDER=PCI_BUS_ID
 fi
 dry=false
+all_rank_metrics=false
 # benchmark_sync.sh includes this field in the cross-node launch plan.
 report_only=true
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/04-rank0-pause-influence"}
 unset NVTE_EXT_MARGIN_SM
 case $variant in
     gemm) shape="FC2 dX 4096x17408x5120" ;;
+    gemm_with_margin) shape="FC2 dX 4096x17408x5120"; export NVTE_EXT_MARGIN_SM=1 ;;
     gemm_more_wave) shape="O dX 4096x6144x5120" ;;
     gemm_more_wave_with_margin) shape="O dX 4096x6144x5120"; export NVTE_EXT_MARGIN_SM=1 ;;
     rmsnorm) shape="Q RMSNorm 98304x256" ;;
@@ -43,10 +45,11 @@ while (( $# )); do
             echo "$model_name rank 0 AG / RS + $variant --gpu $gpu_help [--nnode N] [--op both|ag|rs]"
             echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
             echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
-            echo "  [--results-root DIR] [--dry-run]"
+            echo "  [--results-root DIR] [--dry-run] [--all-rank-metrics (H800 only)]"
             echo "  Capture only. Download the node0 report and run.json for local analysis."
             exit ;;
         --dry-run) dry=true; shift; continue ;;
+        --all-rank-metrics) all_rank_metrics=true; shift; continue ;;
         --report-only) shift; continue ;;  # Compatibility with earlier launch commands.
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
@@ -70,6 +73,7 @@ while (( $# )); do
     esac
     shift 2
 done
+if $all_rank_metrics && [[ $platform != h800 ]]; then fail "--all-rank-metrics requires H800"; fi
 if [[ $platform == h800 && ( $nodes != 1 || ! $gpu =~ ^(4|8)$ ) ]]; then
     fail "H800 requires 4 or 8 GPUs on a single node"
 fi
@@ -111,6 +115,7 @@ for value in "$nodes" "$groups" "$kernels" "$warmup" "$size" "$freq"; do
     [[ $value =~ ^[1-9][0-9]{0,8}$ ]] || fail "Expected a positive integer, got $value"
 done
 (( gpu % nodes == 0 && size < 65536 && freq >= 10000 && freq <= 200000 )) || fail "Invalid nodes, size or frequency"
+if $all_rank_metrics && (( kernels < 2 )); then fail "--all-rank-metrics needs at least two kernels"; fi
 per_node=$((gpu / nodes))
 export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
 if (( nodes == 1 )); then
@@ -133,6 +138,7 @@ if [[ $platform == h800 ]]; then
     export NCCL_PREFIX=${NCCL_PREFIX:-"$sdk/build-sm_90"}
     prefix=$NCCL_PREFIX
     metrics="$root/examples/gb200/nvls-collective-gemm-background/hopper-hbm-nvlink.config"
+    if $all_rank_metrics; then metrics="$dir/h800-user-data.config"; fi
 fi
 export FSDP3_PERSISTENT_NCCL_LIB="$prefix/lib/libnccl.so.2"
 rs_pause_position=after-stg
@@ -152,11 +158,11 @@ command=()
 if (( NODE_RANK == 0 )); then
     devices=all
     [[ -z ${CUDA_VISIBLE_DEVICES:-} ]] || devices=cuda-visible
-    # Only rank 0 counters enter the analysis. Keep 100 kHz sampling off the other seven H800s.
     if [[ $platform == h800 ]]; then
-        devices=${CUDA_VISIBLE_DEVICES:-0}
-        devices=${devices%%,*}
-        [[ $devices =~ ^[0-9]+$ ]] || fail "Use numeric H800 CUDA_VISIBLE_DEVICES in PCI order"
+        rank0_device=${CUDA_VISIBLE_DEVICES:-0}
+        rank0_device=${rank0_device%%,*}
+        [[ $rank0_device =~ ^[0-9]+$ ]] || fail "Use numeric H800 CUDA_VISIBLE_DEVICES in PCI order"
+        if ! $all_rank_metrics; then devices=$rank0_device; fi
     fi
     command=("$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-event-trace=false
         --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=node
@@ -164,6 +170,7 @@ if (( NODE_RANK == 0 )); then
         --output="$report" --export=none --stats=false)
 fi
 options=()
+if $all_rank_metrics; then options+=(--all-rank-metrics); fi
 if [[ -n $ag ]]; then options+=(--ag-pause "$ag" --ag-cta "$ag_cta"); fi
 if [[ -n $rs ]]; then options+=(--rs-pause "$rs" --rs-cta "$rs_cta"); fi
 command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
@@ -244,8 +251,8 @@ if len(set(ids)) != int(sys.argv[1]):
 sys.stdout.write(",".join("GPU-" + uid for uid in ids))
 ' "$per_node")
     if [[ $platform == h800 ]]; then
-        [[ $(nvidia-smi -i "$devices" --query-gpu=uuid --format=csv,noheader) == "${ids%%,*}" ]] ||
-            fail "Nsight metrics device $devices does not match CUDA rank 0"
+        [[ $(nvidia-smi -i "$rank0_device" --query-gpu=uuid --format=csv,noheader) == "${ids%%,*}" ]] ||
+            fail "Nsight metrics device $rank0_device does not match CUDA rank 0"
     else
         stage=clock-lock
         nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800

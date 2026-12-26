@@ -16,6 +16,23 @@ GEMM 按 M/N/K 列出，采用 TE `general_gemm`、NN 布局。151 SM 是选核�
 
 ## H800 单机运行
 
+### DP8 全卡采集，统一预留 1 SM
+
+本轮用 `profile-margin1`。只测 FC2 dX（[带 margin 入口](run_h800_rank0_pause_influence_on_gemm_with_margin.sh)）、O dX（`gemm_more_wave_with_margin`）、Q RMSNorm 和 Hidden RMSNorm 四种形状。两个 GEMM 都设置 `NVTE_EXT_MARGIN_SM=1`，向 TE 请求 131 SM。RMSNorm 前后向 margin 均为 1，只执行前向。独跑和占位也用同一配置。沿用完整 CUDA Graph、通信先启动和计算流等待启动事件的依赖，无训练层边界。八卡保留系统时钟。
+
+每个算子先测独跑、1 CTA placeholder，再分别测 1 CTA AG 和 1 CTA RS。每个方向 rank 0 扫描 **0、4096、8192、16384 SM cycles**，rank 1–7 全程为 0。共 40 组配置，每组预热 2 次、回放 5 次，每次 10 个串行计算 kernel。每卡完整通信缓冲区为 8192 MiB。
+
+```bash
+bash examples/scale-down/04-motivation/04-rank0-pause-influence/h800.sbatch --dry-run profile-margin1
+```
+
+`--all-rank-metrics` 在所有可见卡以 100 kHz 采集 [NVLink 用户字节与 DRAM sector](h800-user-data.config)。用下文的 SuperPOD 命令提交，打包时限定本次作业目录。下载后运行 `analyse.py`，每个 node0 目录另存两张表。
+
+- `all-rank-replays.csv` 按 UUID 匹配各卡，记录每个 rank 每次回放的计算均值和带宽。耗时计全部 10 个计算 kernel。带宽只用完整落在 rank 0 第 2–10 个计算 kernel 内的采样区间，保留零流量，按总字节数除以总时间换算 GB/s。AG 比较 `tx_requests_gbps`（TX Requests User Data），不计协议字节，RS 的响应单独列出。
+- `all-rank-summary.csv` 分别汇总 rank 0 与其他七卡，每卡和每次回放等权。每次 AG 按各卡自身 Plan 时间积分，检查 TX 1 GiB 和 RX 8 GiB。任一卡偏差超过 1% 时该档 `ag_volume_ok=False`，保留明细和耗时，留空该档带宽汇总。缺失某卡计数器时停止分析。
+
+### 原始单卡计数器扫描
+
 将表中入口的 `run_gb200_` 换为 `run_h800_`。H800 支持单机 4 卡和 8 卡，默认 8 卡。五个算子的形状、通信方向和输出校验与 GB200 相同。DP8 每卡完整缓冲区为 8192 MiB，分片为 1024 MiB。每个入口测独跑、1 CTA 占位和以下 10 个通信配置。每个配置预热 2 次，测 5 组，每组 10 个串行计算 kernel。
 
 | 方向 | 全局 rank 0 的 pause（SM cycles） | rank 1–7 |
@@ -42,10 +59,10 @@ bash "$d/run_h800_rank0_pause_influence_on_gemm.sh" --gpu 8 --dry-run
 job=bridge/examples/scale-down/04-motivation/04-rank0-pause-influence/h800.sbatch
 cpu=$(sbatch --parsable -A "$HPC_ACCOUNT" -p cpu -N1 -n1 -c8 -t 00:20:00 "$job" "$HOPPER_ENV" build)
 sbatch -A "$HPC_ACCOUNT" -p normal -N1 -n1 -c32 --gpus-per-node=8 --mem=256G -t 00:15:00 \
-    --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "$job" "$HOPPER_ENV" profile
+    --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "$job" "$HOPPER_ENV" profile-margin1
 ```
 
-[h800.sbatch](h800.sbatch) 在 CPU 上预编译 allocator 和占位扩展。第二个进程和 GPU 作业启动时均要求 Ninja 复用，检查 SDK、扩展和 Ninja 构建日志的哈希。依次执行五个入口，逐次复核并保存报告校验值。完成后在登录节点打包并下载，在本地执行下文的 `analyse.py`。
+[h800.sbatch](h800.sbatch) 在 CPU 上预编译 allocator 和占位扩展。第二个进程和 GPU 作业启动时均要求 Ninja 复用，检查 SDK、扩展和 Ninja 构建日志的哈希。`profile-margin1` 执行四个入口，`profile` 复现原始五个入口。逐次复核并保存报告校验值。完成后在登录节点打包并下载，在本地执行下文的 `analyse.py`。
 
 ```bash
 bash bridge/examples/scale-down/04-motivation/04-rank0-pause-influence/simplify.sh \

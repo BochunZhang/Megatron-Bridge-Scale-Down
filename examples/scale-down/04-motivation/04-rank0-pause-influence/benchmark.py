@@ -181,6 +181,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         ag_ctas=args.ag_cta,
         rs_ctas=args.rs_cta,
         metric_hz=args.metric,
+        all_rank_metrics=args.all_rank_metrics,
         compute_sync="external_event",
         cuda_graph=True,
         launch_comm_first=True,
@@ -342,6 +343,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=SM_COUNTS, required=True)
     parser.add_argument("--variant", choices=SHAPES, required=True)
+    parser.add_argument("--all-rank-metrics", action="store_true")
     for option in ("size-mib", "groups", "kernels", "warmup", "metric"):
         parser.add_argument(f"--{option}", required=True, type=int)
     for mode in ("ag", "rs"):

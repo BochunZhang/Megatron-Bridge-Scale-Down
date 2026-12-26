@@ -106,6 +106,35 @@ def test_effective_margins(variant, monkeypatch):
                 MEASURE["_check_environment"](variant, 4)
 
 
+def test_h800_margin_one_matrix(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "7")
+    output = subprocess.check_output(["bash", SUITE / "h800.sbatch", "--dry-run", "profile-margin1"], text=True)
+    commands = [shlex.split(line) for line in output.splitlines() if "torch.distributed.run" in line]
+    variants = [cmd[cmd.index("--variant") + 1] for cmd in commands]
+    assert variants == ["gemm_with_margin", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden"]
+    assert len({MEASURE["SHAPES"][v] for v in variants}) == 4
+    assert MEASURE["SHAPES"]["gemm_with_margin"] == SHAPES["gemm"]
+    assert output.count("GEMM margin=1 RMSNorm margin=1") == 2
+    assert output.count("RMSNorm margin=1 (forward only)") == 4
+    for cmd in commands:
+        assert "--gpu-metrics-devices=cuda-visible" in cmd and "--all-rank-metrics" in cmd
+        assert "--nproc_per_node=8" in cmd and "--cuda-graph-trace=node" in cmd
+        assert "--gpu-metrics-frequency=100000" in cmd
+        assert any(arg.endswith("/h800-user-data.config") for arg in cmd)
+        for op in ("ag", "rs"):
+            assert cmd[cmd.index(f"--{op}-cta") + 1] == "1"
+            assert cmd[cmd.index(f"--{op}-pause") + 1] == "0,4096,8192,16384"
+    metrics = (SUITE / "h800-user-data.config").read_text()
+    assert "nvltx__bytes_packet_request_data_user" in metrics and "protocol" not in metrics.lower()
+    for rank in range(8):
+        cycles = "0,4096,8192,16384"
+        cases = MEASURE["_schedule"](cycles, rank=rank, rs_pauses=cycles)
+        assert cases[:2] == [("solo", 0, 0), ("placeholder", 0, 0)]
+        assert len(cases) == 10
+        assert [local for _, _, local in cases[2:]] == ([0, 4096, 8192, 16384] * 2 if rank == 0 else [0] * 8)
+
+
 @pytest.mark.parametrize("variant", SHAPES)
 def test_workload_shapes_margin_and_distinct_operands(variant, monkeypatch):
     torch, tex, gemm = Mock(), Mock(), Mock()
@@ -229,7 +258,7 @@ def _fixture(folder, *, include_rs=False, variant=None):
             row["rs_cycles"] = [0, 3072 if row["rank"] == 0 else 0]
     if variant:
         assert include_rs
-        margin = variant == "gemm_more_wave_with_margin"
+        margin = variant.endswith("_with_margin")
         cfg.update(
             variant=variant,
             experiment=f"rank0-ag-rs-{variant}",
@@ -302,6 +331,82 @@ def _fixture(folder, *, include_rs=False, variant=None):
     db.commit()
     db.close()
     return path
+
+
+def test_direct_rank_metrics_and_volume_check(tmp_path):
+    trace = _fixture(tmp_path, include_rs=True, variant="gemm_more_wave_with_margin")
+    cfg = json.loads((tmp_path / "run.json").read_text())
+    cfg.update(
+        platform="h800",
+        variant="gemm_with_margin",
+        experiment="rank0-ag-rs-gemm_with_margin",
+        shape=SHAPES["gemm"],
+        sm_count=132,
+        clock_policy="observed",
+        nccl_dir="build-sm_90",
+        gemm_sm_target=131,
+        full_bytes=4 * 29 * 240000,
+        all_rank_metrics=True,
+    )
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE NVTX_EVENTS SET text=replace(text,'gemm_more_wave_with_margin','gemm_with_margin')")
+        db.execute("UPDATE GPU_METRICS SET value=960000 WHERE metricId=1 AND timestamp<5000000")
+        db.execute("UPDATE GPU_METRICS SET value=240000 WHERE metricId=2")
+        db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (259,7,'NVLink TX Requests Protocol Data [Bytes]')")
+        db.execute("INSERT INTO GPU_METRICS SELECT timestamp,typeId,7,999999 FROM GPU_METRICS WHERE metricId=2")
+        db.execute("INSERT INTO TARGET_INFO_GPU VALUES ('uuid2',1,0), ('uuid3',3,2)")
+        for rank, device, metric in [(1, 0, 257), (2, 1, 256), (3, 3, 258)]:
+            db.execute(
+                "INSERT INTO NVTX_EVENTS SELECT start,end,globalTid+?,replace(text,'comm/0/',?),textId "
+                "FROM NVTX_EVENTS WHERE globalTid >> 24=42",
+                (rank << 24, f"comm/{rank}/"),
+            )
+            db.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME SELECT start,globalTid+?,correlationId,nameId "
+                "FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE globalTid >> 24=42",
+                (rank << 24,),
+            )
+            db.execute(
+                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL SELECT start,end,globalPid+?, ?,graphId,graphNodeId,"
+                "correlationId,demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,"
+                "dynamicSharedMemory FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE deviceId=2",
+                (rank << 24, device),
+            )
+            db.execute(
+                "INSERT INTO TARGET_INFO_GPU_METRICS SELECT ?,metricId,metricName FROM TARGET_INFO_GPU_METRICS "
+                "WHERE typeId=259",
+                (metric,),
+            )
+            db.execute(
+                "INSERT INTO GPU_METRICS SELECT timestamp,?,metricId,value FROM GPU_METRICS WHERE typeId=259",
+                (metric,),
+            )
+            # Change the send rate inside kernel 2, compensating earlier so total user bytes stay fixed.
+            db.execute(
+                "UPDATE GPU_METRICS SET value=value+? WHERE typeId=? AND metricId=2 AND timestamp BETWEEN 4120000 AND 4210000",
+                (rank * 10000, metric),
+            )
+            db.execute(
+                "UPDATE GPU_METRICS SET value=value-? WHERE typeId=? AND metricId=2 AND timestamp BETWEEN 4000000 AND 4090000",
+                (rank * 10000, metric),
+            )
+    ANALYSE["_analyse"](trace, tmp_path)
+    with (tmp_path / "all-rank-summary.csv").open() as f:
+        row = list(csv.DictReader(f))[3]
+    assert row["ag_volume_ok"] == "True"
+    assert float(row["rank0_tx_requests_gbps"]) == 24
+    assert float(row["peers_tx_requests_gbps"]) == 26
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE GPU_METRICS SET value=value*0.75 WHERE typeId=256 AND metricId=2")
+    ANALYSE["_analyse"](trace, tmp_path)
+    with (tmp_path / "all-rank-summary.csv").open() as f:
+        row = list(csv.DictReader(f))[3]
+    assert row["ag_volume_ok"] == "False" and not row["peers_tx_requests_gbps"]
+    with sqlite3.connect(trace) as db:
+        db.execute("DELETE FROM GPU_METRICS WHERE typeId=256")
+    with pytest.raises(ValueError, match="Missing metrics for rank 2"):
+        ANALYSE["_analyse"](trace, tmp_path)
 
 
 def test_gpu0_gemm_speed_excludes_gaps_and_low_traffic(tmp_path):

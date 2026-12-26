@@ -5,6 +5,7 @@
 # GEMM uses M, N, K. RMSNorm uses rows, width, 0, as in experiment 02.
 SHAPES = {
     "gemm": (4096, 17408, 5120),
+    "gemm_with_margin": (4096, 17408, 5120),
     "gemm_more_wave": (4096, 6144, 5120),
     "gemm_more_wave_with_margin": (4096, 6144, 5120),
     "rmsnorm": (98304, 256, 0),
@@ -28,4 +29,4 @@ def experiment_identity(cfg: dict) -> tuple[str, tuple[str, ...]]:
 
 def gemm_margin(variant: str) -> str | None:
     """Return the TE environment value expected before importing Transformer Engine."""
-    return "1" if variant == "gemm_more_wave_with_margin" else None
+    return "1" if variant in ("gemm_with_margin", "gemm_more_wave_with_margin") else None
