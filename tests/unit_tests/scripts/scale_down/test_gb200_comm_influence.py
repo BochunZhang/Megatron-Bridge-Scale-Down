@@ -47,6 +47,8 @@ def test_schedule(variant):
     assert "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1" in result.stdout
     assert "granularity bytes=0,16777216,4194304,1048576,262144,65536" in result.stdout
     assert "--ag-cta 1 --rs-cta 1" in result.stdout
+    assert "--rs-pause-position after-stg" in result.stdout
+    assert "NCCL=v5-after-stg" in result.stdout
     assert "1800 MHz" in result.stdout
     assert "groups=5 kernels=10 full=8192" in result.stdout
     assert "Serial compute: 9 external event boundaries per graph" in result.stdout
@@ -217,6 +219,8 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         binary = tools / name
         binary.write_text("#!/usr/bin/env bash\n" + body + "\n")
         binary.chmod(0o755)
+    library = tmp_path / "libnccl.so.2"
+    library.write_bytes(b"NCCL version 2.32.3-persistent-multimem-ag-rs-v5-after-stg+cuda13.0")
     return dict(
         PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
         NODE_RANK="0",
@@ -226,7 +230,7 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         CUDA_HOME=str(tmp_path),
         RUN_TIME="20261226-120000",
         RESULTS_ROOT=str(tmp_path / "results"),
-        FSDP3_PERSISTENT_NCCL_LIB=os.devnull,
+        FSDP3_PERSISTENT_NCCL_LIB=str(library),
         NSYS_BIN=str(tools / "nsys"),
     )
 
@@ -359,6 +363,26 @@ def test_report_only_skips_remote_sqlite(tmp_path):
     assert len(list((tmp_path / "results").rglob("*.nsys-rep"))) == 1
     assert not list((tmp_path / "results").rglob("*.sqlite"))
     assert "rank 0 self-imported FABRIC handle" in result.stdout
+
+
+def test_wrong_rs_pause_build_fails_before_lock(tmp_path):
+    _mcore_fixture(tmp_path / "megatron-lm")
+    result = _startup(tmp_path, "--report-only", "--rs-pause-position", "before-stg")
+    assert result.returncode == 2 and "Expected v4-wait for before-stg" in result.stdout
+    assert "lock-clocks" not in result.stdout
+
+
+def test_select_before_stg_build(tmp_path):
+    _mcore_fixture(tmp_path / "megatron-lm")
+    lib = tmp_path / "control.so"
+    lib.write_bytes(b"NCCL version 2.32.3-persistent-multimem-ag-rs-v4-wait+cuda13.0")
+    result = _startup(
+        tmp_path, "--report-only", "--rs-pause-position", "before-stg", FSDP3_PERSISTENT_NCCL_LIB=str(lib)
+    )
+    assert result.returncode == 0, result.stdout
+    node = next((tmp_path / "results").rglob("node0"))
+    assert "rs_pause_position=before-stg persistent_version=v4-wait" in (node / "command.txt").read_text()
+    assert len(list(node.glob("*before-stg*.nsys-rep"))) == 1
 
 
 def test_report_only_requires_creator_import(tmp_path):
@@ -862,6 +886,15 @@ def test_reject_mixed_compute_sync(tmp_path):
     path.write_text(json.dumps(cfg))
     result = _analyse(trace)
     assert result.returncode != 0 and "inconsistent compute synchronization" in result.stderr
+
+
+def test_reject_mixed_rs_pause_positions(tmp_path):
+    trace = _report(tmp_path)
+    for rank, position in enumerate(("before-stg", "after-stg")):
+        path = tmp_path / f"rank{rank}.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"rs_pause_position": position}))
+    result = _analyse(trace)
+    assert result.returncode != 0 and "inconsistent RS pause position" in result.stderr
 
 
 def test_legacy_replay_time_counts_intersections_and_gaps_once(tmp_path):

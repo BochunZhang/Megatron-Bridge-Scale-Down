@@ -224,6 +224,13 @@ def _replays(db, cfgs, channels):
             yield key, nodes, None
 
 
+def _rs_pause_position(cfgs):
+    positions = {cfg.get("rs_pause_position", "unknown") for cfg in cfgs.values()}
+    if len(positions) != 1 or not positions <= {"before-stg", "after-stg", "unknown"}:
+        raise ValueError(f"Unknown or inconsistent RS pause position: {positions}")
+    return positions.pop()
+
+
 def _split_nodes(nodes, mode, cfg):
     comm = [n for n in nodes if _COMM in n["name"]]
     idle = [n for n in nodes if "fsdpPlaceholder" in n["name"]]
@@ -359,6 +366,7 @@ def _summarize(groups):
             for k in (
                 "variant",
                 "compute_sync",
+                "rs_pause_position",
                 "world",
                 "full_bytes",
                 "gemm_sm_target",
@@ -415,6 +423,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     if sync_modes not in ({"legacy"}, {"external_event"}):
         raise ValueError(f"Unknown or inconsistent compute synchronization: {sync_modes}")
     compute_sync = sync_modes.pop()
+    rs_pause_position = _rs_pause_position(cfgs)
     for rank, cfg in cfgs.items():
         expected = _RMSNORM_SHAPES.get(cfg["variant"])
         if expected is not None and tuple(cfg["shape"]) != expected:
@@ -472,6 +481,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             label = dict(
                 variant=cfg["variant"],
                 compute_sync=compute_sync,
+                rs_pause_position=rs_pause_position,
                 rank=rank,
                 mode=mode,
                 pause=None if ce else value,

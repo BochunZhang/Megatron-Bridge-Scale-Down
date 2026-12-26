@@ -59,6 +59,8 @@ def test_schedule(variant, margin):
     assert "probe=2 SM, work=150 SM, recording=on" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
     assert "compute_sync=external_event, compute boundaries per graph=9" in result.stdout
+    assert "--rs-pause-position after-stg" in result.stdout
+    assert "NCCL=v5-after-stg" in result.stdout
     assert "--probe-capacity 1048576" in result.stdout
     assert "AG only + overlap (0,512)" in result.stdout
     assert "03-memory-latency-detect" in result.stdout
@@ -79,6 +81,16 @@ def test_dp32_default_pause_sweep(variant):
     rs = command[command.index("--rs-pause") + 1]
     assert list(map(int, ag.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
     assert list(map(int, rs.split(","))) == [*range(0, 2049, 256), 3072, 3584, 4096, 4608]
+
+
+def test_rs_only_pause_selection():
+    result = _launch("rmsnorm", "--rs-only", "--rs-pause", "0,4096", "--rs-pause-position", "before-stg")
+    assert result.returncode == 0, result.stderr
+    assert "RS only (0,4096)" in result.stdout and "solo ->" not in result.stdout
+    assert "NCCL=v4-wait" in result.stdout and "boundaries per graph=0" in result.stdout
+    assert "--rs-only" in shlex.split(result.stdout.splitlines()[-1])
+    assert _launch("rmsnorm", "--rs-only", "--ag-pause", "0").returncode == 2
+    assert _launch("rmsnorm", "--rs-pause-position", "invalid").returncode == 2
 
 
 @pytest.mark.parametrize("mode", ["solo", "placeholder", "ag", "rs"])
@@ -222,7 +234,7 @@ def test_time_selection(modules):
         ana._alignment([1, 2, 3, 4, 5, 6], [dict(start=i * 10000, end=i * 10000 + 100) for i in range(6)])
 
 
-def _fixture(folder, db, comm, variant="gemm"):
+def _fixture(folder, db, comm, variant="gemm", *, rs_only=False):
     db.executescript("""
         CREATE TABLE NVTX_EVENTS(start,end,globalTid,text,textId);
         CREATE TABLE StringIds(id,value);
@@ -247,7 +259,7 @@ def _fixture(folder, db, comm, variant="gemm"):
         "NVLink TX Responses User Data [Bytes]",
     ]
     db.executemany("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (258,?,?)", enumerate(names))
-    cases = ["idle", "solo", "placeholder", "ag_only", "ag", "rs_only", "rs"]
+    cases = ["idle", "rs_only"] if rs_only else ["idle", "solo", "placeholder", "ag_only", "ag", "rs_only", "rs"]
     cfg = dict(
         rank=0,
         uuid="xyz",
@@ -304,6 +316,53 @@ def _fixture(folder, db, comm, variant="gemm"):
         np.concatenate(raw).astype("<i8").tofile(folder / f"rank0-warp{w}.bin")
 
 
+@pytest.mark.parametrize("position", ["before-stg", "after-stg"])
+def test_rs_only_bandwidth_and_position(modules, tmp_path, position):
+    _, ana = modules
+    path = tmp_path / "trace.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        _fixture(tmp_path, db, ana.base._COMM, "rmsnorm", rs_only=True)
+        db.execute("UPDATE GPU_METRICS SET value=5000000 WHERE metricId=8")
+        db.execute("UPDATE GPU_METRICS SET value=0 WHERE metricId=8 AND timestamp<2120000")
+    meta = tmp_path / "rank0.json"
+    meta.write_text(json.dumps(json.loads(meta.read_text()) | {"rs_pause_position": position, "rs_only": True}))
+    ana.analyse(path)
+    with (tmp_path / "latency-summary.csv").open() as f:
+        rows = {r["mode"]: r for r in csv.DictReader(f)}
+    assert set(rows) == {"idle", "rs_only"}
+    assert rows["idle"]["rs_mid60_tx_gbps"] == ""
+    rs = rows["rs_only"]
+    assert rs["rs_pause_position"] == position
+    assert float(rs["rs_mid60_tx_gbps"]) == pytest.approx(500)
+    assert float(rs["rs_full_tx_gbps"]) == pytest.approx(500 * 20 / 24)
+    assert float(rs["rs_mid60_drop_pct"]) == 0
+
+
+def test_rs_pause_drop_uses_same_rank_baseline(modules):
+    _, ana = modules
+    control = dict(
+        **ana._stats(None),
+        rank=0,
+        variant="rmsnorm",
+        mode="rs_only",
+        pause=0,
+        compute_sync="external_event",
+        rs_pause_position="after-stg",
+        compute_kernel=None,
+        grid=None,
+        compute_us=None,
+        span_per_call_us=None,
+        comm_us=12000,
+        rs_full_tx_gbps=490,
+        rs_mid60_tx_gbps=500,
+    )
+    limited = dict(control, pause=4096, rs_mid60_tx_gbps=300)
+    result = ana._summary([limited, control, dict(limited, rank=1)])
+    drops = {(r["rank"], r["pause"]): r["rs_mid60_drop_pct"] for r in result}
+    assert drops[0, 4096] == pytest.approx(40)
+    assert drops[1, 4096] is None
+
+
 @pytest.mark.parametrize("variant", ["gemm", "rmsnorm", "rmsnorm_hidden"])
 def test_full_replay_analysis(modules, tmp_path, variant):
     _, ana = modules
@@ -316,6 +375,7 @@ def test_full_replay_analysis(modules, tmp_path, variant):
     assert len(rows) == 7
     assert rows["rs"]["variant"] == variant
     assert rows["rs"]["compute_sync"] == "legacy"
+    assert rows["rs"]["rs_pause_position"] == "unknown"
     assert float(rows["rs"]["span_per_call_us"]) == pytest.approx(99)
     assert float(rows["rs"]["span_vs_solo_pct"]) == pytest.approx(10)
     assert float(rows["rs"]["vs_compute_pct"]) != pytest.approx(10)
@@ -413,11 +473,13 @@ def test_real_launch_path_with_stub_tools(tmp_path):
         tool = tools / name
         tool.write_text("#!/usr/bin/env bash\n" + body + "\n")
         tool.chmod(0o755)
+    library = tmp_path / "libnccl.so.2"
+    library.write_bytes(b"NCCL version 2.32.3-persistent-multimem-ag-rs-v5-after-stg+cuda13.0")
     env = dict(
         PATH=f"{tools}:{os.environ['PATH']}",
         MEGATRON_LM_DIR=str(tmp_path),
         CUDA_HOME=str(tmp_path),
-        FSDP3_PERSISTENT_NCCL_LIB=os.devnull,
+        FSDP3_PERSISTENT_NCCL_LIB=str(library),
         NSYS_BIN=str(tools / "nsys"),
         RESULTS_ROOT=str(tmp_path / "results"),
     )

@@ -17,6 +17,25 @@ bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
 
 无 GPU 的编译节点或混合架构环境可显式传入 `--arch sm_90` 或 `--arch sm_100` 跳过检测。自动检测失败时脚本停止。`--patch-only` 无需 GPU 或 CUDA。两种架构可复用同一份已打补丁的源码。
 
+## RS 写回前后对照
+
+GB200 的 `04-motivation` 实验 02、03 默认测试 **V5 写回后暂停**。通用安装器不带位置参数时仍安装 V4，保留原有训练环境。两版均基于 NCCL `v2.32.3-1` 的 `12df1a11afad322be5a204a2db890161cbf8131d`。从 Bridge 根目录按需构建，已有 V4 可以复用。
+
+```bash
+installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+bash "$installer" --arch sm_100 --rs-pause-position after-stg
+bash "$installer" --arch sm_100 --rs-pause-position before-stg
+```
+
+| 位置参数 | 库版本 | 默认 checkout（相对于 `nccl/`） |
+| --- | --- | --- |
+| `after-stg` | `v5-after-stg` | `nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg` |
+| `before-stg` | `v4-wait` | `nccl-2.32.3-persistent-multimem-ag-rs` |
+
+V5 由安装器在一次 `git apply` 中依次应用 V4 和 [V5 的增量补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg.patch)。两版用独立 checkout，`--qwen03` 在对应目录后追加 `-qwen03`。显式 `--dest` 优先。检查已有 V5 时也要指定 `--rs-pause-position after-stg`。安装器检查版本字符串和导出符号。
+
+在 BF16 SUM 主循环中，V4 每 8 次 LDMC 后执行 `pace.after()`，V5 每 8 次结果写回后执行一次。V5 让写回指令先消费归约结果，再开始计时。它不要求写入已经到达 HBM。两版均沿用原有 AG、任务布局和启动同步。比较方法见 [RS 独跑对照](../examples/scale-down/04-motivation/03-memory-latency-detect/README.md#rs-独跑对照)。
+
 ## V4 CE Multicast AllGather
 
 [归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。

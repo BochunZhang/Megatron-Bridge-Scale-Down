@@ -75,10 +75,13 @@ def _run(args, device, cleanup):
         raise RuntimeError(f"Unexpected green partition: {sms}")
     compute, background = streams["compute"], streams["background"]
     cases = [] if args.probe_off else [("idle", 0)]
-    cases.extend([("solo", 0), ("placeholder", 0)])
-    for direction, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
-        for pause in map(int, values.split(",")):
-            cases.extend([(direction + "_only", pause), (direction, pause)])
+    if args.rs_only:
+        cases.extend(("rs_only", int(pause)) for pause in args.rs_pause.split(","))
+    else:
+        cases.extend([("solo", 0), ("placeholder", 0)])
+        for direction, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
+            for pause in map(int, values.split(",")):
+                cases.extend([(direction + "_only", pause), (direction, pause)])
     cfg = dict(
         variant=args.variant,
         cases=cases,
@@ -90,6 +93,8 @@ def _run(args, device, cleanup):
         world=dist.get_world_size(),
         ag_ctas=args.ag_cta,
         rs_ctas=args.rs_cta,
+        rs_pause_position=args.rs_pause_position,
+        rs_only=args.rs_only,
         rmsnorm_fwd_margin=margin,
         rmsnorm_bwd_executed=False,
         gemm_margin=gemm_margin,
@@ -213,8 +218,8 @@ def _run(args, device, cleanup):
         finally:
             torch.cuda.profiler.stop()
     cfg["sm_mhz_after"] = base._clock(uuid)
-    for task in tasks.values():
-        base._check_collective(task, group)
+    for direction in ("rs",) if args.rs_only else ("ag", "rs"):
+        base._check_collective(tasks[direction], group)
     for output, expected in checks:
         torch.testing.assert_close(output, expected, rtol=0.015, atol=0.02)
     dist.barrier()
@@ -230,6 +235,8 @@ def main() -> None:
         parser.add_argument(f"--{name}", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--probe-off", action="store_true")
+    parser.add_argument("--rs-only", action="store_true")
+    parser.add_argument("--rs-pause-position", choices=("before-stg", "after-stg"), required=True)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))

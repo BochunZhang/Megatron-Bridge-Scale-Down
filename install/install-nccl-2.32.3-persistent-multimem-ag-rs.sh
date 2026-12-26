@@ -20,8 +20,12 @@ pin=12df1a11afad322be5a204a2db890161cbf8131d
 name=nccl-2.32.3-persistent-multimem-ag-rs
 kernel=ncclSymkDevKernel_Persistent_Multimem_Kernel
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
-patch="$script_dir/patches/$name.patch"
-dest="$script_dir/../nccl/$name"
+patches=("$script_dir/patches/$name.patch")
+# Preserve the original installation used by training. The GB200 motivation
+# benchmarks explicitly select the separate V5 build by default.
+rs_pause_position=before-stg
+dest=
+suffix=
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
 jobs="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)"
 arch=auto
@@ -40,6 +44,8 @@ usage() {
 Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
   --arch auto|sm_100|sm_90  Default auto: 9.0 -> sm_90, 10.0 -> sm_100 (SM100a queue)
                             Set explicitly on CPU build nodes or mixed GPU hosts.
+  --rs-pause-position before-stg|after-stg
+                          V4 before-stg (installer default) or V5 after-stg (-v5-after-stg checkout)
   --qwen03               Use a separate checkout with the -qwen03 suffix
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
@@ -66,7 +72,8 @@ EOF
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --qwen03) dest="$script_dir/../nccl/$name-qwen03" ;;
+        --qwen03) suffix=-qwen03 ;;
+        --rs-pause-position) rs_pause_position=${2:?Expected before-stg or after-stg}; shift ;;
         --ce-proxy-dir) proxy_dir="${2:?Expected proxy directory}"; shift ;;
         --check-only|--patch-only)
             [[ "$mode" == build ]] || die "choose only one build mode"
@@ -161,7 +168,18 @@ esac
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
 [[ "$mode" != patch-only || -z "$test_mode" ]] || die "cannot test with --patch-only"
 [[ ${#test_args[@]} == 0 || "$test_mode" =~ ^(2|4)$ ]] || die "smoke filters require --smoke-test or --graph-test"
-[[ -f "$patch" ]] || die "missing $patch"
+case $rs_pause_position in
+    before-stg) version=v4-wait ;;
+    after-stg)
+        version=v5-after-stg
+        patches+=("$script_dir/patches/$name-$version.patch")
+        suffix="-$version$suffix"
+        ;;
+    *) die "Expected --rs-pause-position before-stg|after-stg" ;;
+esac
+dest=${dest:-"$script_dir/../nccl/$name$suffix"}
+for patch in "${patches[@]}"; do [[ -f "$patch" ]] || die "missing $patch"; done
+echo "=== Persistent NCCL $version rs_pause_position=$rs_pause_position"
 if [[ "$mode" != patch-only ]]; then
     echo "=== NCCL arch=$arch persistent=$pair_arch build=$build"
     [[ -x "$cuda_home/bin/cuobjdump" && -x "$cuda_home/bin/nvcc" ]] || die "set --cuda-home to a CUDA toolkit"
@@ -175,14 +193,19 @@ fi
 dest="$(cd -- "$dest" && pwd)"
 [[ -e "$dest/.git" ]] || die "expected an NCCL checkout at $dest"
 [[ "$(git -C "$dest" rev-parse --verify HEAD)" == "$pin" ]] || die "expected $tag ($pin)"
-if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
+# Feed one patch stream so git checks and reverses the V5 delta against V4
+# in memory, including files touched by both patches.
+apply_persistent_patch() {
+    cat "${patches[@]}" | git -C "$dest" apply "$@" -
+}
+if apply_persistent_patch --reverse --check 2>/dev/null; then
     echo "=== Persistent patch already present"
 elif [[ "$mode" == check-only ]]; then
-    die "missing patch in $dest"
+    die "missing $version patch in $dest"
 else
     [[ -z "$(git -C "$dest" status --porcelain -- src makefiles)" ]] || die "use a clean independent --dest"
-    git -C "$dest" apply --check "$patch" || die "patch does not apply to $dest"
-    git -C "$dest" apply "$patch"
+    apply_persistent_patch --check || die "patch does not apply to $dest"
+    apply_persistent_patch
 fi
 echo "=== $name at $pin ($dest)"
 if [[ "$mode" == patch-only ]]; then exit 0; fi
@@ -203,7 +226,7 @@ if [[ "$mode" == build ]]; then
     fi
 fi
 [[ -f "$lib" ]] || die "missing $lib"
-grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs-v4-wait+cuda' "$lib" || die "incorrect version in $lib"
+grep -aqF "NCCL version 2.32.3-persistent-multimem-ag-rs-$version+cuda" "$lib" || die "expected $version in $lib"
 exports="$(nm -D --defined-only "$lib")"
 for symbol in ncclMultimem{MaxSplitCtas,SetImportedFd,CeAllGather,QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord,PlanRecordFirst}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"

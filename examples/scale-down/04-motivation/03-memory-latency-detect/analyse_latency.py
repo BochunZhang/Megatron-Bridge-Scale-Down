@@ -154,20 +154,31 @@ def _stats(cycles):
     )
 
 
+def _rs_bandwidth(rows, span):
+    """Measure TX response bytes per ns over the RS kernel and its middle 60%."""
+    start, end = span
+    edge = (end - start) / 5
+    middle = [r for r in rows if r["start_ns"] >= start + edge and r["end_ns"] <= end - edge]
+    full = sum(r["tx_responses_bytes"] for r in rows) / (end - start)
+    if not middle:
+        return full, None
+    return full, sum(r["tx_responses_bytes"] for r in middle) / (middle[-1]["end_ns"] - middle[0]["start_ns"])
+
+
 def _summary(rows):
     groups = defaultdict(list)
     for row in rows:
         groups[row["rank"], row["mode"], row["pause"]].append(row)
     summary = {}
     for key, runs in groups.items():
-        record = {
-            f: runs[0][f] for f in ("rank", "variant", "mode", "pause", "compute_sync", "compute_kernel", "grid")
-        }
-        for field in (*_STATS, "compute_us", "span_per_call_us", "comm_us"):
-            record[field] = median(r[field] for r in runs) if runs[0][field] is not None else None
+        keys = ("rank", "variant", "mode", "pause", "compute_sync", "rs_pause_position", "compute_kernel", "grid")
+        record = {f: runs[0][f] for f in keys}
+        for field in (*_STATS, "compute_us", "span_per_call_us", "comm_us", "rs_full_tx_gbps", "rs_mid60_tx_gbps"):
+            record[field] = median(r[field] for r in runs) if all(r[field] is not None for r in runs) else None
         record.update(
             samples=sum(r["samples"] for r in runs),
             groups=len(runs),
+            rs_mid60_drop_pct=None,
             vs_idle_ns=None,
             vs_compute_pct=None,
             span_vs_solo_pct=None,
@@ -176,6 +187,10 @@ def _summary(rows):
         )
         summary[key] = record
     for (rank, mode, pause), row in summary.items():
+        if mode == "rs_only" and row["rs_mid60_tx_gbps"] is not None:
+            baseline = summary.get((rank, mode, 0), {}).get("rs_mid60_tx_gbps")
+            if baseline:
+                row["rs_mid60_drop_pct"] = 100 * (1 - row["rs_mid60_tx_gbps"] / baseline)
         if row["span_per_call_us"] is not None:
             solo_us = summary[rank, "solo", 0]["span_per_call_us"]
             row["span_vs_solo_pct"] = (row["span_per_call_us"] / solo_us - 1) * 100
@@ -215,6 +230,7 @@ def analyse(path: Path) -> None:
     if sync_modes not in ({"legacy"}, {"external_event"}):
         raise ValueError(f"Unknown or inconsistent compute synchronization: {sync_modes}")
     compute_sync = sync_modes.pop()
+    rs_pause_position = base._rs_pause_position(cfgs)
     replays, windows = {}, defaultdict(list)
     contexts, geometry = {}, {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -258,7 +274,13 @@ def analyse(path: Path) -> None:
             rank, mode, pause, repeat = key
             cfg, item = cfgs[rank], records[key]
             label = dict(
-                rank=rank, variant=cfg["variant"], mode=mode, pause=pause, repeat=repeat, compute_sync=compute_sync
+                rank=rank,
+                variant=cfg["variant"],
+                mode=mode,
+                pause=pause,
+                repeat=repeat,
+                compute_sync=compute_sync,
+                rs_pause_position=rs_pause_position,
             )
             metric_ops = ops or [dict(start=spans[0][0], end=spans[-1][1])]
             rows = base._metrics(metrics.pop(key, []), metric_ops, 1e9 / cfg["metric_hz"])
@@ -271,6 +293,7 @@ def analyse(path: Path) -> None:
                 if not any(r[direction] > 0 for r in rows):
                     raise ValueError(f"No directional NVLink traffic in {key}")
 
+            full_tx, mid_tx = _rs_bandwidth(rows, spans[0]) if mode == "rs_only" else (None, None)
             cycles = [None] * len(spans)
             alignment = (None,) * 4
             if cfg["probe_enabled"]:
@@ -306,6 +329,8 @@ def analyse(path: Path) -> None:
                     compute_us=median((hi - lo) / 1000 for lo, hi in spans) if ops else None,
                     span_per_call_us=(spans[-1][1] - spans[0][0]) / len(ops) / 1000 if ops else None,
                     comm_us=(bg["end"] - bg["start"]) / 1000 if bg and mode != "placeholder" else None,
+                    rs_full_tx_gbps=full_tx,
+                    rs_mid60_tx_gbps=mid_tx,
                     work_green=contexts[rank][0],
                     probe_green=contexts[rank][1],
                     epoch_ns=alignment[0],

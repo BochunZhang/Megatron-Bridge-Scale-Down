@@ -52,6 +52,7 @@ while (( $# )); do
     case $1 in
         --help|-h)
             echo "GB200 $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
+            echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
@@ -71,6 +72,7 @@ while (( $# )); do
         --pause) pause=$2 ;;
         --ag-pause) ag=$2 ;;
         --rs-pause) rs=$2 ;;
+        --rs-pause-position) rs_pause_position=$2 ;;
         --ce-granularity|--ce-ag-granularity) ce=$2 ;;
         --size-mib) size=$2 ;;
         --groups) groups=$2 ;;
@@ -178,10 +180,7 @@ launch() {
     else
         export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
     fi
-    sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
-    lib="${sdk}-qwen03/build/lib/libnccl.so.2"
-    if [[ ! -f $lib ]]; then lib="$sdk/build/lib/libnccl.so.2"; fi
-    export FSDP3_PERSISTENT_NCCL_LIB=${FSDP3_PERSISTENT_NCCL_LIB:-$lib}
+    resolve_benchmark_nccl
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
     metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
@@ -205,8 +204,7 @@ launch() {
         IFS=$'\t' read -r model visible <<< "$inventory"
         [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
         stage=nccl
-        [[ -r $FSDP3_PERSISTENT_NCCL_LIB ]] ||
-            fail "Cannot read $FSDP3_PERSISTENT_NCCL_LIB. Set FSDP3_PERSISTENT_NCCL_LIB to persistent NCCL 2.32.3 v4-wait"
+        check_benchmark_nccl
         if (( nodes > 1 )); then
             stage=gloo
             source "$common/gloo_socket_ifname.sh"
@@ -218,7 +216,7 @@ launch() {
     if ! $dry; then echo "Resolving run time for node $NODE_RANK of $nodes"; fi
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
-    report="$out/gb200-$variant-dp$gpu-$cta_tag-node$NODE_RANK"
+    report="$out/gb200-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
     command=()
     if $profile; then
         metric_devices=all
@@ -233,7 +231,8 @@ launch() {
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
         "$dir/benchmark.py" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
         --ag-cta "$ag_cta" --rs-cta "$rs_cta" --ce-granularity-bytes "$ce_bytes"
-        --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --metric "$freq" --out "$out")
+        --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --rs-pause-position "$rs_pause_position"
+        --metric "$freq" --out "$out")
     if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
     stage=results
     mkdir -p "$(dirname "$out")"
@@ -253,6 +252,7 @@ launch() {
     {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
+        echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
@@ -295,7 +295,7 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
     if (( NODE_RANK == 0 )); then
         stage=ce-self-import
         grep -hE 'CE multicast rank 0 self-imported (FABRIC|POSIX_FD) handle' "$out"/nccl-*.log ||
-            fail "Missing rank 0 multicast self-import evidence. Check persistent NCCL v4-wait and nccl-*.log"
+            fail "Missing rank 0 multicast self-import evidence. Check persistent NCCL $persistent_version and nccl-*.log"
     fi
     if $profile; then
         stage=nsys-report

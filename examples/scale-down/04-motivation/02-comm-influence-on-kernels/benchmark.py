@@ -100,7 +100,7 @@ def _check_collective(task, group):
 
 def _bind_ce(lib):
     if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1" or not hasattr(lib, "ncclMultimemCeAllGather"):
-        raise RuntimeError("CE AG requires persistent NCCL v4-wait and NCCL_CE_MC_SELF_IMPORT=1 before NCCL init")
+        raise RuntimeError("CE AG requires v4-wait or v5-after-stg with NCCL_CE_MC_SELF_IMPORT=1 before NCCL init")
     ptr = ctypes.c_void_p
     lib.ncclMultimemCeAllGather.argtypes = [ptr, ptr, ctypes.c_size_t, ctypes.c_size_t, ptr, ptr]
     lib.ncclMultimemCeAllGather.restype = ctypes.c_int
@@ -232,6 +232,7 @@ def _run(args, device, cleanup):
         "groups": args.groups,
         "kernels": args.kernels,
         "compute_sync": "external_event",
+        "rs_pause_position": args.rs_pause_position,
         "full_bytes": args.size_mib << 20,
         "metric_hz": args.metric,
         "warmup": args.warmup,
@@ -364,6 +365,7 @@ def main() -> None:
         parser.add_argument(f"--{name}", type=int, required=True)
     for name in ("ag-cta", "rs-cta"):
         parser.add_argument(f"--{name}", type=int, choices=(1, 2, 4, 6, 8), default=1)
+    parser.add_argument("--rs-pause-position", choices=("before-stg", "after-stg"), required=True)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)

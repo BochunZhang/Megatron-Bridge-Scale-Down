@@ -11,6 +11,7 @@ ref="$dir/../02-comm-influence-on-kernels"
 green="$root/examples/gb200/nvls-collective-gemm-background"
 capacity=1048576
 probe=on
+rs_only=false
 fail() { echo "$*" >&2; exit 2; }
 
 check_mcore() {
@@ -55,12 +56,15 @@ while (( $# )); do
     case $1 in
         --help|-h)
             echo "GB200 $variant --gpu N [--nnode N] [--pause 0,1024,... | --ag-pause LIST --rs-pause LIST]"
+            echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
+            echo "  [--rs-only]  measure standalone RS, plus idle when the probe is on"
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--probe-capacity 1048576 records/warp, multiple of 32] [--probe-off]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
             exit ;;
         --probe-off) probe=off; shift; continue ;;
+        --rs-only) rs_only=true; shift; continue ;;
         --dry-run) dry=true; shift; continue ;;
         --report-only|--nsys-report-only) report_only=true; shift; continue ;;
     esac
@@ -74,6 +78,7 @@ while (( $# )); do
         --pause) pause=$2 ;;
         --ag-pause) ag=$2 ;;
         --rs-pause) rs=$2 ;;
+        --rs-pause-position) rs_pause_position=$2 ;;
         --probe-capacity) capacity=$2 ;;
         --size-mib) size=$2 ;;
         --groups) groups=$2 ;;
@@ -126,6 +131,7 @@ launch() {
     (( size < 65536 )) || fail "Multimem requires --size-mib < 65536"
     (( freq >= 10000 && freq <= 200000 )) || fail "Expected --metric 10000..200000 Hz"
     [[ -z $pause || -z $ag$rs ]] || fail "Choose --pause or per-direction lists"
+    if $rs_only && [[ -n $ag ]]; then fail "--ag-pause is incompatible with --rs-only"; fi
     ag=${pause:-${ag:-$ag_default}}
     rs=${pause:-${rs:-$rs_default}}
     for values in "$ag" "$rs"; do
@@ -159,10 +165,7 @@ launch() {
     else
         export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
     fi
-    sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
-    lib="${sdk}-qwen03/build/lib/libnccl.so.2"
-    if [[ ! -f $lib ]]; then lib="$sdk/build/lib/libnccl.so.2"; fi
-    export FSDP3_PERSISTENT_NCCL_LIB=${FSDP3_PERSISTENT_NCCL_LIB:-$lib}
+    resolve_benchmark_nccl
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
     metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
@@ -171,13 +174,19 @@ launch() {
     echo "GB200 $variant DP=$gpu nodes=$nodes GPU/node=$per_node 1800 MHz CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"
     echo "GEMM margin=${NVTE_EXT_MARGIN_SM:-unset} RMSNorm margin=$margin groups=$groups kernels=$kernels full=$size MiB"
     echo "Green Context probe=2 SM, work=150 SM, recording=$probe, capacity=$capacity per warp"
-    echo "compute_sync=external_event, compute boundaries per graph=$((kernels - 1))"
+    local boundaries=$((kernels - 1))
+    if $rs_only; then boundaries=0; fi
+    echo "compute_sync=external_event, compute boundaries per graph=$boundaries"
     case $variant in
         rmsnorm) echo "Q RMSNorm 98304x256, target=$((152 - margin)) SM" ;;
         rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((152 - margin)) SM" ;;
     esac
     if [[ $probe == on ]]; then echo "idle (probe only)"; fi
-    echo "solo -> placeholder -> AG only + overlap ($ag) -> RS only + overlap ($rs)"
+    if $rs_only; then
+        echo "RS only ($rs), no compute kernels in measured graphs"
+    else
+        echo "solo -> placeholder -> AG only + overlap ($ag) -> RS only + overlap ($rs)"
+    fi
     [[ ${CUDA_LAUNCH_BLOCKING:-0} != 1 ]] || fail "CUDA_LAUNCH_BLOCKING=1 prevents probe overlap"
     if ! $dry; then
         stage=mcore
@@ -188,8 +197,7 @@ launch() {
         IFS=$'\t' read -r model visible <<< "$inventory"
         [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
         stage=nccl
-        [[ -r $FSDP3_PERSISTENT_NCCL_LIB ]] ||
-            fail "Cannot read $FSDP3_PERSISTENT_NCCL_LIB. Set FSDP3_PERSISTENT_NCCL_LIB to persistent NCCL 2.32.3 v4-wait"
+        check_benchmark_nccl
         if (( nodes > 1 )); then
             stage=gloo
             source "$common/gloo_socket_ifname.sh"
@@ -201,7 +209,7 @@ launch() {
     if ! $dry; then echo "Resolving run time for node $NODE_RANK of $nodes"; fi
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
-    report="$out/gb200-$variant-dp$gpu-$cta_tag-node$NODE_RANK"
+    report="$out/gb200-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
     command=()
     if $profile; then
         metric_devices=all
@@ -216,8 +224,10 @@ launch() {
         --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
         "$dir/measure.py" --probe-capacity "$capacity" --variant "$variant" --size-mib "$size" --groups "$groups" --kernels "$kernels"
         --ag-cta "$ag_cta" --rs-cta "$rs_cta"
-        --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --metric "$freq" --out "$out")
+        --warmup "$warmup" --ag-pause "$ag" --rs-pause "$rs" --rs-pause-position "$rs_pause_position"
+        --metric "$freq" --out "$out")
     if [[ $probe == off ]]; then command+=(--probe-off); fi
+    if $rs_only; then command+=(--rs-only); fi
     if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
     stage=results
     mkdir -p "$(dirname "$out")"
@@ -228,7 +238,7 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
-    prepare_launch_sync "probe=$probe capacity=$capacity"
+    prepare_launch_sync "probe=$probe capacity=$capacity rs_only=$rs_only"
     if [[ $probe == on ]]; then echo "Live: $out/rank$((NODE_RANK * per_node))-live.csv"; fi
     stage=build
     nvcc_bin="${CUDA_HOME:+$CUDA_HOME/bin/}nvcc"
@@ -246,6 +256,7 @@ launch() {
     {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
+        echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
         echo "NVTE_BWD_LAYERNORM_SM_MARGIN=$margin PROBE_SMS=2 WORK_SMS=150"

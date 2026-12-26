@@ -29,6 +29,33 @@ bash "$d/run_gb200_memory_latency_gemm_more_wave_with_margin.sh" --gpu 4 --pause
 - 多节点沿用 [02 的启动和退出屏障](../02-comm-influence-on-kernels/README.md#启动)，共享结果目录需支持硬链接。node0 退出时间戳同步、各节点完成探针编译并核对参数后，`torchrun` 才会复用 `MASTER_PORT`。每次等待默认最多 1800 秒，可用 `FSDP3_SYNC_TIMEOUT_SECONDS` 调整。重试请使用新的时间戳或结果目录。
 - 默认每个 rank 的 4 条链合计占用约 16 倍 L2 容量的显存。`--probe-capacity 1048576` 按每个 warp 每轮的最大样本数设置，须为 32 的倍数。默认映射缓冲区每卡 128 MiB，跨轮复用。原始文件按实际样本数增长，每条读 32 字节。长 pause 与多卡运行前先检查存储空间和写带宽。容量耗尽时保留已写数据并报错，禁止绕回覆盖。
 
+## RS 独跑对照
+
+默认 `--rs-pause-position after-stg` 使用 V5，`before-stg` 使用原有 V4。先按[构建说明](../../../../install/README-nccl-2.32.3-persistent-multimem-ag-rs.md#rs-写回前后对照)安装两版。若设置了 `FSDP3_PERSISTENT_NCCL_LIB`，它必须指向所选版本。启动器检查实际库的版本，所有节点须选同一位置。报告文件名、`command.txt`、rank JSON 和分析 CSV 均标明位置。旧记录缺失此字段时显示 `unknown`。
+
+下面的命令用于 8 节点、每节点 4 卡的独跑测试。在各节点配好分布式环境变量后，从 Bridge 根目录执行相同的循环。两版用相同的 13 档 RS pause、1 CTA、8192 MiB、1800 MHz、预热 2 轮和采集 5 轮。这里使用各自的默认安装目录。
+
+```bash
+(
+    set -e
+    d=examples/scale-down/04-motivation/03-memory-latency-detect
+    for pos in after-stg before-stg; do
+        env -u FSDP3_PERSISTENT_NCCL_LIB -u RUN_TIME bash "$d/run_gb200_memory_latency_rmsnorm.sh" \
+            --gpu 32 --nnode 8 --cta 1 --rs-only --rs-pause-position "$pos"
+    done
+)
+```
+
+`--rs-only` 只采集 `rs_only`，探针开启时另采集 `idle`。工作图保留 CUDA Graph、通信优先和 Green Context 分区，测量期间不发射 RMSNorm、占位或 AG。去掉该选项即可检查并跑。两版的前反向 RMSNorm margin 均为 3，仅运行前向。独立微基准没有 FSDP3 训练层边界，强同步开关不适用。两版保持同样的探针开关。若需关闭探针，给两次命令都加 `--probe-off`。
+
+在 `latency-summary.csv` 中选择 `mode=rs_only`，按 rank 和 pause 配对。先比较两版的 `pause=0`，再查看各自的带宽降幅。若相同 pause 下某版的降幅持续更大、`comm_us` 相应增长，且差异超过逐轮波动，说明该版在这个配置下限速更明显。逐轮数据在 `latency-groups.csv`。
+
+| RS 独跑字段 | 口径 |
+| --- | --- |
+| `rs_mid60_tx_gbps` | 仅使用完整落在通信 kernel 中间 60% 的区间，以 TX 响应字节数除以这些区间的总时长，单位为每卡 GB/s。缺少完整区间时留空。 |
+| `rs_full_tx_gbps` | 用 kernel 内完整采样区间的 TX 响应字节数除以整个 kernel 时长，单位为每卡 GB/s。 |
+| `rs_mid60_drop_pct` | 仅在汇总中计算。先取每档各轮中段带宽的中位数，再算 `100 × (1 − 当前档 / 同一运行同一 rank 的零暂停档)`。基线缺失或为零时留空。 |
+
 ## 32 卡默认 pause 扫描
 
 五个入口都使用下表的默认值，单位为 SM cycles。每个方向 13 档，各测通信独跑和并跑。开启探针时再加 idle、solo 和 placeholder，每个入口共 55 种配置，默认采集 275 轮。
