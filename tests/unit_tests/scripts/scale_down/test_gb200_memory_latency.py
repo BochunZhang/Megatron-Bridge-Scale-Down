@@ -58,6 +58,7 @@ def test_schedule(variant, margin):
     assert f"GEMM margin={margin} RMSNorm margin=6" in result.stdout
     assert "probe=2 SM, work=150 SM, recording=on" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
+    assert "gb200-hbm-nvlink.config" in result.stdout
     assert "compute_sync=external_event, compute boundaries per graph=9" in result.stdout
     assert "--rs-pause-position after-stg" in result.stdout
     assert "NCCL=v5-after-stg" in result.stdout

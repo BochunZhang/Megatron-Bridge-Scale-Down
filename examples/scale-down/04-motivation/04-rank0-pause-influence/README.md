@@ -4,6 +4,8 @@
 
 各入口共用 [suite.sh](suite.sh) 和 [benchmark.py](benchmark.py)。每个算子依次测独跑、1 CTA 占位、SM STMC AllGather、SM LDMC ReduceScatter SUM，最后单独跑一组 **1 MiB CE multicast AllGather**。每次正式测量回放前所有 rank 做一次图外 AllReduce。通信组在同一张 CUDA Graph 中将一种通信与计算并发执行，组末等两者完成。CE 对照与 SM 扫描分开回放。
 
+GB200 和 H800 的 `.nsys-rep` 都在 GPU Metrics 下记录 `NVLink TX User Data` 和 `NVLink RX User Data`。展开后可按采样区间查看请求和响应的 `Bytes`、`GB/s` 和 `Throughput %`（相对计数器持续峰值）。默认 `--metric 100000`，约每 10 µs 一次。H800 默认只采 rank 0 的计数器，用 `--all-rank-metrics` 覆盖所有可见卡。
+
 ## 基础暂停和 CE 对照
 
 `--base-pause B` 对 SM AG、RS 共用，单位为 SM cycles，默认 0，范围 0–4294967295。每个请求值 P 对应一张图。全局 rank 0 使用 `max(P, B)`，其他 rank 使用 `B`。脚本会补齐请求值 0 作为全卡暂停 B 的基线。多个请求值落到相同周期时保留各自的回放和统计。

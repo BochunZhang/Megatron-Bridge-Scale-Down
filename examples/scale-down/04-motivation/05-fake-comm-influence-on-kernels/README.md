@@ -75,4 +75,6 @@ bash "$d/run_gb200_fake_comm_influence_on_rmsnorm_hidden.sh" --gpu 4
 
 默认结果在 `results/scale-down/04-motivation/05-fake-comm-influence-on-kernels/`。添加 `--report-only` 可暂缓 SQLite 导出，随后用 `bash "$d/simplify.sh"` 打包，使用 `uv run --no-sync python "$d/analyse.py" REPORT.zip` 分析。多节点全部采集时打包也传 `--nsys all`。四张 CSV 用 `comm_variant=v6-fake` 标记，rank 配置同时记录 `rs_pause_position=after-stg` 和 `rs_pause_site=after-xor`。
 
+GB200 和 H800 的 `.nsys-rep` 均在 GPU Metrics 下记录 `NVLink TX User Data` 和 `NVLink RX User Data`。每个方向的请求和响应都保留 `Bytes`、`GB/s` 和 Nsys 原生 `Throughput %`。默认 `--metric 100000`，约每 10 µs 一次。`--report-only` 也会采集。
+
 与 02 的 V5 对照时保持 GPU 数、CTA、算子、margin、频率和通信大小一致。对照 `kernels.csv` 和 `groups.csv` 的覆盖率、耗时与实测方向带宽。AG 看 NVLink RX Requests，RS 看 TX Responses。相同 pause 下实际带宽可能不同，`comm_bus_gbps` 只按逻辑通信量换算。

@@ -168,7 +168,7 @@ launch() {
     resolve_benchmark_nccl
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
-    metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+    metrics="$green/gb200-hbm-nvlink.config"
     profile=false
     if [[ $scope == all || $NODE_RANK == 0 ]]; then profile=true; fi
     echo "GB200 $variant DP=$gpu nodes=$nodes GPU/node=$per_node 1800 MHz CUDA Graph AG CTA=$ag_cta RS CTA=$rs_cta"

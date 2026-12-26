@@ -231,7 +231,7 @@ launch() {
     resolve_benchmark_nccl "$comm" "$platform"
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
-    metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+    metrics="$root/examples/gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config"
     if [[ $platform == h800 ]]; then metrics="$dir/../04-rank0-pause-influence/h800-user-data.config"; fi
     profile=false
     if [[ $scope == all || $NODE_RANK == 0 ]]; then profile=true; fi

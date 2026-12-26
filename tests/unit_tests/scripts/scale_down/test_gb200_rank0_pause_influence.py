@@ -57,6 +57,31 @@ def _launch(*args, node=0, variant="gemm"):
     )
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        SUITE.parents[2] / "gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config",
+        SUITE.parents[2] / "gb200/nvls-collective-gemm-background/hopper-hbm-nvlink.config",
+        SUITE / "h800-user-data.config",
+    ],
+)
+def test_nvlink_trace_submetrics(config: Path) -> None:
+    import yaml
+
+    profile = yaml.safe_load(config.read_text())["metricSets"][0]
+    rows = {row["name"]: row["metrics"] for row in profile["displayRows"]}
+    metrics = {item["name"]: item for item in profile["metrics"]}
+    for direction in ("TX", "RX"):
+        for kind in ("Requests", "Responses"):
+            name = f"NVLink {direction} {kind} User Data"
+            assert name in rows[f"NVLink {direction} User Data"]
+            units = {item["name"]: item for item in metrics[name]["subMetrics"]}
+            assert units["Bytes"]["suffix"] == ".sum"
+            assert units["GB/s"]["suffix"] == ".sum.per_second"
+            assert units["GB/s"]["multiplier"] == 1e-9
+            assert units["Throughput %"]["suffix"] == ".avg.pct_of_peak_sustained_elapsed"
+
+
 @pytest.mark.parametrize("variant", SHAPES)
 def test_operator_launchers(variant):
     result = _launch("--ag-cta", "2", "--rs-cta", "4", variant=variant)
@@ -67,6 +92,7 @@ def test_operator_launchers(variant):
     assert command[command.index("--base-pause") + 1] == "0"
     assert result.stdout.count("Separate CE AG control: direct multicast, 0 CTA, 1 MiB") == 1
     assert "--export=none" in command and "--stats=false" in command
+    assert any(arg.endswith("/gb200-hbm-nvlink.config") for arg in command)
     assert f"/gb200/rank0_pause_influence_on_{variant}/dp32-ag2-rs4-base-pause-0-" in result.stdout
     assert f"gb200-rank0-ag-rs-{variant}" in result.stdout
     margin = "1" if variant.endswith("_with_margin") else "unset"
@@ -729,7 +755,7 @@ def test_two_node_launcher(tmp_path, scenario):
     shutil.copytree(SUITE, suite, ignore=shutil.ignore_patterns("__pycache__"))
     for path in (
         "examples/scale-down/04-motivation/benchmark_sync.sh",
-        "examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config",
+        "examples/gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config",
         "examples/gb200/hbm-conflict/ce_multicast.py",
         *(
             f"examples/scale-down/04-motivation/02-comm-influence-on-kernels/{name}"

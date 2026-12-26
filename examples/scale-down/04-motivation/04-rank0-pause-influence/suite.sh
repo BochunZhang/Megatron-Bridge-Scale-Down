@@ -139,7 +139,7 @@ fi
 
 sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
 prefix="$sdk/build"
-metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+metrics="$root/examples/gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config"
 if [[ $platform == h800 ]]; then
     export NCCL_PREFIX=${NCCL_PREFIX:-"$sdk/build-sm_90"}
     prefix=$NCCL_PREFIX

@@ -150,9 +150,14 @@ def _split_nodes(nodes, mode, cfg):
 
 
 def _read_metrics(db, windows):
-    # Scan the counters once. Long pauses can leave many samples after the compute train.
+    # Keep raw traffic counters for interval arithmetic. Only SM Active is a percentage.
+    # Nsys exports the GB/s and Throughput % tracks under the same base names.
     names = {
-        (t, i): name for t, i, name in db.execute("SELECT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS")
+        (t, i): name
+        for t, i, name in db.execute("SELECT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS")
+        if name in _RAW_METRICS
+        or name in ("SM Active [Throughput %]", "SM Active Throughput %")
+        or name.endswith((" [Sectors]", " [Bytes]", " Sectors", " Bytes"))
     }
     intervals = {}
     for gpu, spans in windows.items():
@@ -161,7 +166,7 @@ def _read_metrics(db, windows):
     samples = defaultdict(list)
     for timestamp, type_id, metric, value in db.execute("SELECT timestamp,typeId,metricId,value FROM GPU_METRICS"):
         gpu = type_id & 255
-        if gpu not in intervals:
+        if gpu not in intervals or (type_id, metric) not in names:
             continue
         starts, spans = intervals[gpu]
         index = bisect_right(starts, timestamp) - 1

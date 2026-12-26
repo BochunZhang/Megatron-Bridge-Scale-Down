@@ -131,6 +131,8 @@ tail -f rank0-live.csv
 | `latency-summary.csv` | 每个 rank、用例和 pause 的计算 kernel、grid、摊销耗时及其相对独跑增幅，探针延迟分位数、相对增量与交互量 |
 | `metrics.csv` | 02 的 HBM、NVLink、C2C 和 SM Active 计数器，默认 100 kHz，保留计算之间的空档 |
 
+在 `.nsys-rep` 的 GPU Metrics 下展开 `NVLink TX User Data` 和 `NVLink RX User Data`，可对照探针时间查看请求和响应的 `Bytes`、`GB/s` 和 `Throughput %`。默认每约 10 µs 一个采样区间，可用 `--metric` 调整频率。`metrics.csv` 按方向合计用户数据带宽，峰值占比沿用 [02 的标称带宽口径](../02-comm-influence-on-kernels/README.md)。
+
 ## 打包下载
 
 在所有节点结束写入后，从能看到完整结果的共享目录打包一次。在仓库根目录运行以下命令。

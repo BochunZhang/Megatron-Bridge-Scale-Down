@@ -108,7 +108,11 @@ uv run --no-sync python "$d/analyse.py" ~/Downloads/gb200-comm-simplify-YYYYMMDD
 
 **计算顺序验收。** 新报告标记 `compute_sync=external_event`，逐次回放检查每个后继计算的 `start_ns >=` 前一个计算的 `end_ns`，有交叠就报错。`--report-only` 将检查推迟到本地分析。未记录该设置的旧报告标记为 `legacy`，保留原有的时间交叠统计。两种报告应分别比较。看单个 kernel 耗时用 `mean_kernel_us`，看包含事件间隙的平均耗时用 `us`。`gap_us` 为每组计算之间的空隙总时长，包含事件和调度开销。
 
-GEMM 用 2MNK FLOP 和 2(MK+KN+MN) B。RMSNorm 的逻辑字节计 BF16 输入、权重、输出和 FP32 rsigma。物理带宽按 [GB200 计数器配置](../../../gb200/hbm-conflict/gb200-ce-hbm-metrics.config) 的区间计数除以实测间隔，DRAM 每 sector 32 B，读写共用 8000 GB/s 分母，NVLink 请求与响应的用户字节分 RX/TX 各 900 GB/s、双向合计 1800 GB/s。此处是设备总流量，无法按 kernel 精确分摊。看 AG 优先用 `rx_requests_gbps`，RS 用 `tx_responses_gbps`。`comm_bus_gbps` 按完整字节数 × (DP−1)/DP ÷ `comm_us` 换算，SM 与 CE 的时间区间见下文。
+**在 Nsys 时间线上看 NVLink 带宽。** 打开新采集的 `.nsys-rep`，在每张采集卡的 GPU Metrics 下展开 `NVLink TX User Data` 和 `NVLink RX User Data`。每个方向的 Requests、Responses 都提供区间用户字节数（`Bytes`）、带宽（`GB/s`）和相对该计数器持续峰值的占比（`Throughput %`）。默认 `--metric 100000`，约每 10 µs 一次。`--report-only` 也会采集这些指标。查看同一方向的用户数据总带宽时，将同一采样区间内的请求和响应 GB/s 相加，不含协议开销。
+
+分析脚本仍按 [GB200 计数器配置](../../../gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config) 的区间计数除以实测间隔，兼容仅含原始计数的旧报告。`samples.csv` 的 `nvlink_tx_user_gbps`、`nvlink_rx_user_gbps` 已按方向合计。对应的 `*_pct_of_nominal` 按单向标称 900 GB/s、双向合计 1800 GB/s 换算，与 Nsys 的 `Throughput %` 分开解读。DRAM 每 sector 32 B，读写共用 8000 GB/s 分母。上述流量覆盖整张卡，无法按 kernel 精确分摊。
+
+GEMM 用 2MNK FLOP 和 2(MK+KN+MN) B。RMSNorm 的逻辑字节计 BF16 输入、权重、输出和 FP32 rsigma。看 AG 优先用 `rx_requests_gbps`，RS 用 `tx_responses_gbps`。`comm_bus_gbps` 按完整字节数 × (DP−1)/DP ÷ `comm_us` 换算，SM 与 CE 的时间区间见下文。
 
 四张 CSV 都记录配置的 `ag_ctas`、`rs_ctas` 和 Nsys 观测到的 `background_ctas`。独跑和 CE 为 0，占位为 1。SM 通信的 grid 和 cluster 必须与该方向的配置一致。CE 行的 `pause` 留空，`ce_granularity_bytes`、`ce_chunks`、`ce_channel`、`ce_payload_bytes` 分别记录分块粒度、数据块数、实测通道和整片字节数。`waves_minus_one_slot_model` 只用于单槽位损失的敏感性分析，不能据此推断多 CTA 下的实际波次。
 

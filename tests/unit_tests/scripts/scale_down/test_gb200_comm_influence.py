@@ -57,7 +57,7 @@ def test_schedule(variant):
     assert "GEMM margin=" + ("1 " if variant.endswith("margin") else "unset ") in result.stdout
     assert "--nnodes=2 --nproc_per_node=4" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
-    assert "gb200-ce-hbm-metrics.config" in result.stdout
+    assert "gb200-hbm-nvlink.config" in result.stdout
     assert f"--variant {variant} " in result.stdout
     assert f"comm_influence_on_{variant}/" in result.stdout
 
@@ -835,8 +835,29 @@ def test_ce_node0_requires_creator_metadata(tmp_path, monkeypatch):
     assert result.returncode != 0 and "Missing rank 0 metadata" in result.stderr
 
 
-def test_counter_units_graph_correlation_and_waves(tmp_path):
-    result = _analyse(_report(tmp_path))
+def _add_native_rates(trace: Path) -> None:
+    # The SQLite export can store per-second readings before the GUI's display multiplier.
+    with sqlite3.connect(trace) as db:
+        for offset, unit, value in [(10, "[GB/s]", 90e9), (20, "[Throughput %]", 10)]:
+            db.execute(
+                """INSERT INTO TARGET_INFO_GPU_METRICS
+                   SELECT typeId,metricId+?,replace(replace(metricName,'[Bytes]',?),'[Sectors]',?)
+                   FROM TARGET_INFO_GPU_METRICS WHERE metricId IN (1,2,5,6,7,8)""",
+                (offset, unit, unit),
+            )
+            db.execute(
+                """INSERT INTO GPU_METRICS SELECT timestamp,typeId,metricId+?,?
+                   FROM GPU_METRICS WHERE metricId IN (1,2,5,6,7,8)""",
+                (offset, value),
+            )
+
+
+@pytest.mark.parametrize("native_rates", [False, True])
+def test_counter_units_graph_correlation_and_waves(tmp_path: Path, native_rates: bool) -> None:
+    trace = _report(tmp_path)
+    if native_rates:
+        _add_native_rates(trace)
+    result = _analyse(trace)
     assert result.returncode == 0, result.stderr
     with (tmp_path / "summary.csv").open() as f:
         rows = list(csv.DictReader(f))
@@ -853,6 +874,13 @@ def test_counter_units_graph_correlation_and_waves(tmp_path):
             assert float(row["throughput_loss_pct"]) == pytest.approx(100 / 11)
             assert float(row["overlap_pct"]) == 100
     assert len((tmp_path / "kernels.csv").read_text().splitlines()) == 17
+    with (tmp_path / "samples.csv").open() as f:
+        sample = next(csv.DictReader(f))
+    assert float(sample["sm_active_pct"]) == 90
+    assert float(sample["nvlink_rx_user_gbps"]) == 90
+    assert float(sample["nvlink_tx_user_gbps"]) == 45
+    assert float(sample["nvlink_rx_user_pct_of_nominal"]) == 10
+    assert float(sample["nvlink_tx_user_pct_of_nominal"]) == 5
 
 
 @pytest.mark.parametrize("correlation", [1, 2, 3, 4, 5])
@@ -1056,6 +1084,7 @@ def test_fake_pause_sweep(variant, monkeypatch):
     assert "/nccl/nccl-2.32.3-persistent-fake-comm/build/lib/libnccl.so.2" in result.stdout
     cmd = shlex.split(result.stdout.splitlines()[-1])
     assert "--fake-comm" in cmd and "--ce-granularity-bytes" not in cmd
+    assert any(arg.endswith("/gb200-hbm-nvlink.config") for arg in cmd)
     assert FAKE.name in cmd[cmd.index("--out") + 1]
     assert cmd[cmd.index("--rs-pause-position") + 1] == "after-stg"
     baseline = shlex.split(_launch(variant, *options).stdout.splitlines()[-1])
@@ -1215,6 +1244,7 @@ def test_h800_fake_metrics_and_archive(tmp_path):
     node = tmp_path / "h800/comm_influence_on_gemm_more_wave_with_margin/dp4-ag2-rs4-123/node0"
     node.mkdir(parents=True)
     trace = _report(node, ranks=4)
+    _add_native_rates(trace)
     for path in node.glob("rank*.json"):
         cfg = json.loads(path.read_text())
         cfg.update(
