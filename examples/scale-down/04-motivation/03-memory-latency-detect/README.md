@@ -110,15 +110,20 @@ tail -f rank0-live.csv
 
 ```bash
 d=examples/scale-down/04-motivation/03-memory-latency-detect
+# 每次匹配的运行只取 node0 的 .nsys-rep 和 rank0-live.csv
 bash "$d/simplify.sh" --gpu 32 --cta 1
 
 # 只下载已分析的 CSV、rank 配置和日志
 bash "$d/simplify.sh" --gpu 32 --cta 1 --summary-only -o latency-summary-dp32.zip
+
+# 需要在本地重新分析时，显式下载完整包（包含所有 rank 的原始样本，可能很大）
+bash "$d/simplify.sh" --gpu 32 --cta 1 --full -o latency-full-dp32.zip
 ```
 
-- 默认从测试结果根目录收集所有匹配的算子、时间戳及 probe 开关组，生成 `gb200-latency-simplify-<时间>.zip`。下载终端 `Download:` 行给出的文件。支持 `RESULTS_ROOT`、`--results-root DIR`，也可以直接把某个算子、`dp*` 或 `nodeN` 目录作为位置参数。指定的 ZIP 文件已存在时拒绝覆盖。
-- 完整包保留各节点的 `.nsys-rep`、rank JSON、回放索引、实时 CSV、每个 warp 的原始二进制数据、分析 CSV 和运行日志，跳过 SQLite 和构建产物。默认收集全部报告。若测试只采集 node0，传 `--nsys node0`，其余节点的探针数据仍保留。不同方向的 CTA 数可以用 `--ag-cta N --rs-cta M` 分别筛选。
-- 检查 `manifest.json` 的 `incomplete`。缺报告、缺 rank、回放索引不连续或原始文件长度不符时会保留现有数据并提示。打包过程中选中的文件发生变化时终止，不发布新包。`--summary-only` 省略报告、实时采样、回放索引和原始样本，无法重新分析。`--report-only` 的采集结果应使用完整包。
+- 默认包只包含每次运行的 `node0/*.nsys-rep` 和 `node0/rank0-live.csv`。关闭探针的组只有报告。缺项时在终端告警，保留已有文件。可用 `--nsys all` 额外收集其他节点的报告。实时 CSV 只提供分批统计，无法重新计算逐 kernel 延迟分位数。
+- `--summary-only` 包含分析 CSV（含 `metrics.csv`）、rank JSON 和日志。`--full` 另含全部节点的报告、回放索引、实时 CSV 和原始 `.bin`。若测试只采集 node0 的报告，可用 `--full --nsys node0`，其余节点的探针数据仍保留。这两种模式都在 `manifest.json` 的 `incomplete` 中记录缺项。
+- 所有模式都保留匹配的算子、时间戳及 probe 开关组。支持 `RESULTS_ROOT`、`--results-root DIR` 或直接指定算子、`dp*`、`nodeN` 目录。指定单个节点时只收集该节点，默认模式下非零节点只有报告。不同方向的 CTA 数可用 `--ag-cta N --rs-cta M` 分别筛选。
+- 下载终端 `Download:` 行给出的 `gb200-latency-simplify-<时间>.zip` 或 `-o` 指定的文件。已有 ZIP 不会被覆盖。若选中的文件在打包期间变化，脚本终止且不发布新包。
 
 打包只用 Python 标准库，不需要 GPU 或 NCCL。跑测试可以复用 02 的 persistent NCCL 2.32.3，需支持 `ncclMultimemPlanEntrySize`、`ncclMultimemPlanRecord` 和 `ncclMultimemPlanRecordFirst`。启动器优先读取 `FSDP3_PERSISTENT_NCCL_LIB`，未指定时先找 `-qwen03`，再找默认目录。探针和 Green Context 辅助库由启动器单独编译。只有需要新建兼容库时才使用[仓库安装脚本](../../../../install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh)。
 

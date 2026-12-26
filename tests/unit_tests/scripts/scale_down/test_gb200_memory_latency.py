@@ -8,6 +8,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterable
 from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -445,7 +446,7 @@ def test_real_launch_path_with_stub_tools(tmp_path):
         assert (node / filename).exists()
 
 
-def _collect(source, output, *args):
+def _collect(source: Path, output: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, SUITE / "simplify.py", source, "-o", output, *args],
         capture_output=True,
@@ -453,7 +454,7 @@ def _collect(source, output, *args):
     )
 
 
-def _mock_node(run, node_id, ranks, *, probe=True, trace=True):
+def _mock_node(run: Path, node_id: int, ranks: Iterable[int], *, probe: bool = True, trace: bool = True) -> Path:
     node = run / f"node{node_id}"
     node.mkdir(parents=True)
     for name in (
@@ -475,7 +476,7 @@ def _mock_node(run, node_id, ranks, *, probe=True, trace=True):
             rank=rank, probe_enabled=probe, cases=[["solo", 0]], groups=1, probe_capacity=256, sm_mhz_after=1800
         )
         (node / f"rank{rank}.json").write_text(json.dumps(cfg))
-        item = dict(mode="solo", pause=0, repeat=0)
+        item: dict[str, object] = dict(mode="solo", pause=0, repeat=0)
         if probe:
             item.update(counts=[64] * 4, offsets=[0] * 4, anchors=list(range(6)))
             for w in range(4):
@@ -485,7 +486,7 @@ def _mock_node(run, node_id, ranks, *, probe=True, trace=True):
     return node
 
 
-def test_simplify_dp32_all_ranks_and_filters(tmp_path):
+def test_simplify_dp32_all_ranks_and_filters(tmp_path: Path) -> None:
     root = tmp_path / "gb200"
     parent = root / "latency_rmsnorm_hidden_probe_on"
     run = parent / "dp32-ag1-rs1-test"
@@ -495,8 +496,18 @@ def test_simplify_dp32_all_ranks_and_filters(tmp_path):
     _mock_node(parent / "dp32-ag1-rs4-test", 0, range(4))
     node = run / "node0"
     (node / "rank99-live.csv").symlink_to(node / "benchmark.log")
-    out = tmp_path / "all.zip"
+    out = tmp_path / "default.zip"
     result = _collect(tmp_path, out, "--gpu", "32", "--cta", "1")
+    assert result.returncode == 0 and "Incomplete" not in result.stderr, result.stderr
+    prefix = node.relative_to(tmp_path)
+    with ZipFile(out) as archive:
+        assert archive.testzip() is None
+        assert sorted(archive.namelist()) == [str(prefix / "rank0-live.csv"), str(prefix / "trace.nsys-rep")]
+        assert archive.read(str(prefix / "rank0-live.csv")) == b"live"
+        assert archive.read(str(prefix / "trace.nsys-rep")) == b"fake report"
+
+    out = tmp_path / "all.zip"
+    result = _collect(tmp_path, out, "--gpu", "32", "--cta", "1", "--full")
     assert result.returncode == 0, result.stderr
     assert "Download:" in result.stderr
     with ZipFile(out) as archive:
@@ -516,13 +527,38 @@ def test_simplify_dp32_all_ranks_and_filters(tmp_path):
     assert _collect(tmp_path, tmp_path / "absent.zip", "--gpu", "16").returncode == 2
 
 
-def test_simplify_partial_and_compact(tmp_path):
+def test_simplify_default_without_replay_data(tmp_path: Path) -> None:
+    parent = tmp_path / "gb200/latency_gemm_probe_on"
+    node = parent / "dp4-ag1-rs1-first/node0"
+    node.mkdir(parents=True)
+    (node / "trace.nsys-rep").write_bytes(b"report")
+    (node / "rank0-live.csv").write_text("live")
+    retry = _mock_node(parent / "dp4-ag1-rs1-retry", 0, range(2))
+    (retry / "rank0-live.csv").unlink()
+    other = _mock_node(retry.parent, 1, [2, 3])
+    out = tmp_path / "traces.zip"
+    result = _collect(parent, out, "--nsys", "all")
+    assert result.returncode == 0, result.stderr
+    assert "missing rank0-live.csv" in result.stderr and "missing rank metadata" not in result.stderr
+    with ZipFile(out) as archive:
+        assert set(archive.namelist()) == {
+            str(path.relative_to(tmp_path))
+            for path in (
+                node / "trace.nsys-rep",
+                node / "rank0-live.csv",
+                retry / "trace.nsys-rep",
+                other / "trace.nsys-rep",
+            )
+        }
+
+
+def test_simplify_partial_and_compact(tmp_path: Path) -> None:
     run = tmp_path / "gb200/latency_gemm_probe_on/dp4-ag2-rs4-test"
     node = _mock_node(run, 0, range(2))
     _mock_node(run, 1, [2], trace=False)
     (node / "rank1-warp0.bin").write_bytes(b"truncated")
     out = tmp_path / "partial.zip"
-    result = _collect(run, out, "--nsys", "node0")
+    result = _collect(run, out, "--full", "--nsys", "node0")
     assert result.returncode == 0
     with ZipFile(out) as archive:
         manifest = json.loads(archive.read("manifest.json"))
@@ -538,11 +574,16 @@ def test_simplify_partial_and_compact(tmp_path):
         assert any(p.endswith("node0/latency-summary.csv") for p in archive.namelist())
 
 
-def test_simplify_probe_off(tmp_path):
+def test_simplify_probe_off(tmp_path: Path) -> None:
     run = tmp_path / "gb200/latency_rmsnorm_probe_off/dp4-ag1-rs1-example"
-    _mock_node(run, 0, range(4), probe=False)
+    node = _mock_node(run, 0, range(4), probe=False)
     output = tmp_path / "control.zip"
     result = _collect(run.parent, output)
+    assert result.returncode == 0 and "Incomplete" not in result.stderr, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.namelist() == [str(node.relative_to(tmp_path) / "trace.nsys-rep")]
+    output = tmp_path / "control-full.zip"
+    result = _collect(run.parent, output, "--full")
     assert result.returncode == 0, result.stderr
     with ZipFile(output) as archive:
         assert not json.loads(archive.read("manifest.json"))["incomplete"]
@@ -562,7 +603,7 @@ def test_simplify_round_trip(modules, tmp_path):
     expected = (node / "latency-summary.csv").read_bytes()
     (node / "latency-summary.csv").unlink()
     output = tmp_path / "download.zip"
-    result = _collect(node, output)
+    result = _collect(node, output, "--full")
     assert result.returncode == 0, result.stderr
     with ZipFile(output) as archive:
         assert not json.loads(archive.read("manifest.json"))["incomplete"]
