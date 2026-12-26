@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import logging
 import os
@@ -26,10 +25,12 @@ from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 # Use the same Plan ABI and placeholder implementation as Qwen, without a training job.
 _MCORE = Path(os.environ["MEGATRON_LM_DIR"])
 sys.path[:0] = [
+    str(Path(__file__).resolve().parent),
     str(_MCORE / "megatron/core/distributed/fsdp/src/megatron_fsdp"),
     str(Path(__file__).resolve().parents[3] / "gb200/hbm-conflict"),
 ]
-from ce_multicast import _check_nccl, _loaded_nccl  # noqa: E402
+from ce_graph import _bind_ce, _capture_ce, _ce_ag, _init_ce, _serial_calls  # noqa: E402, F401
+from ce_multicast import _loaded_nccl  # noqa: E402
 from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan  # noqa: E402
 from sm_placeholder import SMPlaceholder  # noqa: E402
 
@@ -96,68 +97,6 @@ def _check_collective(task, group):
         expected = group.size() * (1 + group.rank() % 2) + group.size() // 2
         if not task.recv.eq(expected).all().item():
             raise RuntimeError("Invalid BF16 RS sum")
-
-
-def _bind_ce(lib):
-    if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1" or not hasattr(lib, "ncclMultimemCeAllGather"):
-        raise RuntimeError("CE AG requires v4-wait or v5-after-stg with NCCL_CE_MC_SELF_IMPORT=1 before NCCL init")
-    ptr = ctypes.c_void_p
-    lib.ncclMultimemCeAllGather.argtypes = [ptr, ptr, ctypes.c_size_t, ctypes.c_size_t, ptr, ptr]
-    lib.ncclMultimemCeAllGather.restype = ctypes.c_int
-
-
-def _ce_ag(lib, comm, task, background, *, granularity):
-    # One direct V4 call per AG. Only NCCL splits the shard, inside one ready/complete pair.
-    _check_nccl(
-        lib,
-        lib.ncclMultimemCeAllGather(
-            task.send.data_ptr(), task.recv.data_ptr(), task.send.nbytes, granularity, comm, background.cuda_stream
-        ),
-        "ncclMultimemCeAllGather",
-    )
-
-
-def _init_ce(lib, comm, task, background):
-    from torch.utils.cpp_extension import CUDA_HOME, load
-
-    # The host helper edits capture dependencies only. It launches no kernel on the GPU.
-    edges = load(
-        name="gb200_ce_ready",
-        sources=[str(Path(__file__).with_name("ce_ready.cc"))],
-        extra_include_paths=[f"{CUDA_HOME}/include"],
-        extra_ldflags=[f"-L{CUDA_HOME}/lib64/stubs", "-lcuda"],
-    )
-    # Initialize the CE window outside capture. In NCCL 2.32.3 the first eager ready
-    # value is 1, identical to GRAPH_SYNC_VALUE. Advance both slots to 3/4 so the
-    # first graph replay cannot mistake a stale eager flag for a peer arrival.
-    _ce_ag(lib, comm, task, background, granularity=0)
-    _ce_ag(lib, comm, task, background, granularity=0)
-    background.synchronize()
-    return edges
-
-
-def _serial_calls(calls, compute):
-    # Materialize record/wait nodes in the graph. An ordinary captured event can
-    # collapse into a stream dependency and leave two GEMMs directly adjacent.
-    steps = []
-    for call in calls:
-        if steps:
-            done = torch.cuda.Event(external=True)
-            steps.extend((partial(done.record, compute), partial(compute.wait_event, done)))
-        steps.append(call)
-    return steps
-
-
-def _capture_ce(*, calls, lib, comm, task, compute, background, edges, granularity):
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=compute):
-        background.wait_stream(compute)
-        _ce_ag(lib, comm, task, background, granularity=granularity)
-        edges.wait_ready(compute.cuda_stream, task.send.data_ptr(), task.send.nbytes, granularity)
-        for call in calls:
-            call()
-        compute.wait_stream(background)
-    return graph, None
 
 
 def _capture(*, calls, mode, pause, ctas, placeholder, lib, entry_bytes, group, comm, tasks, compute, background):

@@ -18,7 +18,7 @@ from rank0_workloads import SHAPES, SM_COUNTS, experiment_identity
 _LOG = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parents[4] / "results/scale-down/04-motivation/04-rank0-pause-influence"
 _PREFIX = "rank0_pause_influence_on_"
-_RUN = re.compile(r"dp(\d+)(?:-ag(\d+))?(?:-rs(\d+))?-.+")
+_RUN = re.compile(r"dp(\d+)(?:-ag(\d+))?(?:-rs(\d+))?(?:-base-pause-(?P<base>\d+))?-.+")
 _OPTIONAL = ("command.txt", "clocks.csv", "benchmark.log", "rank0-summary.csv")
 
 
@@ -45,7 +45,7 @@ def _latest(root: Path, args: argparse.Namespace) -> list[Path]:
         for path in folder.glob("dp*"):
             match = _RUN.fullmatch(path.name)
             if match and path.is_dir() and not path.is_symlink():
-                filters = (args.gpu, args.ag_cta, args.rs_cta)
+                filters = (args.gpu, args.ag_cta, args.rs_cta, args.base_pause)
                 if all(
                     want is None or str(want) == value for want, value in zip(filters, match.groups(), strict=True)
                 ):
@@ -108,10 +108,13 @@ def main() -> None:
     parser.add_argument("--gpu", type=int)
     parser.add_argument("--ag-cta", type=int)
     parser.add_argument("--rs-cta", type=int)
+    parser.add_argument("--base-pause", type=int, help="Select runs labelled with this base pause in SM cycles")
     parser.add_argument("-o", "--output", type=Path)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    if args.runs and any(arg is not None for arg in (args.results_root, args.gpu, args.ag_cta, args.rs_cta)):
+    if args.runs and any(
+        arg is not None for arg in (args.results_root, args.gpu, args.ag_cta, args.rs_cta, args.base_pause)
+    ):
         parser.error("Use explicit runs or discovery filters")
     try:
         if args.runs:
@@ -120,9 +123,13 @@ def main() -> None:
         else:
             root = args.results_root or Path(os.environ.get("RESULTS_ROOT") or _ROOT)
             nodes = _latest(root, args)
+        bases = set()
         for node in nodes:
             _LOG.info("Collecting %s", node)
-        name = f"{args.platform}-rank0-pause-simplify-{datetime.now():%Y%m%d-%H%M%S}.zip"
+            match = _RUN.fullmatch(node.parent.name)
+            bases.add(match["base"] if match else None)
+        tag = f"-base-pause-{next(iter(bases))}" if len(bases) == 1 and None not in bases else ""
+        name = f"{args.platform}-rank0-pause-simplify{tag}-{datetime.now():%Y%m%d-%H%M%S}.zip"
         _pack(nodes, args.output or root / name, args.platform)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Extract rank 0 GEMM and RMSNorm durations and traffic from separate AG and RS sweeps."""
+"""Extract rank 0 compute and traffic metrics for SM pause sweeps and the CE control."""
 
 from __future__ import annotations
 
@@ -13,22 +13,24 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from itertools import pairwise
 from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from rank0_workloads import NCCL_DIR, SHAPES, SM_COUNTS, experiment_identity, gemm_margin
+from rank0_workloads import CE_GRANULARITY_BYTES, NCCL_DIR, SHAPES, SM_COUNTS, experiment_identity, gemm_margin
 
 
 _LOG = logging.getLogger(__name__)
 _TABLES = (
     "^NVTX_EVENTS$,^StringIds$,^CUPTI_ACTIVITY_KIND_RUNTIME$,^CUPTI_ACTIVITY_KIND_KERNEL$,"
-    "^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
+    "^CUPTI_ACTIVITY_KIND_MEMCPY$,^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
 )
 _LAUNCHES = """
     SELECT COALESCE(v.text,t.value), r.globalTid >> 24, r.correlationId
@@ -85,6 +87,9 @@ def _validate(cfg: dict) -> None:
             or cfg["nccl"][:3] != [2, 32, 3]
         ):
             raise ValueError("Missing or incorrect V5 after-STG evidence")
+    base = cfg.get("base_pause", 0)
+    if type(base) is not int or not 0 <= base <= 0xFFFFFFFF:
+        raise ValueError("Invalid base pause")
     expected = [["solo", 0], ["placeholder", 0]]
     cycles = {}
     for direction in directions:
@@ -95,9 +100,25 @@ def _validate(cfg: dict) -> None:
             or not all(type(p) is int and 0 <= p <= 0xFFFFFFFF for p in values)
             or cfg[f"{direction}_ctas"] not in (1, 2, 4, 6, 8)
         ):
-            raise ValueError(f"Invalid {direction} schedule or missing zero-pause reference")
+            raise ValueError(f"Invalid {direction} schedule or missing base reference")
         cycles[direction] = values
         expected.extend([direction, p] for p in values)
+    # Historical runs have no CE case or base pause.
+    if "ce_granularity_bytes" in cfg or "base_pause" in cfg:
+        local_world = cfg.get("local_world")
+        if (
+            "base_pause" not in cfg
+            or cfg.get("ce_granularity_bytes") != CE_GRANULARITY_BYTES
+            or cfg.get("ce_backend") != "direct"
+            or cfg.get("ce_mc_self_import") != 1
+            or cfg["full_bytes"] // cfg["world"] < CE_GRANULARITY_BYTES
+            or type(local_world) is not int
+            or local_world <= 0
+            or cfg["world"] % local_world
+            or (platform == "h800" and local_world != cfg["world"])
+        ):
+            raise ValueError("Expected one direct 1 MiB CE AG control with rank 0 self-import")
+        expected.append(["ce_ag", CE_GRANULARITY_BYTES])
     if cfg["cases"] != expected:
         raise ValueError("Collective order does not match the experiment")
     if "variant" in cfg:
@@ -113,16 +134,41 @@ def _validate(cfg: dict) -> None:
     for rank, row in enumerate(cfg["ranks"]):
         for direction in ("ag", "rs"):
             values = cycles.get(direction, [])
-            if row["rank"] != rank or row.get(f"{direction}_cycles", []) != (
-                values if rank == 0 else [0] * len(values)
-            ):
+            local = [max(p, base) if rank == 0 else base for p in values]
+            if row["rank"] != rank or row.get(f"{direction}_cycles", []) != local:
                 raise ValueError(f"Incorrect encoded {direction.upper()} pauses on rank {rank}")
         clocks = (row["sm_mhz_before"], row["sm_mhz_after"])
         if any(type(mhz) is not int or mhz <= 0 or (platform == "gb200" and mhz != 1800) for mhz in clocks):
             raise ValueError(f"Unexpected SM clock on rank {rank}")
 
 
-def _replays(db, cfg, device, *, rank=0):
+def _ce_controls(db, cfg, report, nsys):
+    """Verify all node0 copies once, including ranks without performance counters."""
+    if "ce_granularity_bytes" not in cfg:
+        return {}
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "02-comm-influence-on-kernels"))
+    from ce_trace import _ce_channels, _ce_payloads
+
+    launches = {}
+    for label, pid, correlation in db.execute(_LAUNCHES, ("rank0_comm/*", "rank0_ag/*")):
+        _, rank, variant, mode, value, repeat = label.split("/")
+        if mode == "ce_ag":
+            if variant != cfg["variant"] or (pid, correlation) in launches:
+                raise ValueError(f"Unexpected CE launch {label}")
+            launches[pid, correlation] = int(rank), mode, int(value), int(repeat)
+    ranks = range(cfg["local_world"])
+    expected = {(r, "ce_ag", CE_GRANULARITY_BYTES, i) for r in ranks for i in range(cfg["groups"])}
+    if len(launches) != len(expected) or set(launches.values()) != expected:
+        raise ValueError("Missing or duplicate node0 CE graph launches")
+    channels = _ce_channels(report, nsys)
+    payloads = _ce_payloads(db, launches, dict.fromkeys(ranks, cfg), channels)
+    devices = {rank: _device(db, cfg, rank)[0] for rank in ranks}
+    if payloads.keys() != expected or any(v["deviceId"] != devices[k[0]] for k, v in payloads.items()):
+        raise ValueError("Missing or mismatched node0 CE payload")
+    return payloads
+
+
+def _replays(db, cfg, device, *, rank=0, ce_payloads=None):
     expected = {(m, p, r) for m, p in cfg["cases"] for r in range(cfg["groups"])}
     launches = {}
     for label, pid, correlation in db.execute(_LAUNCHES, (f"rank0_comm/{rank}/*", f"rank0_ag/{rank}/*")):
@@ -175,6 +221,13 @@ def _replays(db, cfg, device, *, rank=0):
                 geometry = signature
             if signature != geometry:
                 raise ValueError(f"Compute kernel or geometry changed for {key}")
+        if mode == "ce_ag":
+            # The optional SM-only comparison does not analyze CE traffic.
+            if ce_payloads is None:
+                continue
+            bg = ce_payloads[(rank, *key)]
+            if bg["graphId"] != group[0]["graphId"]:
+                raise ValueError(f"CE payload and compute belong to different graphs for {key}")
         yield key, ops, bg
 
 
@@ -221,44 +274,94 @@ def _device(db, cfg, rank):
     return devices[0]
 
 
-def _kernels(db, cfg):
-    device, gpu = _device(db, cfg, 0)
+def _rank_intervals(db, cfg, rank, gpu, required):
+    """Return complete counter intervals inside a GPU time range for one rank."""
     stamps, values = _counters(db, gpu)
+    if not stamps:
+        raise ValueError(f"Missing metrics for rank {rank} (GPU {gpu})")
+    max_gap = 1.5e9 / cfg["metric_hz"]
+
+    def intervals(start, end):
+        times = stamps[bisect_left(stamps, start) : bisect_right(stamps, end)]
+        if any(b - a > max_gap for a, b in pairwise([start, *times, end])):
+            raise ValueError(f"GPU metrics gap on rank {rank} at {start}")
+        for a, b in pairwise(times):
+            if any(field not in values[a] for field in required):
+                raise ValueError(f"Incomplete GPU metrics on rank {rank} at {a}")
+            yield b - a, values[a]
+
+    return intervals
+
+
+def _ag_volume(intervals, bg, cfg, rank, key):
+    tx_bytes = rx_bytes = 0
+    for _, counts in intervals(bg["start"], bg["end"]):
+        tx_bytes += counts["tx_requests_gbps"]
+        rx_bytes += counts["rx_requests_gbps"]
+    # One local shard issued by STMC and a complete multicast copy delivered here.
+    volume_ok = math.isclose(tx_bytes, cfg["full_bytes"] / cfg["world"], rel_tol=0.01) and math.isclose(
+        rx_bytes, cfg["full_bytes"], rel_tol=0.01
+    )
+    if not volume_ok:
+        _LOG.warning("AG counter volume mismatch on rank %d for %s: TX=%s RX=%s", rank, key, tx_bytes, rx_bytes)
+    return tx_bytes, rx_bytes, volume_ok
+
+
+def _kernel_metrics(intervals, mode, bg, op):
+    a, b = op["start"], op["end"]
+    samples = [{k: count / dt for k, count in counts.items()} for dt, counts in intervals(a, b)]
+    covered = bg is None or bg["start"] <= a < b <= bg["end"]
+    reason = "kept"
+    if not covered:
+        reason = "uncovered"
+    elif not samples:
+        reason = "no_sample"
+    elif mode == "ce_ag" and not any(start < b and a < end for start, end in bg["busy"]):
+        reason = "no_ce_payload"
+    elif mode in ("ag", "ce_ag") and min(s["rx_requests_gbps"] for s in samples) <= 10:
+        reason = "inactive_rx"
+    elif mode == "rs" and min(s["tx_responses_gbps"] for s in samples) <= 10:
+        reason = "inactive_tx"
+    rates = {
+        field: median(s[field] for s in samples) if samples and all(field in s for s in samples) else None
+        for field, _ in _COUNTERS.values()
+    }
+    return len(samples), reason, rates
+
+
+def _case_fields(cfg, mode, value):
+    """Keep requested SM cycles distinct from verified cycles and CE byte counts."""
+    sm = mode in ("ag", "rs")
+    base = cfg.get("base_pause", 0) if sm else 0
+    return dict(
+        requested_pause=value if sm else None,
+        rank0_pause=max(value, base) if sm else 0,
+        other_pause=base,
+        ce_granularity_bytes=value if mode == "ce_ag" else None,
+    )
+
+
+def _case_rows(rows, mode, value):
+    coordinate = "ce_granularity_bytes" if mode == "ce_ag" else "requested_pause"
+    return [r for r in rows if r["mode"] == mode and (r[coordinate] or 0) == value]
+
+
+def _kernels(db, cfg, ce_payloads):
+    device, gpu = _device(db, cfg, 0)
     # Legacy AG-only reports may have no response counters.
     required = {field for field, _ in _COUNTERS.values() if "responses" not in field or cfg.get("rs_ctas")}
-    max_gap = 1.5e9 / cfg["metric_hz"]
-    for (mode, pause, repeat), ops, bg in _replays(db, cfg, device):
+    intervals = _rank_intervals(db, cfg, 0, gpu, required)
+    for (mode, pause, repeat), ops, bg in _replays(db, cfg, device, ce_payloads=ce_payloads):
         for index, op in enumerate(ops, 1):
             a, b = op["start"], op["end"]
-            times = stamps[bisect_left(stamps, a) : bisect_right(stamps, b)]
-            if any(y - x > max_gap for x, y in pairwise([a, *times, b])):
-                raise ValueError(f"GPU metrics gap at {a}")
-            # Only use complete [t_i, t_i+1) samples inside this kernel, excluding event gaps.
-            samples = []
-            for start, end in pairwise(times):
-                if not required.issubset(values[start]):
-                    raise ValueError(f"Incomplete GPU metrics at {start}")
-                samples.append({k: count / (end - start) for k, count in values[start].items()})
-            covered = bg is None or bg["start"] <= a < b <= bg["end"]
-            reason = "kept"
-            if not covered:
-                reason = "uncovered"
-            elif not samples:
-                reason = "no_sample"
-            elif mode == "ag" and min(s["rx_requests_gbps"] for s in samples) <= 10:
-                reason = "inactive_rx"
-            elif mode == "rs" and min(s["tx_responses_gbps"] for s in samples) <= 10:
-                reason = "inactive_tx"
-            rates = {
-                field: median(s[field] for s in samples) if samples and all(field in s for s in samples) else None
-                for field, _ in _COUNTERS.values()
-            }
+            samples, reason, rates = _kernel_metrics(intervals, mode, bg, op)
             yield dict(
                 platform=cfg.get("platform", "gb200"),
                 variant=cfg.get("variant", "gemm"),
                 mode=mode,
-                rank0_pause=pause,
-                other_pause=0,
+                **_case_fields(cfg, mode, pause),
+                ce_chunks=bg["chunks"] if mode == "ce_ag" else None,
+                ce_payload_us=(bg["end"] - bg["start"]) / 1000 if mode == "ce_ag" else None,
                 repeat=repeat,
                 index=index,
                 start_ns=a,
@@ -267,7 +370,7 @@ def _kernels(db, cfg):
                 **_rates(cfg["shape"], (b - a) / 1000),
                 kernel=op["name"],
                 grid=op["grid"],
-                samples=len(samples),
+                samples=samples,
                 decision=reason,
                 ag_us=(bg["end"] - bg["start"]) / 1000 if mode == "ag" else None,
                 rs_us=(bg["end"] - bg["start"]) / 1000 if mode == "rs" else None,
@@ -278,7 +381,7 @@ def _kernels(db, cfg):
 def _summary(rows, cfg):
     results = []
     for mode, pause in cfg["cases"]:
-        all_ops = [r for r in rows if (r["mode"], r["rank0_pause"]) == (mode, pause)]
+        all_ops = _case_rows(rows, mode, pause)
         kept = [r for r in all_ops if r["decision"] == "kept"]
         fields = ["kernel_us", *(f for f, _ in _COUNTERS.values())]
         stats = {
@@ -295,8 +398,9 @@ def _summary(rows, cfg):
                 kernel=all_ops[0]["kernel"],
                 grid=all_ops[0]["grid"],
                 mode=mode,
-                rank0_pause=pause,
-                other_pause=0,
+                **_case_fields(cfg, mode, pause),
+                ce_chunks=all_ops[0]["ce_chunks"],
+                ce_payload_us=median(r["ce_payload_us"] for r in all_ops) if mode == "ce_ag" else None,
                 total=len(all_ops),
                 kept=len(kept),
                 kept_groups=len({r["repeat"] for r in kept}),
@@ -308,37 +412,25 @@ def _summary(rows, cfg):
             )
         )
     solo = results[0]["kernel_us"]
-    unpaused = {r["mode"]: r["kernel_us"] for r in results if r["rank0_pause"] == 0}
+    references = {r["mode"]: r["kernel_us"] for r in results if r["requested_pause"] == 0}
     for row in results:
         us = row["kernel_us"]
         row["vs_solo_pct"] = 100 * (us / solo - 1) if us and solo else None
+        base = references.get(row["mode"])
+        row["vs_sm_base_pct"] = 100 * (us / base - 1) if us and base else None
         for mode in ("ag", "rs"):
-            base = unpaused.get(mode)
-            row[f"vs_{mode}0_pct"] = 100 * (us / base - 1) if row["mode"] == mode and us and base else None
+            row[f"vs_{mode}0_pct"] = row["vs_sm_base_pct"] if row["mode"] == mode and not row["other_pause"] else None
     return results
 
 
-def _rank_replays(db, cfg, rank, reference):
+def _rank_replays(db, cfg, rank, reference, ce_payloads):
     """Compare counters on one physical GPU against the same rank 0 compute intervals."""
     device, gpu = _device(db, cfg, rank)
-    stamps, values = _counters(db, gpu)
-    if not stamps:
-        raise ValueError(f"Missing metrics for rank {rank} (GPU {gpu})")
     required = [name for name, _ in _COUNTERS.values() if name.endswith(("_requests_gbps", "_responses_gbps"))]
-    max_gap = 1.5e9 / cfg["metric_hz"]
-
-    def intervals(start, end):
-        times = stamps[bisect_left(stamps, start) : bisect_right(stamps, end)]
-        if any(b - a > max_gap for a, b in pairwise([start, *times, end])):
-            raise ValueError(f"GPU metrics gap on rank {rank} at {start}")
-        for a, b in pairwise(times):
-            if any(field not in values[a] for field in required):
-                raise ValueError(f"Incomplete NVLink metrics on rank {rank} at {a}")
-            yield b - a, values[a]
-
-    for key, ops, bg in _replays(db, cfg, device, rank=rank):
+    intervals = _rank_intervals(db, cfg, rank, gpu, required)
+    for key, ops, bg in _replays(db, cfg, device, rank=rank, ce_payloads=ce_payloads):
         mode, pause, repeat = key
-        if bg and any(not (bg["start"] <= op["start"] < op["end"] <= bg["end"]) for op in ops):
+        if mode != "ce_ag" and bg and any(not (bg["start"] <= op["start"] < op["end"] <= bg["end"]) for op in ops):
             raise ValueError(f"Background does not cover rank {rank} compute for {key}")
         # Keep zero-traffic samples. Selecting on TX would bias a throttled rank upwards.
         samples = [sample for start, end in reference[key] for sample in intervals(start, end)]
@@ -347,26 +439,16 @@ def _rank_replays(db, cfg, rank, reference):
             raise ValueError(f"No complete counter samples on rank {rank} for {key}")
         tx_bytes = rx_bytes = volume_ok = None
         if mode == "ag":
-            tx_bytes = rx_bytes = 0
-            for _, counts in intervals(bg["start"], bg["end"]):
-                tx_bytes += counts["tx_requests_gbps"]
-                rx_bytes += counts["rx_requests_gbps"]
-            # One local shard issued by STMC and a complete multicast copy delivered here.
-            volume_ok = math.isclose(tx_bytes, cfg["full_bytes"] / cfg["world"], rel_tol=0.01) and math.isclose(
-                rx_bytes, cfg["full_bytes"], rel_tol=0.01
-            )
-            if not volume_ok:
-                _LOG.warning(
-                    "AG counter volume mismatch on rank %d for %s: TX=%s RX=%s", rank, key, tx_bytes, rx_bytes
-                )
+            tx_bytes, rx_bytes, volume_ok = _ag_volume(intervals, bg, cfg, rank, key)
+        fields = _case_fields(cfg, mode, pause)
         yield dict(
             variant=cfg["variant"],
             mode=mode,
-            rank0_pause=pause,
+            **fields,
             repeat=repeat,
             rank=rank,
             uuid=cfg["ranks"][rank]["uuid"],
-            local_pause=pause if rank == 0 else 0,
+            local_pause=fields["rank0_pause" if rank == 0 else "other_pause"],
             kernel_mean_us=mean(op["end"] - op["start"] for op in ops) / 1000,
             samples=len(samples),
             sampled_us=duration / 1000,
@@ -377,17 +459,18 @@ def _rank_replays(db, cfg, rank, reference):
         )
 
 
-def _all_ranks(db, cfg):
+def _all_ranks(db, cfg, ce_payloads):
     """Measure traffic during rank 0 kernels 2..N and mean kernel duration on each GPU."""
     devices = [_device(db, cfg, rank) for rank in range(cfg["world"])]
     if any(len(set(column)) != cfg["world"] for column in zip(*devices)):
         raise ValueError("Expected distinct CUDA and metrics device IDs")
-    reference = {key: [(op["start"], op["end"]) for op in ops[1:]] for key, ops, _ in _replays(db, cfg, devices[0][0])}
+    root = _replays(db, cfg, devices[0][0], ce_payloads=ce_payloads)
+    reference = {key: [(op["start"], op["end"]) for op in ops[1:]] for key, ops, _ in root}
     # Load only one device's counters at a time, even for large eight-GPU traces.
-    rows = [row for rank in range(cfg["world"]) for row in _rank_replays(db, cfg, rank, reference)]
+    rows = [row for rank in range(cfg["world"]) for row in _rank_replays(db, cfg, rank, reference, ce_payloads)]
     summary = []
     for mode, pause in cfg["cases"]:
-        group = [row for row in rows if (row["mode"], row["rank0_pause"]) == (mode, pause)]
+        group = _case_rows(rows, mode, pause)
         valid = all(row["ag_volume_ok"] is not False for row in group)
         stats = {}
         for field in (
@@ -407,7 +490,7 @@ def _all_ranks(db, cfg):
             dict(
                 variant=cfg["variant"],
                 mode=mode,
-                rank0_pause=pause,
+                **_case_fields(cfg, mode, pause),
                 ag_volume_ok=valid if mode == "ag" else None,
                 **stats,
             )
@@ -415,15 +498,16 @@ def _all_ranks(db, cfg):
     return rows, summary
 
 
-def _analyse(database: Path, out: Path) -> None:
+def _analyse(database: Path, out: Path, *, report: Path | None = None, nsys_bin: str | None = None) -> None:
     cfg = json.loads((out / "run.json").read_text())
     _validate(cfg)
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        ce_payloads = _ce_controls(db, cfg, (report or database).with_suffix(".nsys-rep"), _nsys(nsys_bin))
         tables = {}
         if cfg.get("all_rank_metrics"):
-            tables["all-rank-replays.csv"], tables["all-rank-summary.csv"] = _all_ranks(db, cfg)
-        rows = list(_kernels(db, cfg))
+            tables["all-rank-replays.csv"], tables["all-rank-summary.csv"] = _all_ranks(db, cfg, ce_payloads)
+        rows = list(_kernels(db, cfg, ce_payloads))
     summary = _summary(rows, cfg)
     tables.update({"rank0-kernels.csv": rows, "rank0-summary.csv": summary})
     for name, records in tables.items():
@@ -432,11 +516,16 @@ def _analyse(database: Path, out: Path) -> None:
             writer.writeheader()
             writer.writerows(records)
     for row in summary:
+        setting = ""
+        if row["requested_pause"] is not None:
+            setting = f"requested={row['requested_pause']} rank0={row['rank0_pause']} peers={row['other_pause']}"
+        elif row["mode"] == "ce_ag":
+            setting = f"chunk_bytes={row['ce_granularity_bytes']}"
         _LOG.info(
-            "%s %s pause=%d  %s us  %s  kept=%d/%d",
+            "%s %s %s  %s us  %s  kept=%d/%d",
             row["variant"],
             row["mode"],
-            row["rank0_pause"],
+            setting,
             row["kernel_us"],
             f"{row['tflops']} TFLOP/s" if cfg["shape"][2] else f"{row['logical_gbps']} logical GB/s",
             row["kept"],
@@ -446,13 +535,13 @@ def _analyse(database: Path, out: Path) -> None:
         raise ValueError("No usable kernels for one or more cases. Inspect rank0-kernels.csv")
 
 
-def _reports(source: Path) -> list[Path]:
+def _reports(source: Path, *, extract_to: Path | None = None) -> list[Path]:
     """Expand a simplify archive once and find the matching node0 reports."""
     if source.is_file() and source.suffix == ".zip":
-        destination = source.with_suffix("")
+        destination = extract_to or source.with_suffix("")
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Already extracted? Pass {destination} to analyse.py")
-        with ZipFile(source) as archive, TemporaryDirectory(dir=source.parent) as temp:
+        with ZipFile(source) as archive, TemporaryDirectory(dir=destination.parent) as temp:
             names = archive.namelist()
             if len(names) != len(set(names)) or any(
                 name.startswith("/") or ".." in Path(name).parts or "\\" in name for name in names
@@ -478,6 +567,30 @@ def _reports(source: Path) -> list[Path]:
     return reports
 
 
+def _nsys(nsys_bin: str | None) -> str:
+    candidates = (
+        Path(__file__).resolve().parents[4] / "NsightSystems-2026.6.1/bin/nsys",
+        Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
+    )
+    return nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
+
+
+@contextmanager
+def _database(report: Path, nsys_bin: str | None) -> Iterator[Path]:
+    """Use a supplied SQLite file or export one report for the lifetime of the context."""
+    if report.suffix == ".sqlite":
+        yield report
+        return
+    nsys = _nsys(nsys_bin)
+    with TemporaryDirectory() as temp:
+        database = Path(temp) / "trace.sqlite"
+        subprocess.run(
+            [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(report)],
+            check=True,
+        )
+        yield database
+
+
 def main() -> None:
     """Analyze a simplify ZIP, unpacked directory, node0 report or SQLite export."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -486,25 +599,12 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     path = args.report.resolve(strict=True)
-    if path.suffix == ".sqlite":
-        _analyse(path, path.parent)
-        return
-    candidates = (
-        Path(__file__).resolve().parents[4] / "NsightSystems-2026.6.1/bin/nsys",
-        Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
-    )
-    nsys = args.nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
     failed = []
     for report in _reports(path):
         _LOG.info("Analysing %s", report)
         try:
-            with TemporaryDirectory() as temp:
-                database = Path(temp) / "trace.sqlite"
-                subprocess.run(
-                    [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={database}", str(report)],
-                    check=True,
-                )
-                _analyse(database, report.parent)
+            with _database(report, args.nsys_bin) as database:
+                _analyse(database, report.parent, report=report, nsys_bin=args.nsys_bin)
         except (KeyError, OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as exc:
             failed.append(report)
             _LOG.error("%s: %s", report, exc)

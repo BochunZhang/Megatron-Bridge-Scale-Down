@@ -13,6 +13,7 @@ SHAPES = {
 }
 NCCL_DIR = "nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
 SM_COUNTS = {"gb200": 152, "h800": 132}
+CE_GRANULARITY_BYTES = 1 << 20
 
 
 def experiment_identity(cfg: dict) -> tuple[str, tuple[str, ...]]:

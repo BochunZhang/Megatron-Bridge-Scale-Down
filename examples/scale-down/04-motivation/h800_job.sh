@@ -31,10 +31,17 @@ export TORCH_EXTENSIONS_DIR="$job/torch-extensions"
 build="$MEGATRON_LM_DIR/megatron/core/build"
 [[ $(realpath -m "$build") == "$build" ]]
 placeholder="$TORCH_EXTENSIONS_DIR/megatron_fsdp_sm_placeholder"
-trap 'for dir in "$build" "$placeholder"; do if [[ -f $dir/build.ninja ]]; then cp "$dir/build.ninja" "$job/$SLURM_JOB_ID-${dir##*/}.ninja"; fi; done' EXIT
+extension_dirs=("$build" "$placeholder")
+artifacts=("$build/nccl_allocator.so" "$placeholder/megatron_fsdp_sm_placeholder.so" "$build/.ninja_log" "$placeholder/.ninja_log")
+if [[ ${build_ce_ready:-false} == true ]]; then
+    ce="$TORCH_EXTENSIONS_DIR/gb200_ce_ready"
+    extension_dirs+=("$ce")
+    artifacts+=("$ce/gb200_ce_ready.so" "$ce/.ninja_log")
+fi
+trap 'for dir in "${extension_dirs[@]}"; do if [[ -f $dir/build.ninja ]]; then cp "$dir/build.ninja" "$job/$SLURM_JOB_ID-${dir##*/}.ninja"; fi; done' EXIT
 cd "$job/bridge"
 init_extensions() {
-    LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - <<'PY' 2>&1 | tee "$job/$SLURM_JOB_ID-$1.log"
+    LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - "${build_ce_ready:-false}" <<'PY' 2>&1 | tee "$job/$SLURM_JOB_ID-$1.log"
 import os
 import sys
 from importlib.util import find_spec
@@ -51,23 +58,32 @@ sys.path.insert(0, str(core / "distributed/fsdp/src/megatron_fsdp"))
 from sm_placeholder import load_placeholder_extension
 
 load_placeholder_extension()
+if sys.argv[1] == "true":
+    sys.path.insert(0, str(Path.cwd() / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"))
+    from ce_graph import load_ce_ready
+
+    load_ce_ready()
 libs = {Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines()
         if "/libnccl.so" in line}
 assert libs == {Path(os.environ["FSDP3_PERSISTENT_NCCL_LIB"]).resolve()}, libs
 PY
 }
 verify() {
+    if [[ ${build_ce_ready:-false} == true ]]; then
+        grep -Fx "$(sha256sum "$ce/gb200_ce_ready.so")" "$job/extensions.sha256"
+        grep -Fx "$(sha256sum "$ce/.ninja_log")" "$job/extensions.sha256"
+    fi
     sha256sum -c "$job/sdk.sha256" "$job/extensions.sha256"
 }
 if [[ $phase == build ]]; then
     [[ $SLURM_JOB_PARTITION == cpu && ! -e $build/nccl_allocator.so && ! -e $placeholder ]]
+    if [[ ${build_ce_ready:-false} == true ]]; then [[ ! -e $ce ]]; fi
     # Only the CPU loader needs a stand-in for the CUDA driver SONAME.
     mkdir "$job/stubs"
     ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" "$job/stubs/libcuda.so.1"
     export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$job/stubs"
     init_extensions build
-    sha256sum "$build/nccl_allocator.so" "$placeholder/megatron_fsdp_sm_placeholder.so" \
-        "$build/.ninja_log" "$placeholder/.ninja_log" > "$job/extensions.sha256"
+    sha256sum "${artifacts[@]}" > "$job/extensions.sha256"
 elif [[ $phase == profile || $phase == profile-margin1 ]]; then
     [[ $SLURM_JOB_PARTITION == normal && $SLURM_JOB_NUM_NODES == 1 ]]
 else

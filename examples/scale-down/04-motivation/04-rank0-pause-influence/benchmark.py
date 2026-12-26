@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Measure BF16 GEMM or RMSNorm while only global rank 0 varies its AG or RS pause."""
+"""Measure BF16 compute with SM pause sweeps and one separate 1 MiB CE AllGather control."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
-from rank0_workloads import NCCL_DIR, SHAPES, SM_COUNTS, gemm_margin
+from rank0_workloads import CE_GRANULARITY_BYTES, NCCL_DIR, SHAPES, SM_COUNTS, gemm_margin
 
 
 _LOG = logging.getLogger(__name__)
@@ -61,9 +61,12 @@ def _workload(variant, count, device, *, rmsnorm_margin):
     return calls, checks
 
 
-def _schedule(ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None) -> list[tuple[str, int, int]]:
-    # The sweep coordinate is global. Never key graphs by the local value,
-    # which is zero for every collective on every other rank.
+def _schedule(
+    ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None, base_pause: int = 0
+) -> list[tuple[str, int, int]]:
+    # Keep requested points distinct even when several clamp to the same local pause.
+    if not 0 <= base_pause <= 0xFFFFFFFF:
+        raise ValueError("Expected a uint32 base pause")
     if ag_pauses is None and rs_pauses is None:
         raise ValueError("At least one collective must be selected")
     cases = [("solo", 0, 0), ("placeholder", 0, 0)]
@@ -75,7 +78,8 @@ def _schedule(ag_pauses: str | None, *, rank: int, rs_pauses: str | None = None)
             raise ValueError(f"Expected unique uint32 {mode} pauses")
         if 0 not in cycles:
             cycles.insert(0, 0)
-        cases.extend((mode, p, p if rank == 0 else 0) for p in cycles)
+        cases.extend((mode, p, max(p, base_pause) if rank == 0 else base_pause) for p in cycles)
+    cases.append(("ce_ag", CE_GRANULARITY_BYTES, 0))
     return cases
 
 
@@ -143,6 +147,10 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     import transformer_engine
     import transformer_engine.pytorch
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "02-comm-influence-on-kernels"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "gb200/hbm-conflict"))
+    from ce_graph import _bind_ce, _capture_ce, _init_ce, _serial_calls
+
     sys.path.insert(0, str(Path(os.environ["MEGATRON_LM_DIR"]) / "megatron/core/distributed/fsdp/src/megatron_fsdp"))
     from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan
     from sm_placeholder import SMPlaceholder
@@ -159,8 +167,11 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         raise RuntimeError(f"Expected 4 or 8 SM90 GPUs, got {world} × {props}")
     uuid = str(props.uuid).removeprefix("GPU-")
     lib = _nccl(args.platform)
+    _bind_ce(lib)
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
-    schedule = _schedule(args.ag_pause, rank=rank, rs_pauses=args.rs_pause)
+    schedule = _schedule(args.ag_pause, rank=rank, rs_pauses=args.rs_pause, base_pause=args.base_pause)
+    if args.size_mib < world:
+        raise ValueError("CE AG requires at least 1 MiB per rank")
     experiment = "rank0-" + "-".join(widths) + "-" + args.variant
     cfg = dict(
         experiment=experiment,
@@ -171,9 +182,14 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
         nccl_sha256=os.environ["RANK0_NCCL_SHA256"],
         rs_pause_position="after-stg",
         world=world,
+        local_world=int(os.environ["LOCAL_WORLD_SIZE"]),
         variant=args.variant,
         shape=SHAPES[args.variant],
         full_bytes=args.size_mib << 20,
+        base_pause=args.base_pause,
+        ce_granularity_bytes=CE_GRANULARITY_BYTES,
+        ce_backend="direct",
+        ce_mc_self_import=int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
         cases=[(mode, p) for mode, p, _ in schedule],
         groups=args.groups,
         kernels=args.kernels,
@@ -213,10 +229,10 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     tasks = {}
     elements = cfg["full_bytes"] // 2
     with torch.cuda.use_mem_pool(pool):
-        if "ag" in widths:
-            full = torch.empty(elements, dtype=torch.bfloat16, device=device)
-            shard = torch.full((elements // world,), rank + 1, dtype=full.dtype, device=device)
-            tasks["ag"] = MultimemTask(shard, full, None, "ag")
+        # The independent CE control also needs AG buffers in an RS-only SM sweep.
+        full = torch.empty(elements, dtype=torch.bfloat16, device=device)
+        shard = torch.full((elements // world,), rank + 1, dtype=full.dtype, device=device)
+        tasks["ag"] = MultimemTask(shard, full, None, "ag")
         if "rs" in widths:
             source = torch.empty(elements, dtype=torch.bfloat16, device=device)
             reduced = torch.empty(elements // world, dtype=source.dtype, device=device)
@@ -245,7 +261,7 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
     def validate(direction: str) -> None:
         for actual, expected in checks:
             torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.02)
-        if direction == "ag":
+        if direction in ("ag", "ce_ag"):
             for peer, chunk in enumerate(tasks["ag"].recv.chunk(world)):
                 if not chunk.eq(peer + 1).all().item():
                     raise RuntimeError(f"Incorrect AG shard {peer}")
@@ -254,11 +270,21 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
             if not tasks["rs"].recv.eq(expected_sum).all().item():
                 raise RuntimeError(f"Incorrect RS sum on rank {rank}")
 
-    graphs, encoded = {}, {mode: [] for mode in widths}
-    cleanup.callback(graphs.clear)
-    for mode, sweep, local in schedule:
+    edges = _init_ce(lib, comm, tasks["ag"], background, granularity=CE_GRANULARITY_BYTES)
+
+    def capture(mode, local, steps):
+        if mode == "ce_ag":
+            return _capture_ce(
+                calls=steps,
+                lib=lib,
+                comm=comm,
+                task=tasks["ag"],
+                compute=compute,
+                background=background,
+                edges=edges,
+                granularity=CE_GRANULARITY_BYTES,
+            )
         graph = torch.cuda.CUDAGraph()
-        boundaries = [torch.cuda.Event(external=True) for _ in calls[1:]]
         plan = None
         if mode in tasks:
             host = torch.empty(entry_bytes, dtype=torch.uint8, pin_memory=True)
@@ -282,21 +308,27 @@ def _run(args: argparse.Namespace, cleanup: ExitStack) -> None:
                     started=started,
                 )
                 compute.wait_event(started)
-            for index, call in enumerate(calls):
-                if index:
-                    boundaries[index - 1].record(compute)
-                    compute.wait_event(boundaries[index - 1])
-                call()
+            for step in steps:
+                step()
             if mode == "placeholder":
                 placeholder.stop()
             elif mode in tasks:
                 batch.wait(1, compute)
-        graphs[mode, sweep] = graph, plan, boundaries
-        cleanup.callback(graph.reset)
         if mode in tasks:
             encoded[mode].append(_check_plan(bytes(host.tolist()), expected=local, mode=mode))
             plan.copy_(host)
-            tasks[mode].recv.fill_(-1)
+        return graph, plan
+
+    graphs, encoded = {}, {mode: [] for mode in widths}
+    cleanup.callback(graphs.clear)
+    for mode, sweep, local in schedule:
+        steps = _serial_calls(calls, compute)
+        graph, plan = capture(mode, local, steps)
+        graphs[mode, sweep] = graph, plan, steps
+        cleanup.callback(graph.reset)
+        task = tasks.get("ag" if mode == "ce_ag" else mode)
+        if task is not None:
+            task.recv.fill_(-1)
         for actual, _ in checks:
             actual.fill_(float("nan"))
         torch.cuda.synchronize()
@@ -344,6 +376,7 @@ def main() -> None:
     parser.add_argument("--platform", choices=SM_COUNTS, required=True)
     parser.add_argument("--variant", choices=SHAPES, required=True)
     parser.add_argument("--all-rank-metrics", action="store_true")
+    parser.add_argument("--base-pause", type=int, default=0)
     for option in ("size-mib", "groups", "kernels", "warmup", "metric"):
         parser.add_argument(f"--{option}", required=True, type=int)
     for mode in ("ag", "rs"):

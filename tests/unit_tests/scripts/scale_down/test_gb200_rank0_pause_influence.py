@@ -14,8 +14,11 @@ import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
@@ -61,8 +64,10 @@ def test_operator_launchers(variant):
     command = shlex.split(result.stdout.splitlines()[-1])
     assert command[command.index("--variant") + 1] == variant
     assert "--ag-pause" in command and "--rs-pause" in command
+    assert command[command.index("--base-pause") + 1] == "0"
+    assert result.stdout.count("Separate CE AG control: direct multicast, 0 CTA, 1 MiB") == 1
     assert "--export=none" in command and "--stats=false" in command
-    assert f"/gb200/rank0_pause_influence_on_{variant}/dp32-ag2-rs4-" in result.stdout
+    assert f"/gb200/rank0_pause_influence_on_{variant}/dp32-ag2-rs4-base-pause-0-" in result.stdout
     assert f"gb200-rank0-ag-rs-{variant}" in result.stdout
     margin = "1" if variant.endswith("_with_margin") else "unset"
     assert f"GEMM margin={margin} RMSNorm margin=4" in result.stdout
@@ -84,7 +89,7 @@ def test_h800_single_node(variant, monkeypatch):
     assert command[command.index("--variant") + 1] == variant
     assert command[command.index("--ag-pause") + 1] == "0,512,1024,1536,3072"
     assert command[command.index("--rs-pause") + 1] == "0,1024,2048,2560,3072"
-    assert f"/h800/rank0_pause_influence_on_{variant}/dp8-ag1-rs1-" in result.stdout
+    assert f"/h800/rank0_pause_influence_on_{variant}/dp8-ag1-rs1-base-pause-0-" in result.stdout
     assert subprocess.run([*launcher, "--nnode", "2"], capture_output=True).returncode == 2
     assert subprocess.run([*launcher, "--gpu", "16"], capture_output=True).returncode == 2
 
@@ -131,8 +136,8 @@ def test_h800_margin_one_matrix(monkeypatch):
         cycles = "0,4096,8192,16384"
         cases = MEASURE["_schedule"](cycles, rank=rank, rs_pauses=cycles)
         assert cases[:2] == [("solo", 0, 0), ("placeholder", 0, 0)]
-        assert len(cases) == 10
-        assert [local for _, _, local in cases[2:]] == ([0, 4096, 8192, 16384] * 2 if rank == 0 else [0] * 8)
+        assert len(cases) == 11 and cases[-1] == ("ce_ag", 1 << 20, 0)
+        assert [local for _, _, local in cases[2:-1]] == ([0, 4096, 8192, 16384] * 2 if rank == 0 else [0] * 8)
 
 
 @pytest.mark.parametrize("variant", SHAPES)
@@ -178,8 +183,8 @@ def test_global_rank_zero_and_other_nodes():
         assert list(map(int, cycles.split(","))) == [*range(0, 4097, 512), 5120, 6144, 7168, 7680]
         cases = MEASURE["_schedule"](cycles, rank=node * 4)
         assert cases[:2] == [("solo", 0, 0), ("placeholder", 0, 0)]
-        assert len(cases) == 15
-        assert all(m == "ag" and actual == (0 if node else p) for m, p, actual in cases[2:])
+        assert len(cases) == 16 and cases[-1] == ("ce_ag", 1 << 20, 0)
+        assert all(m == "ag" and actual == (0 if node else p) for m, p, actual in cases[2:-1])
     assert "rank 0 cycles=0,3072,3584" in _launch("--pause", "3072,3584").stdout
 
 
@@ -196,14 +201,80 @@ def test_rank0_rs_schedule_and_library(mode):
     ag = "0,512" if mode == "both" else None
     for rank in (0, 1, 4, 31):
         cases = MEASURE["_schedule"](ag, rank=rank, rs_pauses="512")
-        assert cases[-2:] == [("rs", 0, 0), ("rs", 512, 0 if rank else 512)]
-        assert len(cases) == (6 if ag else 4)
+        assert cases[-3:-1] == [("rs", 0, 0), ("rs", 512, 0 if rank else 512)]
+        assert cases[-1] == ("ce_ag", 1 << 20, 0)
+        assert len(cases) == (7 if ag else 5)
     assert _launch("--op", mode, "--rs-pause", "256,256").returncode == 2
 
 
 @pytest.mark.parametrize("bad", ["0,0", "-1", "0,", "4294967296", "03"])
 def test_invalid_pause(bad):
     assert _launch("--ag-pause", bad).returncode == 2
+    assert _launch("--base-pause", bad).returncode == 2
+
+
+def test_base_pause_applies_to_sm_only_and_keeps_requests():
+    for rank in (0, 1, 4, 31):
+        cases = MEASURE["_schedule"]("512,1024,2048", rank=rank, rs_pauses="0,3072", base_pause=1024)
+        assert cases == [
+            ("solo", 0, 0),
+            ("placeholder", 0, 0),
+            ("ag", 0, 1024),
+            ("ag", 512, 1024),
+            ("ag", 1024, 1024),
+            ("ag", 2048, 1024 if rank else 2048),
+            ("rs", 0, 1024),
+            ("rs", 3072, 1024 if rank else 3072),
+            ("ce_ag", 1048576, 0),
+        ]
+    for bad in (-1, 1 << 32):
+        with pytest.raises(ValueError, match="base pause"):
+            MEASURE["_schedule"]("0", rank=1, base_pause=bad)
+    result = _launch("--base-pause", "1024", "--pause", "512,1024,2048", node=1)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("rank 0 cycles=1024,1024,1024,2048") == 2
+    assert "Global ranks 1..31 cycles=1024" in result.stdout
+    assert "--base-pause 1024" in result.stdout
+    assert "/dp32-ag1-rs1-base-pause-1024-" in result.stdout
+    assert _launch("--size-mib", "31").returncode == 2
+    assert _launch("--size-mib", "32", "--base-pause", "4294967295").returncode == 0
+    matrix = subprocess.check_output(
+        ["bash", SUITE / "h800.sbatch", "--dry-run", "profile-margin1", "--base-pause", "2048"], text=True
+    )
+    assert matrix.count("--base-pause 2048") == 4
+    paths = [line for line in matrix.splitlines() if line.startswith("Results: ")]
+    assert len(paths) == 4 and all("/dp8-ag1-rs1-base-pause-2048-" in path for path in paths)
+
+
+def test_ce_control_uses_one_mib_for_initialization_and_overlap(monkeypatch):
+    monkeypatch.syspath_prepend(str(SUITE.parent / "02-comm-influence-on-kernels"))
+    import ce_graph
+
+    events = []
+    torch, edges, task, lib, compute, background = (Mock() for _ in range(6))
+    torch.cuda.graph.return_value = nullcontext()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "ce_multicast", SimpleNamespace(_check_nccl=Mock()))
+    monkeypatch.setattr(ce_graph, "load_ce_ready", lambda: edges)
+    lib.ncclMultimemCeAllGather.side_effect = lambda *args: events.append(("copy", args[2], args[3])) or 0
+    task.send.nbytes = 3 << 20
+    edges.wait_ready.side_effect = lambda *args: events.append(("ready", args[-1]))
+    compute.wait_stream.side_effect = lambda stream: events.append("complete")
+    size = MEASURE["CE_GRANULARITY_BYTES"]
+    helper = ce_graph._init_ce(lib, 1, task, background, granularity=size)
+    background.synchronize.assert_called_once()
+    graph, plan = ce_graph._capture_ce(
+        calls=[lambda: events.append("compute")],
+        lib=lib,
+        comm=1,
+        task=task,
+        compute=compute,
+        background=background,
+        edges=helper,
+        granularity=size,
+    )
+    assert plan is None and graph == torch.cuda.CUDAGraph.return_value
+    assert events == [("copy", 3 << 20, 1 << 20)] * 3 + [("ready", 1 << 20), "compute", "complete"]
 
 
 def test_plan_checks_actual_encoded_cycles_and_qos():
@@ -333,6 +404,160 @@ def _fixture(folder, *, include_rs=False, variant=None):
     return path
 
 
+def _add_peer(db, *, rank, device, metric):
+    db.execute(
+        "INSERT INTO NVTX_EVENTS SELECT start,end,globalTid+?,replace(text,'comm/0/',?),textId "
+        "FROM NVTX_EVENTS WHERE globalTid >> 24=42",
+        (rank << 24, f"comm/{rank}/"),
+    )
+    db.execute(
+        "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME SELECT start,globalTid+?,correlationId,nameId "
+        "FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE globalTid >> 24=42",
+        (rank << 24,),
+    )
+    db.execute(
+        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL SELECT start,end,globalPid+?, ?,graphId,graphNodeId,"
+        "correlationId,demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,"
+        "dynamicSharedMemory FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE deviceId=2",
+        (rank << 24, device),
+    )
+    db.execute(
+        "INSERT INTO TARGET_INFO_GPU_METRICS SELECT ?,metricId,metricName FROM TARGET_INFO_GPU_METRICS "
+        "WHERE typeId=259",
+        (metric,),
+    )
+    db.execute(
+        "INSERT INTO GPU_METRICS SELECT timestamp,?,metricId,value FROM GPU_METRICS WHERE typeId=259",
+        (metric,),
+    )
+
+
+def _control_fixture(folder, monkeypatch, *, base):
+    path = _fixture(folder, include_rs=True, variant="rmsnorm")
+    config = folder / "run.json"
+    cfg = json.loads(config.read_text())
+    cfg.update(
+        base_pause=base,
+        full_bytes=6 << 20,
+        local_world=4,
+        ce_granularity_bytes=1 << 20,
+        ce_backend="direct",
+        ce_mc_self_import=1,
+        all_rank_metrics=True,
+    )
+    cfg["cases"].append(["ce_ag", 1 << 20])
+    for row in cfg["ranks"]:
+        for name in ("ag_cycles", "rs_cycles"):
+            row[name] = [max(p, base) if row["rank"] == 0 else base for p in row[name]]
+    config.write_text(json.dumps(cfg))
+    tracks = []
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            INSERT INTO NVTX_EVENTS SELECT start+6000000,end+6000000,globalTid,
+                replace(text,'solo/0','ce_ag/1048576'),NULL FROM NVTX_EVENTS WHERE text LIKE '%/solo/%';
+            INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME SELECT start+6000000,globalTid,7,nameId
+                FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE correlationId=1;
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL SELECT start+6000000,end+6000000,globalPid,deviceId,7,graphNodeId,
+                7,demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,dynamicSharedMemory
+                FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE correlationId=1;
+            INSERT INTO GPU_METRICS SELECT timestamp+6000000,typeId,metricId,value
+                FROM GPU_METRICS WHERE timestamp<2000000;
+            CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(start,end,globalPid,deviceId,graphId,graphNodeId,
+                correlationId,bytes,copyKind,srcDeviceId,streamId);
+            INSERT INTO TARGET_INFO_GPU VALUES ('uuid2',1,0),('uuid3',3,2);
+        """)
+        for rank, device, metric in [(0, 2, 259), (1, 0, 257), (2, 1, 256), (3, 3, 258)]:
+            if rank:
+                _add_peer(db, rank=rank, device=device, metric=metric)
+            copies = [
+                (6999800, 6999900, 4),
+                (6999990, 7120000, 1 << 20),
+                (7120010, 7240000, 1 << 19),
+                (7240010, 7240020, 4),
+            ]
+            items = []
+            for node, (start, end, size) in enumerate(copies, 3):
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?,?,?,?,7,?,7,?,8,?,5)",
+                    (start, end, (42 + rank) << 24, device, node, size, device),
+                )
+                items.append(
+                    dict(
+                        Start=start,
+                        Duration=end - start,
+                        Text="Memcpy DtoD",
+                        Tooltip=f"memcpy {size} bytes<br>Channel type: Async Memcpy<br>",
+                    )
+                )
+            tracks.append(
+                dict(
+                    Path=f"/Processes/{42 + rank}/CudaDevices/{device}/Contexts/1/Streams/5/Memory/Memcpy/",
+                    Rows=[dict(ViewDataElements=items)],
+                )
+            )
+    path.with_suffix(".nsys-rep").write_text(json.dumps({"GenericHierarchyRows": tracks}))
+    tool = folder / "DumpTimeline"
+    tool.write_text('#!/bin/bash\ncat "$2"\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("DUMP_TIMELINE", str(tool))
+    return path
+
+
+@pytest.mark.parametrize("base", [0, 1024, 4096])
+def test_control_trace_and_requested_vs_effective_cycles(tmp_path, monkeypatch, base):
+    trace = _control_fixture(tmp_path, monkeypatch, base=base)
+    ANALYSE["_analyse"](trace, tmp_path)
+    with (tmp_path / "rank0-summary.csv").open() as stream:
+        solo, idle, ag_base, ag, rs_base, rs, ce = csv.DictReader(stream)
+    for row in (solo, idle, ce):
+        assert row["other_pause"] == row["rank0_pause"] == "0" and not row["requested_pause"]
+    assert (ce["mode"], ce["ce_granularity_bytes"], ce["ce_chunks"], ce["kept"]) == ("ce_ag", "1048576", "2", "2")
+    assert not ce["ag_us"] and not ce["rs_us"] and not ce["vs_sm_base_pct"]
+    for ref, test in [(ag_base, ag), (rs_base, rs)]:
+        assert ref["requested_pause"] == "0" and ref["rank0_pause"] == str(base)
+        assert test["requested_pause"] == "3072" and test["rank0_pause"] == str(max(3072, base))
+        assert ref["other_pause"] == test["other_pause"] == str(base)
+        assert ref["total"] == test["total"] == "2"
+        assert float(test["vs_sm_base_pct"]) == pytest.approx(
+            100 * (float(test["kernel_us"]) / float(ref["kernel_us"]) - 1)
+        )
+        assert bool(test[f"vs_{test['mode']}0_pct"]) == (base == 0)
+    with (tmp_path / "all-rank-replays.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 28
+    for row in rows:
+        assert row["local_pause"] == row["rank0_pause" if row["rank"] == "0" else "other_pause"]
+    out = tmp_path / "ag"
+    subprocess.run([sys.executable, SUITE / "ag_analysis.py", trace, "-o", out], check=True)
+    with (out / "ag-sweep.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["requested_pause"] for r in rows] == ["0", "3072"]
+    assert [r["rank0_pause"] for r in rows] == [str(base), str(max(3072, base))]
+
+
+def test_control_rejects_bad_plan_and_ce_evidence(tmp_path, monkeypatch):
+    trace = _control_fixture(tmp_path, monkeypatch, base=1024)
+    cfg = json.loads((tmp_path / "run.json").read_text())
+    for bad in ({"ce_granularity_bytes": 0}, {"ce_mc_self_import": 0}, {"cases": cfg["cases"][:-1]}):
+        with pytest.raises(ValueError):
+            ANALYSE["_validate"](cfg | bad)
+    for rank in (0, 2):
+        cfg["ranks"][rank]["rs_cycles"][0] = 0
+        with pytest.raises(ValueError, match=f"RS pauses on rank {rank}"):
+            ANALYSE["_validate"](cfg)
+        cfg["ranks"][rank]["rs_cycles"][0] = 1024
+    report = trace.with_suffix(".nsys-rep")
+    original = report.read_text()
+    report.write_text(original.replace("Async Memcpy", "Compute"))
+    with pytest.raises(ValueError, match="requires Async Memcpy"):
+        ANALYSE["_analyse"](trace, tmp_path)
+    report.write_text(original)
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=512 WHERE graphNodeId=4 AND deviceId=1")
+    with pytest.raises(ValueError, match="1048576 bytes"):
+        ANALYSE["_analyse"](trace, tmp_path)
+
+
 def test_direct_rank_metrics_and_volume_check(tmp_path):
     trace = _fixture(tmp_path, include_rs=True, variant="gemm_more_wave_with_margin")
     cfg = json.loads((tmp_path / "run.json").read_text())
@@ -357,31 +582,7 @@ def test_direct_rank_metrics_and_volume_check(tmp_path):
         db.execute("INSERT INTO GPU_METRICS SELECT timestamp,typeId,7,999999 FROM GPU_METRICS WHERE metricId=2")
         db.execute("INSERT INTO TARGET_INFO_GPU VALUES ('uuid2',1,0), ('uuid3',3,2)")
         for rank, device, metric in [(1, 0, 257), (2, 1, 256), (3, 3, 258)]:
-            db.execute(
-                "INSERT INTO NVTX_EVENTS SELECT start,end,globalTid+?,replace(text,'comm/0/',?),textId "
-                "FROM NVTX_EVENTS WHERE globalTid >> 24=42",
-                (rank << 24, f"comm/{rank}/"),
-            )
-            db.execute(
-                "INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME SELECT start,globalTid+?,correlationId,nameId "
-                "FROM CUPTI_ACTIVITY_KIND_RUNTIME WHERE globalTid >> 24=42",
-                (rank << 24,),
-            )
-            db.execute(
-                "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL SELECT start,end,globalPid+?, ?,graphId,graphNodeId,"
-                "correlationId,demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,"
-                "dynamicSharedMemory FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE deviceId=2",
-                (rank << 24, device),
-            )
-            db.execute(
-                "INSERT INTO TARGET_INFO_GPU_METRICS SELECT ?,metricId,metricName FROM TARGET_INFO_GPU_METRICS "
-                "WHERE typeId=259",
-                (metric,),
-            )
-            db.execute(
-                "INSERT INTO GPU_METRICS SELECT timestamp,?,metricId,value FROM GPU_METRICS WHERE typeId=259",
-                (metric,),
-            )
+            _add_peer(db, rank=rank, device=device, metric=metric)
             # Change the send rate inside kernel 2, compensating earlier so total user bytes stay fixed.
             db.execute(
                 "UPDATE GPU_METRICS SET value=value+? WHERE typeId=? AND metricId=2 AND timestamp BETWEEN 4120000 AND 4210000",
@@ -510,7 +711,9 @@ def test_reject_peer_using_rank0_pause(tmp_path):
         ANALYSE["_analyse"](trace, tmp_path)
 
 
-@pytest.mark.parametrize("scenario", ["success", "mismatch", "failure", "wrong_build", "margin", "norm"])
+@pytest.mark.parametrize(
+    "scenario", ["success", "mismatch", "base_mismatch", "failure", "wrong_build", "margin", "norm"]
+)
 def test_two_node_launcher(tmp_path, scenario):
     """Use the real file barriers with stand-ins for both GPU hosts."""
     core = tmp_path / "megatron/core"
@@ -527,6 +730,11 @@ def test_two_node_launcher(tmp_path, scenario):
     for path in (
         "examples/scale-down/04-motivation/benchmark_sync.sh",
         "examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config",
+        "examples/gb200/hbm-conflict/ce_multicast.py",
+        *(
+            f"examples/scale-down/04-motivation/02-comm-influence-on-kernels/{name}"
+            for name in ("ce_graph.py", "ce_ready.cc", "ce_trace.py")
+        ),
         *(
             f"scripts/scale-down/common/{name}.sh"
             for name in ("gloo_socket_ifname", "launch_barrier", "run_timestamp_and_logs", "nvidia_gpu_info")
@@ -556,6 +764,8 @@ def test_two_node_launcher(tmp_path, scenario):
                 [[ $FSDP3_PERSISTENT_NCCL_LIB == "$EXPECTED_LIB" && $* == *--rs-pause* ]] || exit 42
                 [[ $NVTE_FWD_LAYERNORM_SM_MARGIN == 4 && $NVTE_BWD_LAYERNORM_SM_MARGIN == 4 ]] || exit 43
                 [[ $NVTE_NORM_FWD_USE_CUDNN == 0 && $* == *"--variant $EXPECTED_VARIANT "* ]] || exit 44
+                [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 ]] || exit 49
+                echo "CE multicast rank 0 self-imported FABRIC handle" > "${!#}/nccl-test.log"
                 if [[ $SCENARIO == margin ]]; then
                     [[ $NVTE_EXT_MARGIN_SM == 1 ]] || exit 45
                 else
@@ -616,6 +826,8 @@ def test_two_node_launcher(tmp_path, scenario):
                 "4",
                 "--rs-pause",
                 "0" if scenario == "mismatch" and rank else "0,512",
+                "--base-pause",
+                "512" if scenario == "base_mismatch" and rank else "256",
             ],
             env=env,
             text=True,
@@ -626,14 +838,19 @@ def test_two_node_launcher(tmp_path, scenario):
     with ThreadPoolExecutor(max_workers=2) as pool:
         processes = list(pool.map(launch, range(2)))
     assert all((p.returncode == 0) == (scenario in {"success", "margin", "norm"}) for p in processes), processes
-    assert len(list(results.glob("launched-*"))) == (0 if scenario in ("mismatch", "wrong_build") else 2)
+    assert len(list(results.glob("launched-*"))) == (
+        0 if scenario in ("mismatch", "base_mismatch", "wrong_build") else 2
+    )
     assert len(list(results.glob("reset-*"))) == (0 if scenario == "wrong_build" else 2)
     if scenario in {"success", "margin", "norm"}:
         (report,) = results.rglob("*.nsys-rep")
+        assert report.parent.parent.name == "dp8-ag2-rs4-base-pause-256-20261226-120000"
         assert report.parent.name == "node0" and (report.parent / "run.json").is_file()
         assert not list(results.rglob("*.sqlite")) and not list(results.rglob("rank0-*.csv"))
     if scenario == "failure":
         assert processes[1].returncode == 37
+    if scenario == "base_mismatch":
+        assert all("schedule mismatch" in p.stdout for p in processes)
 
 
 def test_simplify_only_node0_and_requested_runs(tmp_path):
@@ -687,6 +904,23 @@ def test_simplify_only_node0_and_requested_runs(tmp_path):
     subprocess.run([sys.executable, SUITE / "simplify.py", "--results-root", tmp_path, "-o", latest], check=True)
     with ZipFile(latest) as z:
         assert all(n == "manifest.json" or n.startswith("dp32-ag1-2/node0/") for n in z.namelist())
+
+
+def test_simplify_selects_and_preserves_base_pause(tmp_path):
+    for base in (1024, 0):
+        node = tmp_path / f"dp32-ag1-rs1-base-pause-{base}-20261226-120000" / "node0"
+        node.mkdir(parents=True)
+        (node / "run.json").write_text(json.dumps(dict(experiment="rank0-ag-rs-gemm", base_pause=base)))
+        (node / "gb200-rank0-ag-rs-gemm.nsys-rep").write_bytes(b"report")
+        os.utime(node.parent, (2000 - base, 2000 - base))
+    subprocess.run(
+        [sys.executable, SUITE / "simplify.py", "--results-root", tmp_path, "--base-pause", "1024"], check=True
+    )
+    (archive,) = tmp_path.glob("*.zip")
+    assert "-base-pause-1024-" in archive.name
+    with ZipFile(archive) as z:
+        (report,) = json.loads(z.read("manifest.json"))["reports"]
+        assert report.startswith("dp32-ag1-rs1-base-pause-1024-20261226-120000/node0/")
 
 
 def test_simplify_rejects_missing_node0_report(tmp_path):
@@ -754,3 +988,100 @@ def test_pack_and_analyse_five_operators_with_identical_run_names(tmp_path, plat
     assert {next(csv.DictReader(p.read_text().splitlines()))["variant"] for p in summaries} == set(SHAPES)
     with pytest.raises(FileExistsError):
         ANALYSE["_reports"](archive)
+
+
+def _ag_peer_fixture(folder):
+    path = _fixture(folder, include_rs=True, variant="rmsnorm")
+    meta = folder / "run.json"
+    cfg = json.loads(meta.read_text())
+    cfg["full_bytes"] = 4 * 29 * 240000
+    meta.write_text(json.dumps(cfg))
+    with sqlite3.connect(path) as db:
+        # Keep volume constant even when the first counter interval has no RX.
+        db.execute("UPDATE GPU_METRICS SET value=960000 WHERE metricId=1 AND timestamp<5000000")
+        db.execute("UPDATE GPU_METRICS SET value=240000 WHERE metricId=2")
+        db.execute("INSERT INTO TARGET_INFO_GPU VALUES ('uuid3',1,0)")
+        _add_peer(db, rank=1, device=0, metric=257)
+        _add_peer(db, rank=3, device=1, metric=256)
+        db.execute("UPDATE GPU_METRICS SET value=0 WHERE metricId=1 AND typeId=257 AND timestamp=4000000")
+        db.execute("UPDATE GPU_METRICS SET value=1920000 WHERE metricId=1 AND typeId=257 AND timestamp=4010000")
+        db.execute(
+            "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=end+10000 WHERE deviceId=0 AND correlationId=4 AND graphNodeId=2"
+        )
+        db.execute(
+            "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=end-20000 WHERE deviceId=1 AND correlationId=4 AND graphNodeId=2"
+        )
+    return path
+
+
+def test_ag_peers_use_local_windows_and_equal_rank_weights(tmp_path):
+    path = _ag_peer_fixture(tmp_path)
+    out = tmp_path / "analysis"
+    subprocess.run([sys.executable, SUITE / "ag_analysis.py", path, "-o", out], check=True)
+    meta = json.loads((out / "ag-report.json").read_text())
+    assert meta["ranks"] == [0, 1, 3] and meta["world"] == 4
+    assert meta["compare_pause"] == 3072
+    with (out / "ag-sweep.csv").open() as stream:
+        base, paused = csv.DictReader(stream)
+    assert base["rank0_pause"] == "0" and float(base["peers_mean_us"]) == 130
+    assert "r2_mean_us" not in paused
+    assert float(paused["r0_kept_median_us"]) == 110
+    assert float(paused["r1_mean_us"]) == 115 and float(paused["r1_kept_median_us"]) == 120
+    assert float(paused["r3_kept_median_us"]) == 100
+    assert float(paused["peers_kept_median_us"]) == 110
+    assert float(paused["peers_mean_delta_pct"]) == pytest.approx(100 * (107.5 / 130 - 1))
+    with (out / "kernels.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 24 and all(r["mode"] != "rs" for r in rows)
+    assert all(r["local_pause"] == "0" for r in rows if r["rank"] != "0")
+    with (out / "q-positions.csv").open() as stream:
+        positions = list(csv.DictReader(stream))
+    assert len(positions) == 4 and positions[2]["kept"] == "1" and positions[2]["count"] == "2"
+    with (out / "replays.csv").open() as stream:
+        assert all(r["ag_volume_ok"] == "True" for r in csv.DictReader(stream) if r["mode"] == "ag")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("DELETE FROM GPU_METRICS WHERE typeId=257", "Missing metrics for rank 1"),
+        ("DELETE FROM TARGET_INFO_GPU WHERE id=0", "NVTX launches"),
+        ("UPDATE GPU_METRICS SET value=0 WHERE typeId=257 AND metricId=1", "No usable kernels"),
+    ],
+)
+def test_ag_peers_reject_invalid_measurements(tmp_path, change, message):
+    path = _ag_peer_fixture(tmp_path)
+    with sqlite3.connect(path) as db:
+        db.execute(change)
+    out = tmp_path / "analysis"
+    result = subprocess.run(
+        [sys.executable, SUITE / "ag_analysis.py", path, "-o", out], text=True, capture_output=True
+    )
+    assert result.returncode == 2 and message in result.stderr
+    assert not (out / "ag-sweep.csv").exists()
+
+
+def test_ag_peer_archive_plot_subset(tmp_path):
+    pytest.importorskip("matplotlib")
+    path = _ag_peer_fixture(tmp_path)
+    archive = tmp_path / "sweep.zip"
+    prefix = "dp4/node0/"
+    name = prefix + "trace.nsys-rep"
+    with ZipFile(archive, "w") as z:
+        z.write(path, name)
+        z.write(tmp_path / "run.json", prefix + "run.json")
+        z.writestr("manifest.json", json.dumps(dict(node=0, reports=[name])))
+    exporter = tmp_path / "export"
+    exporter.write_text(
+        '#!/usr/bin/env bash\nfor arg in "$@"; do if [[ $arg == --output=* ]]; then cp "${!#}" "${arg#--output=}"; exit; fi; done\nexit 1\n'
+    )
+    exporter.chmod(0o755)
+    out = tmp_path / "sweep-ag-analysis"
+    subprocess.run([sys.executable, SUITE / "ag_analysis.py", archive, "--plot", "--nsys-bin", exporter], check=True)
+    assert not archive.with_suffix("").exists()
+    assert not list(out.glob("*.sqlite"))
+    for name in ("ag-by-rank", "ag-by-rank-mean", "ag-trends", "q-positions"):
+        assert (out / f"{name}.png").stat().st_size > 0
+        root = ElementTree.parse(out / f"{name}.svg")
+        labels = " ".join("".join(node.itertext()) for node in root.findall(".//{*}text"))
+        assert "3072" in labels and "4096" not in labels

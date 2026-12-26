@@ -58,6 +58,7 @@ prepare_launch_sync() {
     (( nodes > 1 )) || return 0
     stage=launch-sync
     source "$common/launch_barrier.sh"
+    sync_dir=${2:-"${out%/*}/.sync"}
     sync_timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800}
     [[ $sync_timeout =~ ^[1-9][0-9]*$ ]] || fail "Invalid FSDP3_SYNC_TIMEOUT_SECONDS"
     sync_plan="$MASTER_ADDR $MASTER_PORT $nodes $gpu $variant $cta_tag $scope $report_only $freq"
@@ -71,7 +72,7 @@ wait_for_launch() {
     [[ $sync_phase == before ]] || return 0
     stage=launch-sync
     sync_phase=  # Do not enter the same barrier twice if it rejects the launch.
-    scale_down_barrier "${out%/*}/.sync/before" "$NODE_RANK" "$nodes" 0 "$sync_timeout" "$sync_plan" || exit 1
+    scale_down_barrier "$sync_dir/before" "$NODE_RANK" "$nodes" 0 "$sync_timeout" "$sync_plan" || exit 1
     sync_phase=after
     echo "Benchmark sync: all $nodes nodes ready for torchrun on $MASTER_ADDR:$MASTER_PORT"
 }
@@ -85,7 +86,7 @@ finish_launch() {
     # Report setup failures to peers waiting to launch. After launch, keep a
     # fast node from reusing the port until all peers have left this run.
     if [[ -n $sync_phase ]]; then
-        if ! scale_down_barrier "${out%/*}/.sync/$sync_phase" "$NODE_RANK" "$nodes" "$status" \
+        if ! scale_down_barrier "$sync_dir/$sync_phase" "$NODE_RANK" "$nodes" "$status" \
             "$sync_timeout" "$sync_plan" && (( status == 0 )); then
             status=1
             echo "Launch failed: stage=exit-sync rc=$status log=$log_file" >&2
