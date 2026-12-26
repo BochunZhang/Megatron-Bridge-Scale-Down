@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$dir/../../../.." && pwd)
+common="$root/scripts/scale-down/common"
+source "$dir/../benchmark_sync.sh"
+source "$common/run_timestamp_and_logs.sh"
+fail() { echo "$*" >&2; exit 2; }
+
+gpu= nodes=${NNODES:-1} op=both ag= rs= pause= ag_cta= rs_cta= cta=1 groups=5 kernels=10 warmup=2 size=8192 freq=100000
+dry=false report_only=false
+results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/04-rank0-ag-gemm"}
+while (( $# )); do
+    case $1 in
+        --help|-h)
+            echo "GB200 rank 0 AG / RS + FC2 dX GEMM --gpu 4|8|16|32|64 [--nnode N] [--op both|ag|rs]"
+            echo "  [--pause LIST | --ag-pause LIST --rs-pause LIST] [--ag-cta N] [--rs-cta N]"
+            echo "  [--cta 1] [--groups 5] [--kernels 10] [--size-mib 8192] [--warmup 2] [--metric 100000]"
+            echo "  [--results-root DIR] [--dry-run] [--report-only]"
+            exit ;;
+        --dry-run) dry=true; shift; continue ;;
+        --report-only) report_only=true; shift; continue ;;
+    esac
+    [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
+    case $1 in
+        --gpu|--gpus) gpu=$2 ;;
+        --nnode|--nnodes) nodes=$2 ;;
+        --op) op=$2 ;;
+        --pause) pause=$2 ;;
+        --ag-pause) ag=$2 ;;
+        --rs-pause) rs=$2 ;;
+        --cta) cta=$2 ;;
+        --ag-cta) ag_cta=$2 ;;
+        --rs-cta) rs_cta=$2 ;;
+        --groups) groups=$2 ;;
+        --kernels) kernels=$2 ;;
+        --size-mib) size=$2 ;;
+        --warmup) warmup=$2 ;;
+        --metric) freq=$2 ;;
+        --results-root) results=$2 ;;
+        *) fail "Unknown option $1" ;;
+    esac
+    shift 2
+done
+case $gpu in
+    4)  ag_default=0,512,1024,2048,4096; rs_default=0,256,512,1024,2048 ;;
+    8)  ag_default=0,512,1024,1536,3072; rs_default=0,1024,2048,2560,3072 ;;
+    16) ag_default=0,2048,2560,3072,3584; rs_default=0,1280,1536,3072,4096,5120 ;;
+    32)
+        ag_default=0,512,1024,1536,2048,2560,3072,3584,4096,5120,6144,7168,7680
+        rs_default=0,256,512,768,1024,1280,1536,1792,2048,3072,3584,4096,4608
+        ;;
+    64) ag_default=0,4096,6144,8192,10240,12288,13312; rs_default=0,6144,7168,7680,8192,8704 ;;
+    *) fail "Expected --gpu 4|8|16|32|64" ;;
+esac
+normalize_pauses() {
+    local values=$1 seen=, value
+    local -a cycles
+    [[ $values =~ ^(0|[1-9][0-9]{0,9})(,(0|[1-9][0-9]{0,9}))*$ ]] || fail "Invalid pause list"
+    IFS=, read -ra cycles <<< "$values"
+    for value in "${cycles[@]}"; do
+        (( value <= 4294967295 )) && [[ $seen != *",$value,"* ]] || fail "Invalid or duplicate pause $value"
+        seen+="$value,"
+    done
+    [[ $seen == *,0,* ]] || values=0,$values
+    echo "$values"
+}
+[[ $op == ag || $op == rs || $op == both ]] || fail "Expected --op ag|rs|both"
+[[ -z $pause || -z $ag$rs ]] || fail "Choose --pause or per-direction lists"
+[[ $op != ag || -z $rs$rs_cta ]] || fail "RS options require RS"
+[[ $op != rs || -z $ag$ag_cta ]] || fail "AG options require AG"
+ag_cta=${ag_cta:-$cta}
+rs_cta=${rs_cta:-$cta}
+for width in "$cta" "$ag_cta" "$rs_cta"; do
+    [[ $width =~ ^(1|2|4|6|8)$ ]] || fail "Invalid CTA count"
+done
+if [[ $op != rs ]]; then ag=$(normalize_pauses "${pause:-${ag:-$ag_default}}"); fi
+if [[ $op != ag ]]; then rs=$(normalize_pauses "${pause:-${rs:-$rs_default}}"); fi
+for value in "$nodes" "$groups" "$kernels" "$warmup" "$size" "$freq"; do
+    [[ $value =~ ^[1-9][0-9]{0,8}$ ]] || fail "Expected a positive integer, got $value"
+done
+(( gpu % nodes == 0 && size < 65536 && freq >= 10000 && freq <= 200000 )) || fail "Invalid nodes, size or frequency"
+per_node=$((gpu / nodes))
+export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
+if (( nodes == 1 )); then
+    export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
+else
+    export NODE_RANK=${NODE_RANK:-${RANK:-}} MASTER_ADDR=${MASTER_ADDR:-${DLC_MASTER_ADDR:-}}
+    if $dry; then export NODE_RANK=${NODE_RANK:-0} MASTER_ADDR=${MASTER_ADDR:-localhost}; fi
+    [[ $NODE_RANK =~ ^(0|[1-9][0-9]?)$ && $NODE_RANK -lt $nodes && -n $MASTER_ADDR ]] ||
+        fail "Set NODE_RANK and MASTER_ADDR on each node"
+    if ! $dry; then
+        source "$common/gloo_socket_ifname.sh"
+        resolve_gloo_socket_ifname "$nodes"
+    fi
+fi
+
+sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg"
+export FSDP3_PERSISTENT_NCCL_LIB="$sdk/build/lib/libnccl.so.2"
+rs_pause_position=after-stg
+resolve_run_time "$dry" >/dev/null
+scope=node0
+case $op in
+    ag) variant=rank0-ag-gemm; cta_tag=ag$ag_cta ;;
+    rs) variant=rank0-rs-gemm; cta_tag=rs$rs_cta ;;
+    both) variant=rank0-ag-rs-gemm; cta_tag=ag$ag_cta-rs$rs_cta ;;
+esac
+out="$results/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
+report="$out/gb200-$variant"
+metrics="$root/examples/gb200/hbm-conflict/gb200-ce-hbm-metrics.config"
+nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
+if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
+command=()
+if (( NODE_RANK == 0 )); then
+    devices=all
+    [[ -z ${CUDA_VISIBLE_DEVICES:-} ]] || devices=cuda-visible
+    command=("$nsys" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-event-trace=false
+        --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=node
+        --gpu-metrics-devices="$devices" --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency="$freq"
+        --output="$report" --export=none --stats=false)
+fi
+options=()
+if [[ -n $ag ]]; then options+=(--ag-pause "$ag" --ag-cta "$ag_cta"); fi
+if [[ -n $rs ]]; then options+=(--rs-pause "$rs" --rs-cta "$rs_cta"); fi
+command+=(uv run --no-sync python -m torch.distributed.run --nnodes="$nodes" --nproc_per_node="$per_node"
+    --node_rank="$NODE_RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT"
+    "$dir/measure.py" "${options[@]}" --size-mib "$size" --groups "$groups"
+    --kernels "$kernels" --warmup "$warmup" --metric "$freq" --out "$out")
+echo "GB200 DP=$gpu, $nodes nodes, 1800 MHz, BF16 FC2 dX 4096x17408x5120, CUDA Graph, communication first"
+echo "NCCL=$FSDP3_PERSISTENT_NCCL_LIB, rs_pause_position=$rs_pause_position"
+echo "Solo and 1 CTA placeholder, followed by separate sweeps. Global ranks 1..$((gpu - 1)) cycles=0"
+if [[ -n $ag ]]; then echo "STMC AG ($ag_cta CTA) rank 0 cycles=$ag"; fi
+if [[ -n $rs ]]; then echo "LDMC RS ($rs_cta CTA) rank 0 cycles=$rs"; fi
+echo "Results: $out"
+if $dry; then printf '%q ' "${command[@]}"; echo; exit; fi
+
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+log_file="$out/benchmark.log"
+launch() {
+    stage=setup locked=false monitor=
+    release_clocks() {
+        if [[ -n $monitor ]]; then kill "$monitor" 2>/dev/null || true; wait "$monitor" || true; monitor=; fi
+        nvidia-smi -i "$ids" --reset-gpu-clocks
+    }
+    trap finish_launch EXIT
+    prepare_launch_sync "rank0=only"
+    stage=preflight
+    if ! LC_ALL=C grep -aqF 'NCCL version 2.32.3-persistent-multimem-ag-rs-v5-after-stg+cuda' "$FSDP3_PERSISTENT_NCCL_LIB"; then
+        fail "Missing or incorrect persistent NCCL 2.32.3 V5 after-stg at $FSDP3_PERSISTENT_NCCL_LIB"
+    fi
+    RANK0_NCCL_SHA256=$(sha256sum "$FSDP3_PERSISTENT_NCCL_LIB")
+    export RANK0_NCCL_SHA256=${RANK0_NCCL_SHA256%% *}
+    candidates=("$root/../megatron-lm" "$root/3rdparty/Megatron-LM" "$root/../Megatron-LM-Scale-Down")
+    if [[ -n ${MEGATRON_LM_DIR:-} ]]; then candidates=("$MEGATRON_LM_DIR"); fi
+    for candidate in "${candidates[@]}"; do
+        fsdp="$candidate/megatron/core/distributed/fsdp/src/megatron_fsdp"
+        if [[ -r $fsdp/sm_placeholder.cu && -r $fsdp/sm_placeholder.py && -r $fsdp/multimem.py ]] &&
+            grep -q ncclMultimemPlanRecordFirst "$fsdp/multimem.py" &&
+            grep -q MultimemGraphBatch "$fsdp/multimem.py" &&
+            grep -q active_plan_storage "$candidate/megatron/core/full_cuda_graph.py"; then
+            MEGATRON_LM_DIR=$(cd "$candidate" && pwd -P)
+            export MEGATRON_LM_DIR
+            break
+        fi
+        fsdp=
+    done
+    [[ -n $fsdp ]] || fail "Set MEGATRON_LM_DIR to a compatible core_v0.19.0_scale_down checkout"
+    inventory=$(bash "$common/nvidia_gpu_info.sh")
+    IFS=$'\t' read -r model visible <<< "$inventory"
+    [[ $model == *GB200* && $visible == "$per_node" ]] || fail "Expected $per_node visible GB200s, got $inventory"
+    unset NVTE_EXT_MARGIN_SM NCCL_ALGO NCCL_PROTO NCCL_CTA_POLICY NCCL_SYM_CTAS
+    unset NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES
+    export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_CUMEM_ENABLE=1 NCCL_ENQUEUE_REARCH_ENABLE=0
+    export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC' NCCL_SYM_CE_THRESHOLD=9223372036854775807
+    export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
+    export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}" TORCH_EXTENSIONS_DIR="$out/extensions"
+    export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+    {
+        printf '%q ' "${command[@]}"; echo
+        echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
+        echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB rs_pause_position=$rs_pause_position"
+        git -C "$root" rev-parse HEAD
+        git -C "$MEGATRON_LM_DIR" rev-parse HEAD
+        echo "$RANK0_NCCL_SHA256  $FSDP3_PERSISTENT_NCCL_LIB"
+        sha256sum "$dir"/*.py "$dir"/*.sh "$dir/../benchmark_sync.sh" "$metrics" \
+            "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} "$common"/{launch_barrier,run_timestamp_and_logs}.sh
+        if (( NODE_RANK == 0 )); then "$nsys" --version; fi
+    } > "$out/command.txt"
+    ids=$(uv run --no-sync python -c '
+import sys, torch
+ids = [str(torch.cuda.get_device_properties(i).uuid).removeprefix("GPU-") for i in range(torch.cuda.device_count())]
+if len(set(ids)) != int(sys.argv[1]):
+    raise RuntimeError("CUDA visibility mismatch")
+sys.stdout.write(",".join("GPU-" + uid for uid in ids))
+' "$per_node")
+    stage=clock-lock
+    nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
+    locked=true
+    wait_for_launch
+    stdbuf -oL nvidia-smi -i "$ids" --format=csv,nounits -lms 100 \
+        --query-gpu=timestamp,uuid,clocks.current.sm,clocks.current.memory,power.draw > "$out/clocks.csv" &
+    monitor=$!
+    stage=benchmark
+    "${command[@]}"
+    kill -0 "$monitor" || fail "Clock monitor failed"
+    release_clocks
+    locked=false
+    if (( NODE_RANK == 0 )); then
+        [[ -s $report.nsys-rep && -s $out/run.json ]] || fail "Missing Nsys report or run.json"
+        if ! $report_only; then
+            stage=analysis
+            uv run --no-sync python "$dir/analyse.py" "$report.nsys-rep" --nsys-bin "$nsys"
+        fi
+    fi
+}
+
+# Keep the cleanup trap inside the pipeline and wait for the log writer.
+(launch; exit) 2>&1 | tee "$log_file"
