@@ -1,0 +1,30 @@
+# H800 persistent AG / RS 位图暂停与断点续传
+
+在一台八卡 H800 的 NVLink 域中，由 rank 0 在完整 128 个 warp 各自发出至少一个数据块后，请求整组暂停。这里的节点指一张 GPU 对应的 rank，未测跨主机网络。复用真实 Search Plan、BF16 STMC / LDMC SUM、组同步和实际图启动依赖。每次测量一个方向，每卡 1 CTA、512 线程，分片 128 MiB，完整数据 1 GiB。只在独立 `--bitmap-probe` 构建中编入计时探针。训练版的固定间隔和预录拆分逻辑保持独立。
+
+## 测试口径
+
+- 使用 CUDA Graph，`ncclMultimemPlanRecordFirst` 先启动通信。rank 0 的控制流等 ready，再等所有 warp 到达首块。暂停期间原有通信流不启动其他计算。独立集合通信测试没有模型层、优化器或 RMSNorm，前后向 SM margin 和 FSDP3 层间 strong sync 均不适用。每次回放使用原生 LSA 同步并验证全部输出。
+- 每张 GPU 独占一个对齐的位图副本。在 CUDA Graph 的通信 kernel 节点设置 128 B access policy window，hitRatio 为 1，优先保留至 L2，预留上限 1 MiB。读回并检查设备配额及窗口。硬件仍可替换缓存行，不把策略设置当作实测命中率。
+- 每组先预热，测 60 次配对重复。每轮打乱模式和 pause 顺序，交替 AG、RS 的先后。同一对共享 10–50 µs 的触发抖动。pause 为 0、512、1536、2816、5632、8192、16384 SM cycles，每个 4 KiB 块后等待。RS 在写回前等待。
+- `poll` 让通信 CTA 驻留，清位后继续。`exit` 保存每个 warp 的下一 tile，执行跨 rank 收尾后退出。第二张图使用原缓冲区和实际保存的 tile 位置恢复。两种模式都先等全部 warp 确认，再保持至少 25 µs 后清位。每次验证 cursor、输出与位图复位。主机重新提交的开销计入 exit 的 resume，不能把它解读为纯硬件恢复时间。
+
+## 时间与判定
+
+以 rank 0 发出 multicast OR 前的 GPU 时间为原点。每个样本前后分别用 32 轮 GPU 点对点握手，保留每侧最小 RTT 对应的时钟偏移区间。计算采用两个区间的包络和中点。原始时间戳、各 rank 的偏移及上下界均保留。区间依赖样本期间时钟偏移没有显著超出两端观测。
+
+| 字段 | 单位为 ns |
+| --- | --- |
+| `stop_ns` | 最后一个 warp 首次观察到暂停，主指标 |
+| `issue_tail_ns` | 最后一组 STMC 或 LDMC 发出后的时间标记相对 OR 的正部，位于周期等待之前。不能代表链路上的全部在途数据已排空 |
+| `all_ack_ns` | rank 0 收齐全部确认，单时钟，含回传和轮询 |
+| `exit_ns` | exit 模式第一段的最晚 kernel 内部完成标记，未包含完整退出调度 |
+| `resume_ns` | 从清位到所有 warp 各自完成首次续传发包的最晚标记 |
+
+`warps.csv` 是原始数据，`trials.csv` 逐次取组最大值，`summary.csv` 给出中位数和 P95，`effects.csv` 以整轮配对重采样，报告各方向相对零 pause、AG−RS 和二者相对零值的差分。95% bootstrap 区间是描述性估计。比较时同时检查时钟不确定度、确认上界和次序效应。未分辨出差异不能证明等效。轨迹包含计时读数与确认写入，不能作为无插桩带宽或完整训练收益。
+
+## 提交与监控
+
+在全新共享目录中从 origin 检出 Bridge 的指定提交，按 `submit.sh` 参数传入已有 Hopper 工具链目录、Slurm 账户、分支与完整提交，以及 MCore 的分支、提交和 origin。脚本创建独立的 MCore 和上游 NCCL checkout，检查源版本和分配器路径，提交 CPU 构建与依赖成功的 GPU 测试。原生测试只加载 C++/CUDA 和 NCCL，MCore 只用于按仓库要求验证 allocator。源、编译产物和结果分别有清单。
+
+查看 `build.id`、`gpu.id`、`slurm-*.out`、`stages-*.log` 和 `sdk/build-sm_90-bitmap-probe-persistent-search.log`。GPU 启动到 `BITMAP_MEASURE_START` 对应初始化，随后逐例输出 `TRIAL` 和 `VERIFIED`。成功需同时确认 Slurm 退出码、`BITMAP_OUTPUTS_VERIFIED`、结果校验与 `complete` 阶段。重试使用新目录，保留失败证据。

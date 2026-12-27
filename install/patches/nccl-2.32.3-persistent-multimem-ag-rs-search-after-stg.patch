@@ -1,0 +1,28 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index dd0a1447..6da23aac 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -9,5 +9,5 @@
+ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  := -persistent-multimem-ag-rs-search
++NCCL_SUFFIX  := -persistent-multimem-ag-rs-search-after-stg
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 3d36aa9d..ded2fdc1 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -436,11 +436,11 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+       for (int u = 0; u < UnrollPacks; u++) {
+         tmp[u] =
+           applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
+-        if ((u & 7) == 7) pace.after();
+       }
+       NVCC_PRAGMA_UNROLL_AUTO
+       for (int u = 0; u < UnrollPacks; u++) {
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
++        if ((u & 7) == 7) pace.after();
+       }
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;

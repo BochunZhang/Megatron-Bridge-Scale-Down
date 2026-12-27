@@ -1,0 +1,105 @@
+#!/bin/bash
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+set -eo pipefail
+umask 077
+job=$(pwd -P)
+phase=${2:?build or gpu}
+suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
+unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
+sha256sum -c sources.sha256
+source "${1:?Hopper env}"
+set -u
+stage() { echo "STAGE $1 $(date -Is)" | tee -a "$job/stages-$SLURM_JOB_ID.log"; }
+stage "$phase-start"
+cat repositories.txt
+while read -r dir ref pin; do
+    test "$(realpath "$dir")" = "$dir"
+    test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+    test "$(git -C "$dir" rev-parse "$ref^{commit}")" = "$pin"
+    test -z "$(git -C "$dir" status --porcelain)"
+done <sources.txt
+test "$(wc -l < sources.txt)" = 3
+test "$SLURM_JOB_NUM_NODES" = 1
+export MEGATRON_LM_DIR="$job/mcore" PYTHONPATH="$job/mcore:$job/bridge/src" PYTHONDONTWRITEBYTECODE=1
+export TORCH_CUDA_ARCH_LIST=9.0 TORCH_EXTENSIONS_DIR="$job/torch-extensions" MAX_JOBS=8
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=32
+export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_MULTIMEM_SPECIALIZE=1 NCCL_DEBUG=WARN
+allocator="$job/mcore/megatron/core/build"
+test "$(realpath -m "$allocator")" = "$allocator"
+prefix="$job/sdk/build-sm_90-bitmap-probe"
+patch="$job/bridge/install/patches/nccl-2.32.3-persistent-multimem-ag-rs-search.patch"
+trap 'if [[ -f "$allocator/build.ninja" ]]; then cp "$allocator/build.ninja" "$job/$SLURM_JOB_ID-build.ninja"; fi' EXIT
+nvcc --version
+g++ --version
+if [[ $phase == build ]]; then
+    [[ $SLURM_JOB_PARTITION == cpu && ! -e $allocator/nccl_allocator.so && ! -e sdk ]]
+    mkdir torch-extensions stubs
+    ln -s "$CUDA_HOME/lib64/stubs/libcuda.so" "$job/stubs/libcuda.so.1"
+    git clone -q --local --no-hardlinks nccl sdk
+    test "$(git -C sdk rev-parse HEAD)" = "$(git -C nccl rev-parse HEAD)"
+    stage nccl-build
+    bash bridge/install/install-nccl-2.32.3-persistent-multimem-ag-rs-search.sh \
+        --arch sm_90 --jobs 8 --bitmap-probe --dest "$job/sdk" --host-test
+    stage probe-build
+    nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -I"$prefix/include" -I"$job/sdk/src/include" \
+        "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl -o "$job/latency"
+    sha256sum "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2" "$job/latency" "$patch" >sdk.sha256
+    export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$job/stubs"
+else
+    [[ $phase == gpu && $SLURM_JOB_PARTITION == normal ]]
+    sha256sum -c sdk.sha256 extensions.sha256
+    nvidia-smi -q >inventory.txt
+fi
+# The build tree is derived from the immutable tag and the exact pinned Git patch.
+# Check it against a temporary index rather than accepting arbitrary local edits.
+export GIT_INDEX_FILE="$job/expected-$SLURM_JOB_ID.index"
+git -C sdk read-tree HEAD
+git -C sdk apply --cached "$patch"
+git -C sdk diff --exit-code -- src makefiles
+test -z "$(git -C sdk ls-files --others --exclude-standard -- src makefiles)"
+unset GIT_INDEX_FILE
+export NCCL_HOME="$prefix" NCCL_PREFIX="$prefix" FSDP3_PERSISTENT_NCCL_LIB="$prefix/lib/libnccl.so.2"
+export CPATH="$prefix/include${CPATH:+:$CPATH}" LIBRARY_PATH="$prefix/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$prefix/lib:$LD_LIBRARY_PATH"
+cd "$job/bridge"
+init_allocator() {
+    LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB" uv run --no-sync python - <<'PY' 2>&1 | tee "$job/$SLURM_JOB_ID-$1.log"
+import os
+import sys
+from pathlib import Path
+from megatron.core import nccl_allocator
+
+core = Path(os.environ["MEGATRON_LM_DIR"]) / "megatron/core"
+assert Path(nccl_allocator.__file__).resolve() == core / "nccl_allocator.py"
+assert Path(sys.prefix).resolve() == Path(os.environ["UV_PROJECT_ENVIRONMENT"]).resolve()
+nccl_allocator.init()
+libs = {Path(line.split()[-1]).resolve() for line in Path("/proc/self/maps").read_text().splitlines() if "/libnccl.so" in line}
+assert libs == {Path(os.environ["FSDP3_PERSISTENT_NCCL_LIB"]).resolve()}, libs
+PY
+}
+if [[ $phase == build ]]; then
+    stage allocator-build
+    init_allocator build
+    sha256sum "$allocator/nccl_allocator.so" "$allocator/.ninja_log" >"$job/extensions.sha256"
+fi
+verify() { (cd "$job" && sha256sum -c sources.sha256 sdk.sha256 extensions.sha256); }
+stage allocator-reuse
+verify
+init_allocator reuse
+grep -Fx 'ninja: no work to do.' "$job/$SLURM_JOB_ID-reuse.log"
+verify
+if [[ $phase == build ]]; then stage build-complete; exit 0; fi
+ldd "$job/latency" | tee "$job/linked.txt"
+test "$(realpath "$(awk '/libnccl.so.2 =>/ {print $3}' "$job/linked.txt")")" = "$(realpath "$FSDP3_PERSISTENT_NCCL_LIB")"
+stage benchmark-initialization
+rc=0
+"$job/latency" "$job/warps.csv" || rc=$?
+verify
+(( rc == 0 )) || exit "$rc"
+stage analysis
+uv run --no-sync python "$suite/analyze.py" "$job"
+cd "$job"
+sha256sum warps.csv trials.csv summary.csv effects.csv >results.sha256
+sha256sum -c results.sha256
+stage complete
