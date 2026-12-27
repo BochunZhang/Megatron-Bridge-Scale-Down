@@ -36,8 +36,12 @@ done <sources.txt | tee repositories.txt
 test ! -e mcore/megatron/core/build/nccl_allocator.so
 build=$(realpath -m "$job/mcore/megatron/core/build")
 test "$build" = "$job/mcore/megatron/core/build"
-find "$stack/jobs" -mindepth 4 -maxdepth 7 -path '*/mcore/megatron/core' -print |
-    while read -r dir; do realpath -m "$dir/build"; done >allocator-paths.txt
+# Stop at each checkout root. A recursive walk of every historical source
+# file saturates shared metadata servers without finding additional jobs.
+find "$stack/jobs" -maxdepth 5 \
+    \( -name mcore -print -prune \) -o \
+    \( -name bridge -o -name .git -o -name sdk -o -name 'nccl*' -o -name 'run-*' -o -name torch-extensions \) -prune |
+    while read -r dir; do realpath -m "$dir/megatron/core/build"; done >allocator-paths.txt
 test "$(grep -Fxc "$build" allocator-paths.txt)" = 1
 test -r "$stack/env.sh"
 export SCALE_DOWN_ENV_NAME="${SCALE_DOWN_ENV_NAME:?shared Python environment name}"
