@@ -283,6 +283,7 @@ launch() {
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0"
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB rs_pause_position=$rs_pause_position"
+        echo "$persistent_launch_info"
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         git -C "$root" rev-parse HEAD
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD

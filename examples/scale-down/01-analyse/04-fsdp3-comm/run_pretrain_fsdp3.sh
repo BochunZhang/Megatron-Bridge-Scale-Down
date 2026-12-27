@@ -1139,6 +1139,8 @@ done
 if [[ "${SYMMETRIC_KERNEL_FLAG}" == --multimem ]]; then
     for setting in MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES MCORE_FSDP_BWD_AG_PAUSE_CYCLES \
         NCCL_SYM_CTAS NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS \
+        NCCL_MEM_SYNC_DOMAIN NCCL_MULTIMEM_CLUSTER_SPREAD NCCL_MULTIMEM_PDL NCCL_MULTIMEM_SPECIALIZE \
+        NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE \
         NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES; do
         [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
     done
@@ -1187,6 +1189,14 @@ if [[ "$MODEL" == qwen-image-2.1 || "$MODEL" == gemma* ]]; then
            "cuda_device_max_copy_connections=$CUDA_DEVICE_MAX_COPY_CONNECTIONS")
 fi
 INFO+=("fsdp3_ag_warps=$AG_WARPS" "fsdp3_rs_warps=$RS_WARPS")
+if [[ -n ${persistent_lib:-} ]]; then
+    launch_mode=unverified
+    if [[ -r "$persistent_lib" ]]; then
+        launch_mode=legacy
+        if LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$persistent_lib"; then launch_mode=aligned; fi
+    fi
+    INFO+=("persistent_launch=$launch_mode")
+fi
 INFO+=("fsdp3_ag_rs_overlap=$FSDP3_AG_RS_OVERLAP" "fsdp3_tp_qos=$FSDP3_TP_QOS" "nvlink_only=$NVLINK_ONLY" "nsys_postprocess=$NSYS_POSTPROCESS")
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")

@@ -387,7 +387,28 @@ def test_select_before_stg_build(tmp_path):
     assert result.returncode == 0, result.stdout
     node = next((tmp_path / "results").rglob("node0"))
     assert "rs_pause_position=before-stg persistent_version=v4-wait" in (node / "command.txt").read_text()
+    assert "persistent_launch=legacy" in (node / "command.txt").read_text()
     assert len(list(node.glob("*before-stg*.nsys-rep"))) == 1
+
+
+def test_aligned_launch_metadata(tmp_path: Path) -> None:
+    _mcore_fixture(tmp_path / "megatron-lm")
+    lib = tmp_path / "aligned.so"
+    lib.write_bytes(b"NCCL version 2.32.3-persistent-multimem-ag-rs-v5-after-stg+cuda13.0\0NCCL_MULTIMEM_PDL")
+    result = _startup(
+        tmp_path,
+        "--report-only",
+        FSDP3_PERSISTENT_NCCL_LIB=str(lib),
+        NCCL_MEM_SYNC_DOMAIN="0",
+        NCCL_MULTIMEM_CLUSTER_SPREAD="1",
+        NCCL_MULTIMEM_PDL="0",
+        NCCL_MULTIMEM_SPECIALIZE="1",
+        NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE="0",
+    )
+    assert result.returncode == 0, result.stdout
+    command = next((tmp_path / "results").rglob("command.txt")).read_text()
+    assert "persistent_launch=aligned NCCL_MEM_SYNC_DOMAIN=0 NCCL_MULTIMEM_CLUSTER_SPREAD=1" in command
+    assert "NCCL_MULTIMEM_PDL=0 NCCL_MULTIMEM_SPECIALIZE=1 NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE=0" in command
 
 
 def test_report_only_requires_creator_import(tmp_path):

@@ -1,0 +1,311 @@
+diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
+index 4b4f45c2..3904490b 100644
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -6,2 +6,3 @@
+ #include "multimem_queue.h"
++#include "param.h"
+ #include "checks.h"
+@@ -39,2 +40,10 @@ void initPhase(Phase& phase, const ncclDevComm_t& dev, int ctas) {
+ #if __CUDA_ARCH__ >= 900
++// As in symmetric/generate.py, resolve a possible programmatic predecessor
++// before the first memory access (including ready publication and FIFO polling).
++__device__ __forceinline__ void waitForPredecessor() {
++#if CUDART_VERSION >= 12030
++  cudaGridDependencySynchronize();
++#endif
++}
++
+ __device__ __forceinline__ unsigned int smId() {
+@@ -169,2 +178,3 @@ extern "C" __global__ __launch_bounds__(Threads, 1) void ncclSymkDevKernel_Persi
+ #if __CUDA_ARCH__ >= 900
++  waitForPredecessor();
+   __shared__ Phase phase;
+@@ -221,2 +231,3 @@ extern "C" __global__ __launch_bounds__(Threads, 1) void ncclSymkDevKernel_Persi
+ static __device__ __forceinline__ void publishClusterReady(uint32_t* ready) {
++  waitForPredecessor();
+   if (!ready) return;
+@@ -433,2 +444,59 @@ void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
+
++#ifdef NCCL_MULTIMEM_BF16_PLAN
++// Only real, homogeneous, serial batches. Preserve the HBM descriptor read,
++// per-channel LSA barriers and the exact pause site selected by V4/V5.
++template<MultimemPlanKind Kind, class Policy>
++static __device__ __forceinline__ void bf16Work(Phase& phase, Policy pace) {
++#if __CUDA_ARCH__ >= 900
++  if constexpr (Kind == MultimemPlanKind::AgBf16)
++    ncclSymkRun_AllGather_STMC_impl<false, false>(&phase.args, blockIdx.x, pace);
++  else if constexpr (Kind == MultimemPlanKind::RsSumBf16)
++    ncclSymkRun_ReduceScatter_LDMC_impl<false, FuncSum, __nv_bfloat16>(&phase.args, blockIdx.x, pace);
++  else
++    ncclSymkRun_ReduceScatter_LDMC_impl<false, FuncSumPostDiv, __nv_bfloat16>(&phase.args, blockIdx.x, pace);
++#endif
++}
++
++template<MultimemPlanKind Kind>
++__global__ void ncclSymkDevKernel_Persistent_Multimem_Plan_BF16(
++    NCCL_GRID_CONSTANT const Phase initial, uint32_t count, MultimemOptions opts) {
++#if __CUDA_ARCH__ >= 900
++  publishClusterReady(opts.ready);
++  __shared__ Phase phase;
++  // Avoid staging the whole communicator in one thread's registers. The
++  // work field is filled separately and the first CTA barrier covers both.
++  static_assert(offsetof(Phase, work) % 4 == 0 && offsetof(Phase, work) <= Threads * 4, "Phase layout");
++  if (threadIdx.x < offsetof(Phase, work) / 4)
++    reinterpret_cast<uint32_t*>(&phase)[threadIdx.x] = reinterpret_cast<const uint32_t*>(&initial)[threadIdx.x];
++  NVCC_PRAGMA_UNROLL_DISABLED
++  for (uint32_t i = 0; i < count; ++i) {
++    const auto& entry = opts.plan[i];
++    if (threadIdx.x == 0) phase.work = entry.task.work;
++    __syncthreads();
++    const unsigned cycles = entry.pauseCycles;
++    if (cycles) bf16Work<Kind>(phase, Pace<true, false>{nullptr, cycles, 0});
++    else bf16Work<Kind>(phase, SymkUnpaced{});
++    if (i + 1 < count) cooperative_groups::this_cluster().sync();
++  }
++#endif
++}
++#endif
++
++void** ncclMultimemKernels(int* count) {
++  static void* kernels[] = {
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Kernel,
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Plan,
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization,
++#ifdef NCCL_MULTIMEM_BF16_PLAN
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::AgBf16>,
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::RsSumBf16>,
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::RsAvgBf16>,
++#elif defined(NCCL_MULTIMEM_FAKE_REAL_PLAN)
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_Real,
++#endif
++  };
++  *count = sizeof(kernels) / sizeof(kernels[0]);
++  return kernels;
++}
++
+ bool ncclMultimemHasFp8() {
+@@ -510,4 +578,10 @@ extern "C" __attribute__((visibility("default"))) int ncclMultimemMaxSplitCtas()
+
++// Share NCCL's cached environment value rather than defining a second copy.
++int64_t ncclParamMemSyncDomain();
++NCCL_PARAM(MultimemClusterSpread, "MULTIMEM_CLUSTER_SPREAD", 1);
++NCCL_PARAM(MultimemPdl, "MULTIMEM_PDL", 1);
++
+ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
+-                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options) {
++                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
++                                MultimemLaunchPolicy policy) {
+   int blocks = options.rsPrefix ? 2 * ctas : ctas;
+@@ -519,2 +593,16 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+   }
++#ifdef NCCL_MULTIMEM_BF16_PLAN
++  switch (policy.kind) {
++  case MultimemPlanKind::AgBf16:
++    kernel = (const void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::AgBf16>;
++    break;
++  case MultimemPlanKind::RsSumBf16:
++    kernel = (const void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::RsSumBf16>;
++    break;
++  case MultimemPlanKind::RsAvgBf16:
++    kernel = (const void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::RsAvgBf16>;
++    break;
++  case MultimemPlanKind::Generic: break;
++  }
++#endif
+   int device, supportsCluster;
+@@ -527,7 +615,8 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+
+-  cudaLaunchAttribute attributes[2]{};
+-  auto& cluster = attributes[0];
+-  cluster.id = cudaLaunchAttributeClusterDimension;
+-  cluster.val.clusterDim.x = blocks;
+-  cluster.val.clusterDim.y = cluster.val.clusterDim.z = 1;
++  int driver;
++  CUDACHECK(cudaDriverGetVersion(&driver));
++  const int64_t domain = ncclParamMemSyncDomain();
++  if (domain != 0 && domain != 1) return ncclInvalidArgument;
++  MultimemLaunchAttrs attributes;
++  attributes.configure(blocks, driver, policy, domain, ncclParamMultimemClusterSpread(), ncclParamMultimemPdl());
+   cudaLaunchConfig_t launch{};
+@@ -537,4 +626,4 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+   launch.stream = stream;
+-  launch.attrs = attributes;
+-  launch.numAttrs = 1;
++  launch.attrs = attributes.attrs;
++  launch.numAttrs = attributes.count;
+
+@@ -555,9 +644,5 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+     // This records grid launch, not completion of either communication phase.
+-    int driver;
+-    CUDACHECK(cudaDriverGetVersion(&driver));
+     if (driver < 12030) return ncclInvalidUsage;
+-    attributes[1].id = cudaLaunchAttributeLaunchCompletionEvent;
+-    attributes[1].val.launchCompletionEvent.event = started;
+-    attributes[1].val.launchCompletionEvent.flags = 0;
+-    launch.numAttrs = 2;
++    attributes.appendLaunchEvent(started);
++    launch.numAttrs = attributes.count;
+   }
+diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
+index 10ba71a0..be415994 100644
+--- a/src/enqueue/enqueue.cc
++++ b/src/enqueue/enqueue.cc
+@@ -67,11 +67,14 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
+
+-  for (int sym = 0; sym <= 1; sym++) {
+-    int kcount = sym == 0 ? ncclDevKernelCount : ncclSymkKernelCount;
+-    void** kptrs = sym == 0 ? ncclDevKernelList : ncclSymkKernelList;
++  int persistentCount;
++  void** persistent = ncclMultimemKernels(&persistentCount);
++  for (int sym = 0; sym <= 2; sym++) {
++    int kcount = sym == 0 ? ncclDevKernelCount : sym == 1 ? ncclSymkKernelCount : persistentCount;
++    void** kptrs = sym == 0 ? ncclDevKernelList : sym == 1 ? ncclSymkKernelList : persistent;
+     // Symmetric kernels have a parallel list of instrumented variants (indexed
+     // identically). They share requirements/smem, so configure both here.
+-    void** kptrsProfile = sym == 0 ? nullptr : ncclSymkKernelListProfile;
++    void** kptrsProfile = sym == 1 ? ncclSymkKernelListProfile : nullptr;
+     int* krequires = sym == 0 ? ncclDevKernelRequirements : ncclSymkKernelRequirements;
+     for (int k = 0; k < kcount; k++) {
+-      if (kptrs[k] != nullptr && driverVersion < krequires[k]) {
++      if (sym == 2 && (cudaArch < 900 || driverVersion < 12000)) continue;
++      if (sym != 2 && kptrs[k] != nullptr && driverVersion < krequires[k]) {
+         INFO(NCCL_INIT, "Skipping %skernel %d which requires driver %d", sym ? "symmetric " : "", k, krequires[k]);
+@@ -103,3 +106,3 @@ ncclResult_t ncclInitKernelsForDevice(int cudaArch, int maxSharedMem, size_t* ma
+           if (sym) {
+-            if (v == 0) ncclSymkKernelMaxDynamicSmem[k] = dynSmem;
++            if (sym == 1 && v == 0) ncclSymkKernelMaxDynamicSmem[k] = dynSmem;
+           } else {
+@@ -2746,2 +2749,24 @@ static ncclResult_t multimemValidateDevice(ncclComm_t comm, const ncclDevComm_t*
+
++NCCL_PARAM(MultimemSpecialize, "MULTIMEM_SPECIALIZE", 1);
++
++// Select from validated host descriptors, never from a device pointer during
++// capture. Mixed, split, warp and QoS batches retain the generic entry point.
++static MultimemLaunchPolicy multimemPolicy(ncclComm_t comm, const ncclMultimemPlanTask_t* tasks,
++                                          uint32_t count, uint32_t rsPrefix, WarpLayout warps) {
++  MultimemLaunchPolicy policy{comm->compCap, comm->config.nvlinkCentricSched, false, MultimemPlanKind::Generic};
++  bool specialize = !rsPrefix && !warps.ag && ncclParamMultimemSpecialize() != 0;
++  const auto& first = tasks[0].task;
++  for (uint32_t i = 0; i < count; ++i) {
++    const auto& t = tasks[i].task;
++    policy.tpQos |= tasks[i].qos != 0;
++    specialize &= t.type == ncclBfloat16 && t.kind == first.kind && t.op == first.op;
++  }
++  if (specialize && !policy.tpQos) {
++    if (first.kind == ncclMultimemAG) policy.kind = MultimemPlanKind::AgBf16;
++    else if (first.op == ncclSum) policy.kind = MultimemPlanKind::RsSumBf16;
++    else if (first.op == ncclAvg) policy.kind = MultimemPlanKind::RsAvgBf16;
++  }
++  return policy;
++}
++
+ struct ncclMultimemPlan {
+@@ -2752,2 +2777,3 @@ struct ncclMultimemPlan {
+   MultimemPlanEntry* entries;
++  MultimemLaunchPolicy policy;
+ };
+@@ -2789,3 +2815,4 @@ static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevCom
+   return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, started,
+-                            {static_cast<MultimemPlanEntry*>(device), rsPrefix, 0, 0, 0, comm->multimemQos, warps});
++                            {static_cast<MultimemPlanEntry*>(device), rsPrefix, 0, 0, 0, comm->multimemQos, warps},
++                            multimemPolicy(comm, tasks, count, rsPrefix, warps));
+ }
+@@ -2846,3 +2873,4 @@ ncclResult_t ncclMultimemPlanCreate(ncclMultimemPlan_t* out, ncclComm_t comm, co
+   auto* plan = new (std::nothrow) ncclMultimemPlan{*dev, comm->cudaDev, ctas, count, rsPrefix,
+-                                                 comm->multimemQos, nullptr};
++                                                 comm->multimemQos, nullptr,
++                                                 multimemPolicy(comm, tasks, count, rsPrefix, {})};
+   if (!plan) {
+@@ -2872,3 +2900,3 @@ ncclResult_t ncclMultimemPlanLaunch(ncclMultimemPlan_t plan, cudaStream_t stream
+   return ncclLaunchMultimem(&plan->dev, nullptr, plan->count, plan->ctas, stream, nullptr,
+-                            {plan->entries, plan->rsPrefix, 0, 0, 0, plan->qos, {}});
++                            {plan->entries, plan->rsPrefix, 0, 0, 0, plan->qos, {}}, plan->policy);
+ }
+@@ -2913,3 +2941,4 @@ static ncclResult_t ncclMultimemStartExImpl(void* storage, uint32_t capacity, nc
+   return ncclLaunchMultimem(dev, q->mapped, capacity, ctas, stream, started,
+-                            {nullptr, rsPrefix, agCycles, rsCycles, qosMask, comm->multimemQos, warps});
++                            {nullptr, rsPrefix, agCycles, rsCycles, qosMask, comm->multimemQos, warps},
++                            {comm->compCap, comm->config.nvlinkCentricSched, qosMask != 0, MultimemPlanKind::Generic});
+ }
+diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h
+new file mode 100644
+index 00000000..9e8e2875
+--- /dev/null
++++ b/src/include/multimem_launch.h
+@@ -0,0 +1,59 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <cuda_runtime.h>
++
++// Host-only state. Never extend the replayable device descriptor ABI.
++enum class MultimemPlanKind { Generic, AgBf16, RsSumBf16, RsAvgBf16 };
++struct MultimemLaunchPolicy {
++  int cc;
++  int nvlinkCentric;
++  bool tpQos;
++  MultimemPlanKind kind;
++};
++
++// Mirror ncclLaunchKernel's symmetric attributes. All CTAs must still be one
++// cluster for this_cluster().sync(), including the two halves of split grids.
++struct MultimemLaunchAttrs {
++  cudaLaunchAttribute attrs[6]{};
++  unsigned count = 0;
++
++  void configure(int blocks, int driver, const MultimemLaunchPolicy& policy,
++                 int domain, bool spread, bool pdl) {
++    auto& cluster = attrs[count++];
++    cluster.id = cudaLaunchAttributeClusterDimension;
++    cluster.val.clusterDim.x = blocks;
++    cluster.val.clusterDim.y = cluster.val.clusterDim.z = 1;
++    if (spread) {
++      attrs[count].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
++      attrs[count++].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
++    }
++#if CUDART_VERSION >= 12000
++    if (policy.cc >= 90 && driver >= 12000) {
++      // TE's TP QoS producer uses device-scope atomics in the default domain.
++      attrs[count].id = cudaLaunchAttributeMemSyncDomain;
++      attrs[count++].val.memSyncDomain = policy.tpQos ? cudaLaunchMemSyncDomainDefault :
++                                                      static_cast<cudaLaunchMemSyncDomain>(domain);
++    }
++#endif
++#if CUDART_VERSION >= 12030
++    if (pdl && policy.cc >= 90 && driver >= 12030) {
++      attrs[count].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++      attrs[count++].val.programmaticStreamSerializationAllowed = 1;
++    }
++#endif
++#if CUDART_VERSION >= 13000
++    if (policy.cc >= 100 && driver >= 13000) {
++      attrs[count].id = cudaLaunchAttributeNvlinkUtilCentricScheduling;
++      attrs[count++].val.nvlinkUtilCentricScheduling = policy.nvlinkCentric;
++    }
++#endif
++  }
++
++  void appendLaunchEvent(cudaEvent_t event) {
++    auto& attr = attrs[count++];
++    attr.id = cudaLaunchAttributeLaunchCompletionEvent;
++    attr.val.launchCompletionEvent.event = event;
++    attr.val.launchCompletionEvent.flags = 0;
++  }
++};
+diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
+index 58e7b1d3..46817b97 100644
+--- a/src/include/multimem_queue.h
++++ b/src/include/multimem_queue.h
+@@ -6,2 +6,3 @@
+ #include "sym_kernels.h"
++#include "multimem_launch.h"
+
+@@ -51,4 +52,6 @@ struct MultimemOptions {
+ ncclResult_t ncclGetMultimemQosAddress(unsigned** address);
++void** ncclMultimemKernels(int* count);
+ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
+-                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options);
++                                cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
++                                MultimemLaunchPolicy policy);
+ bool ncclMultimemHasFp8();

@@ -314,6 +314,7 @@ launch() {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
         echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
+        echo "$persistent_launch_info"
         if [[ $comm == fake ]]; then echo "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor"; fi
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"

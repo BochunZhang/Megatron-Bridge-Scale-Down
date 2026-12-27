@@ -1,8 +1,88 @@
 # NCCL 2.32.3 Persistent Multimem
 
+## 编译当前版或归档 V4
+
+在 Bridge 根目录执行。使用 Linux、CUDA 13 开发工具链、Git、Make、C++ 编译器和 Python 3。首次构建会从 NVIDIA 克隆 NCCL `v2.32.3-1`，也可用 `--dest` 指向已检出 `12df1a11afad322be5a204a2db890161cbf8131d` 的干净目录。每个版本各自使用独立的源码目录。
+
+| 选择 | 安装脚本与完整补丁 | 默认源码目录（相对 Bridge 根目录） |
+|---|---|---|
+| 当前版，包含启动对齐、BF16 特化和图节点检查 | [无后缀脚本](install-nccl-2.32.3-persistent-multimem-ag-rs.sh) · [完整补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs.patch) | `nccl/nccl-2.32.3-persistent-multimem-ag-rs` |
+| 归档 V4，保留原启动方式 | [旧脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v4.sh) · [旧补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v4.patch) | `nccl/nccl-2.32.3-persistent-multimem-ag-rs-v4` |
+
+**GB200 当前版**。默认 RS 在写回前暂停。脚本会自动应用补丁，无需手动叠加任何启动补丁。
+
+```bash
+installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+bash "$installer" --arch sm_100 --jobs 8 --host-test
+export FSDP3_PERSISTENT_NCCL_LIB="$PWD/nccl/nccl-2.32.3-persistent-multimem-ag-rs/build/lib/libnccl.so.2"
+```
+
+**H800 当前版**。在 CPU 编译节点明确指定架构。默认还会构建 CE proxy。
+
+```bash
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_90 --jobs 8 --host-test
+export FSDP3_PERSISTENT_NCCL_LIB="$PWD/nccl/nccl-2.32.3-persistent-multimem-ag-rs/build-sm_90/lib/libnccl.so.2"
+```
+
+**已有旧版占用无后缀目录时**，保留原目录，给新版指定一个尚不存在的目录。例如 GB200 上执行以下命令。
+
+```bash
+sdk="$PWD/nccl/nccl-2.32.3-persistent-multimem-ag-rs-aligned"
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --arch sm_100 --dest "$sdk" --jobs 8 --host-test
+export FSDP3_PERSISTENT_NCCL_LIB="$sdk/build/lib/libnccl.so.2"
+```
+
+**复现旧 V4** 时使用归档脚本。编译完成后只在需要运行旧版的进程中选择它的库。
+
+```bash
+bash install/install-nccl-2.32.3-persistent-multimem-ag-rs-v4.sh --arch sm_100 --jobs 8 --host-test
+```
+
+**GB200 的 02、03 算子实验**默认在 RS 写回后暂停，需要当前版加 `--rs-pause-position after-stg`。以下示例使用独立目录。
+
+```bash
+installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
+sdk="$PWD/nccl/nccl-2.32.3-persistent-multimem-ag-rs-v5-aligned"
+bash "$installer" --arch sm_100 --rs-pause-position after-stg --dest "$sdk" --jobs 8 --host-test
+export FSDP3_PERSISTENT_NCCL_LIB="$sdk/build/lib/libnccl.so.2"
+```
+
+GB200 的 04 单卡 pause 实验固定使用下表中的 `-v5-after-stg` 目录，按上例去掉 `--dest` 构建。检查已有库时沿用相同脚本、架构、暂停位置和目录，加 `--check-only`。旧参数 `--legacy-launch` 保留兼容性，选择归档补丁和原来的 `-legacy-launch` 目录。
+
+## 与原版 symmetric kernel 的启动设置对齐
+
+`v4-wait` 与 `v5-after-stg` 是兼容已有实验的库标记，分别表示 RS 写回前、写回后暂停。当前版与归档版都可以使用这两种位置。核对启动实现时查看安装输出的 `legacy_launch=false`（当前版）或 `true`（归档版）。02–05 的 `command.txt` 另行记录 `persistent_launch=aligned|legacy` 和环境变量，跨节点启动前比较这些设置。环境变量为 `unset` 时仍可能受 NCCL 配置文件影响。
+
+| 项目 | 对齐版行为 |
+|---|---|
+| `NCCL_MEM_SYNC_DOMAIN` | 复用原版参数，默认 Remote (1)，可设 Default (0)。启用 TP QoS 的整批任务使用 Default，与 TE 设备作用域的计数器在同一逻辑域。混合批次中任一任务启用 QoS 都适用 |
+| `NCCL_MULTIMEM_CLUSTER_SPREAD` | 默认 1，设置 SPREAD 偏好。0 省略提示。cluster 大小始终等于整个 grid，保证跨 CTA 同步覆盖所有参与者 |
+| `NCCL_MULTIMEM_PDL` | 默认 1，在 SM90+ 且编译和驱动均满足 CUDA 12.3 时允许 PDL。0 关闭主机端提示。设备端在轮询 FIFO、读取描述符和发布 ready 之前调用 `cudaGridDependencySynchronize()` |
+| `NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE` | SM100+、CUDA 13+ 使用 communicator 解析后的 `nvlinkCentricSched`，原版默认 0 |
+| `NCCL_MULTIMEM_SPECIALIZE` | 默认 1。真实的串行 HBM Plan 在整批都是 BF16 AG、BF16 RS SUM 或 BF16 RS AVG 时选用专用入口，保留各任务的 pause。0 强制通用入口。FIFO、混合任务、QoS、split、warp 和 fake 继续用原有入口 |
+
+以上参数在启动进程前设置。每次切换后重新启动并捕获图。对比同步域时固定 `NCCL_MULTIMEM_SPECIALIZE=0`，关闭 TP QoS，仅切换 `NCCL_MEM_SYNC_DOMAIN=0/1`。原版对照需要固定 STMC/LDMC、CTA 数、消息大小和计算形状，避免原版自动选用 CE。保留现有单 cluster、通信先启动、完成事件和跨 rank barrier。直接启动仍由调用者保证共享 barrier 的串行使用，未引入 NCCL 自动选路、分组调度或跨 communicator 排序。
+
+### 验证
+
+当前版 `--host-test` 使用同目录的 [check-persistent-launch.cc](check-persistent-launch.cc) 在无 GPU 环境检查启动属性组合，并检查库符号和 ABI。下面的两卡检查沿用上文 GB200 写回后暂停示例的 `installer` 和 `sdk`，在同一 NVLink 域运行，覆盖通信先启动的 Graph、混合 Plan 的 QoS 域、BF16 两项任务的暂停与无暂停、节点属性及结果回放。独立通信测试没有训练层、RMSNorm 或训练层间同步。Graph 的启动边和完成边仍单独校验。无 GPU 的编译和主机检查不能验证这些行为。
+
+```bash
+args=(--arch sm_100 --rs-pause-position after-stg --dest "$sdk" --check-only --graph-test 2
+      --ctas 1 --ag-type bf16 --rs-type bf16 --order rs-ag)
+NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 bash "$installer" "${args[@]}" --op sum
+for domain in 0 1; do
+    for direction in ag rs; do
+        NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 NCCL_MULTIMEM_SMOKE_BF16="$direction" NCCL_MEM_SYNC_DOMAIN="$domain" \
+            bash "$installer" "${args[@]}" --op sum
+    done
+done
+NCCL_MULTIMEM_SMOKE_COMM_FIRST=1 NCCL_MULTIMEM_SMOKE_BF16=rs bash "$installer" "${args[@]}" --op avg
+```
+
 ## 自动选择编译架构
 
-在 GPU 节点上直接运行无版本后缀的 V4 安装脚本。
+在 GPU 节点上直接运行无版本后缀的当前版安装脚本。
 
 ```bash
 bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
@@ -19,7 +99,7 @@ bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
 
 ## RS 写回前后对照
 
-GB200 的 `04-motivation` 实验 02、03 默认测试 **V5 写回后暂停**。通用安装器不带位置参数时仍安装 V4，保留原有训练环境。两版均基于 NCCL `v2.32.3-1` 的 `12df1a11afad322be5a204a2db890161cbf8131d`。从 Bridge 根目录按需构建，已有 V4 可以复用。
+GB200 的 `04-motivation` 实验 02、03 默认测试 **V5 写回后暂停**。无后缀安装器不带位置参数时使用当前版、写回前暂停。从 Bridge 根目录按需构建。
 
 ```bash
 installer=install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh
@@ -32,13 +112,13 @@ bash "$installer" --arch sm_100 --rs-pause-position before-stg
 | `after-stg` | `v5-after-stg` | `nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg` |
 | `before-stg` | `v4-wait` | `nccl-2.32.3-persistent-multimem-ag-rs` |
 
-V5 由安装器在一次 `git apply` 中依次应用 V4 和 [V5 的增量补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg.patch)。两版用独立 checkout，`--qwen03` 在对应目录后追加 `-qwen03`。显式 `--dest` 优先。检查已有 V5 时也要指定 `--rs-pause-position after-stg`。安装器检查版本字符串和导出符号。
+选择 `after-stg` 时，安装器在所选完整补丁上应用 [V5 的增量补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v5-after-stg.patch)。归档脚本使用带 `-v4` 的独立目录。两套脚本都支持在对应目录后追加 `-qwen03`，显式 `--dest` 优先。安装器检查版本字符串、启动标记、导出符号和设备入口。
 
 在 BF16 SUM 主循环中，V4 每 8 次 LDMC 后执行 `pace.after()`，V5 每 8 次结果写回后执行一次。V5 让写回指令先消费归约结果，再开始计时。它不要求写入已经到达 HBM。两版均沿用原有 AG、任务布局和启动同步。比较方法见 [RS 独跑对照](../examples/scale-down/04-motivation/03-memory-latency-detect/README.md#rs-独跑对照)。
 
 ## V6 fake AG / RS
 
-仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。[独立安装脚本](install-nccl-2.32.3-persistent-fake-comm.sh)将[完整补丁](patches/nccl-2.32.3-persistent-fake-comm.patch)直接应用到 `v2.32.3-1`，默认安装到 `nccl/nccl-2.32.3-persistent-fake-comm/`。GB200 默认使用 `sm_100`，H800 需指定 `--arch sm_90`。V4 和 V5 的安装命令保持不变。旧安装器的 `--fake-comm` 仅保留用于复现旧版，当前 05 会拒绝旧库的版本标记。
+仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。[独立安装脚本](install-nccl-2.32.3-persistent-fake-comm.sh)先在 `v2.32.3-1` 上应用 [fake 基础补丁](patches/nccl-2.32.3-persistent-fake-comm.patch)，默认再叠加启动补丁，安装到 `nccl/nccl-2.32.3-persistent-fake-comm/`。GB200 默认使用 `sm_100`，H800 需指定 `--arch sm_90`。V4 和 V5 的安装命令保持不变。旧安装器的 `--fake-comm` 仅保留用于复现旧版，当前 05 会拒绝旧库的版本标记。
 
 ```bash
 bash install/install-nccl-2.32.3-persistent-fake-comm.sh --arch sm_100 --host-test
@@ -48,7 +128,7 @@ AG 用寄存器生成数据并真实 multicast。RS 真实读取归约结果，�
 
 ## V4 CE Multicast AllGather
 
-[归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。无后缀的 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，单独应用 V4 即可。请在干净 checkout 编译，使用同版本的头文件和动态库。
+[归档 V3 安装脚本](install-nccl-2.32.3-persistent-multimem-ag-rs-v3.sh) 和 [V3 补丁](patches/nccl-2.32.3-persistent-multimem-ag-rs-v3.patch) 保留 FIFO、HBM Plan 和 warp specialization。归档 V4 在同一 NCCL 基线上增加 `ncclMultimemCeAllGather`，当前版也保留了这个入口。请通过安装脚本在干净 checkout 编译，使用同版本的头文件和动态库。
 
 启用 CE Multicast AG 后，MCore 按当前 CUDA 设备的 compute capability 选路。默认 `FSDP3_CE_BACKEND=auto`。
 

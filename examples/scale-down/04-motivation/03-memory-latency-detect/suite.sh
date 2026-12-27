@@ -257,6 +257,7 @@ launch() {
         printf '%q ' "${command[@]}"; echo
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
         echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
+        echo "$persistent_launch_info"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
         echo "NVTE_BWD_LAYERNORM_SM_MARGIN=$margin PROBE_SMS=2 WORK_SMS=150"

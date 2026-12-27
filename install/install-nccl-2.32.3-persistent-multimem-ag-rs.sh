@@ -21,10 +21,11 @@ name=nccl-2.32.3-persistent-multimem-ag-rs
 kernel=ncclSymkDevKernel_Persistent_Multimem_Kernel
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 patches=("$script_dir/patches/$name.patch")
-# Preserve the original installation used by training. The GB200 motivation
-# benchmarks explicitly select the separate V5 build by default.
+# The full patch includes launch alignment and the graph checks. The V4/V5
+# library suffix still identifies the RS pause site for existing consumers.
 rs_pause_position=
 fake_comm=false
+legacy_launch=false
 dest=
 suffix=
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
@@ -42,12 +43,13 @@ die() {
 
 usage() {
     cat <<'EOF'
-Build NCCL 2.32.3 with one persistent CTA cluster for replayable HBM plans and the v1 FIFO.
+Build current persistent NCCL 2.32.3 with aligned launches and BF16 HBM plans.
   --arch auto|sm_100|sm_90  Default auto: 9.0 -> sm_90, 10.0 -> sm_100 (SM100a queue)
                             Set explicitly on CPU build nodes or mixed GPU hosts.
   --rs-pause-position before-stg|after-stg
-                          V4 before-stg (installer default) or V5 after-stg (-v5-after-stg checkout)
+                          before-stg (default, v4-wait ABI) or after-stg (-v5-after-stg checkout)
   --fake-comm             V6 benchmark only, implies after-stg. No AG input load or RS result store.
+  --legacy-launch         Compatibility option. Prefer the -v4.sh installer for the original launch.
   --qwen03               Use a separate checkout with the -qwen03 suffix
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
@@ -76,6 +78,7 @@ while (( $# )); do
         -h|--help) usage; exit 0 ;;
         --qwen03) suffix=-qwen03 ;;
         --fake-comm) fake_comm=true ;;
+        --legacy-launch) legacy_launch=true ;;
         --rs-pause-position) rs_pause_position=${2:?Expected before-stg or after-stg}; shift ;;
         --ce-proxy-dir) proxy_dir="${2:?Expected proxy directory}"; shift ;;
         --check-only|--patch-only)
@@ -190,9 +193,15 @@ case $rs_pause_position in
         ;;
     *) die "Expected --rs-pause-position before-stg|after-stg" ;;
 esac
+if $legacy_launch; then
+    patches[0]="$script_dir/patches/$name-v4.patch"
+    suffix+="-legacy-launch"
+elif ! $fake_comm; then
+    pair_flags+=" -DNCCL_MULTIMEM_BF16_PLAN"
+fi
 dest=${dest:-"$script_dir/../nccl/$name$suffix"}
 for patch in "${patches[@]}"; do [[ -f "$patch" ]] || die "missing $patch"; done
-echo "=== Persistent NCCL $version rs_pause_position=$rs_pause_position"
+echo "=== Persistent NCCL $version rs_pause_position=$rs_pause_position legacy_launch=$legacy_launch"
 if [[ "$mode" != patch-only ]]; then
     echo "=== NCCL arch=$arch persistent=$pair_arch build=$build"
     [[ -x "$cuda_home/bin/cuobjdump" && -x "$cuda_home/bin/nvcc" ]] || die "set --cuda-home to a CUDA toolkit"
@@ -216,7 +225,8 @@ if apply_persistent_patch --reverse --check 2>/dev/null; then
 elif [[ "$mode" == check-only ]]; then
     die "missing $version patch in $dest"
 else
-    [[ -z "$(git -C "$dest" status --porcelain -- src makefiles)" ]] || die "use a clean independent --dest"
+    [[ -z "$(git -C "$dest" status --porcelain -- src makefiles)" ]] ||
+        die "other patches or local changes in $dest. Preserve it and choose a fresh --dest"
     apply_persistent_patch --check || die "patch does not apply to $dest"
     apply_persistent_patch
 fi
@@ -240,11 +250,20 @@ if [[ "$mode" == build ]]; then
 fi
 [[ -f "$lib" ]] || die "missing $lib"
 grep -aqF "NCCL version 2.32.3-persistent-multimem-ag-rs-$version+cuda" "$lib" || die "expected $version in $lib"
+if LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$lib"; then
+    if $legacy_launch; then die "expected pre-alignment library in $lib"; fi
+elif ! $legacy_launch; then
+    die "missing aligned persistent launch in $lib. Rebuild in a fresh --dest"
+fi
 exports="$(nm -D --defined-only "$lib")"
 for symbol in ncclMultimem{MaxSplitCtas,SetImportedFd,CeAllGather,QueueSize,Check,Start,StartEx,StartWarp,PlanRecordWarp,QosAddress,Submit,Wait,Query,Trace,Stop,PlanCreate,PlanLaunch,PlanDestroy,PlanEntrySize,PlanRecord,PlanRecordFirst}; do
     grep -qw "$symbol" <<<"$exports" || die "missing $symbol in $lib"
 done
 resources="$("$cuda_home/bin/cuobjdump" --dump-resource-usage --gpu-architecture "$pair_arch" "$lib")"
+if ! $legacy_launch && ! $fake_comm; then
+    [[ $(grep -c 'Function .*Persistent_Multimem_Plan_BF16' <<<"$resources") -ge 3 ]] ||
+        die "missing BF16 AG/RS specializations in $lib"
+fi
 for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan; do
     info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
     [[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
@@ -258,6 +277,11 @@ if [[ -n $proxy_dir ]]; then
     CUDA_HOME="$cuda_home" NCCL_PREFIX="$build_dir" bash "$script_dir/build-persistent-ce-proxy.sh" "$proxy_dir"
 fi
 if [[ -n "$test_mode" ]]; then
+    if ! $legacy_launch; then
+        "$cuda_home/bin/nvcc" -std=c++17 -I"$dest/src/include" "$script_dir/check-persistent-launch.cc" \
+            -o "$build_dir/check-persistent-launch"
+        "$build_dir/check-persistent-launch"
+    fi
     example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"
     binary="$build_dir/persistent-ag-rs-smoke"
     "$cuda_home/bin/nvcc" -std=c++17 $pair_flags -I"$build_dir/include" "$example" \

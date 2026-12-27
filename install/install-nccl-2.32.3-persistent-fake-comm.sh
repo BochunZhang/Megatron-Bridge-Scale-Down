@@ -8,7 +8,8 @@ pin=12df1a11afad322be5a204a2db890161cbf8131d
 version=2.32.3-persistent-fake-comm
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 patch="$script_dir/patches/nccl-$version.patch"
-dest="$script_dir/../nccl/nccl-$version"
+dest=
+legacy_launch=false
 arch=sm_100
 cuda_home=${CUDA_HOME:-/usr/local/cuda}
 jobs=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || echo 16)
@@ -27,6 +28,7 @@ Build NCCL 2.32.3-persistent-fake-comm for the 05 benchmark only. Never use for 
   --cuda-home DIR      Default CUDA_HOME or /usr/local/cuda
   --jobs N             Number of parallel make jobs
   --patch-only         Apply the standalone patch without CUDA
+  --legacy-launch      Reproduce the original fake launch in a separate checkout
   --check-only         Verify an existing patched checkout and library without rebuilding NCCL
   --host-test          Compile and run the Plan ABI check without a GPU
 EOF
@@ -35,6 +37,7 @@ EOF
             [[ $mode == build ]] || die "choose only one build mode"
             mode=${1#--} ;;
         --host-test) host_test=true ;;
+        --legacy-launch) legacy_launch=true ;;
         --arch|--dest|--cuda-home|--jobs)
             [[ -n ${2:-} && $2 != --* ]] || die "$1 needs a value"
             case "$1" in
@@ -55,7 +58,17 @@ case $arch in
     *) die "--arch must be sm_100 or sm_90" ;;
 esac
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be positive"
-[[ -f $patch ]] || die "missing $patch"
+patches=("$patch")
+if $legacy_launch; then
+    dest=${dest:-"$script_dir/../nccl/nccl-$version-legacy-launch"}
+else
+    dest=${dest:-"$script_dir/../nccl/nccl-$version"}
+    patches+=("$script_dir/patches/nccl-2.32.3-persistent-launch.patch")
+fi
+for file in "${patches[@]}"; do [[ -f $file ]] || die "missing $file"; done
+apply_fake_patches() {
+    cat "${patches[@]}" | git -C "$dest" apply "$@" -
+}
 if [[ $mode == patch-only ]]; then
     if $host_test; then die "--host-test requires a build"; fi
 else
@@ -70,15 +83,16 @@ fi
 [[ -e $dest/.git ]] || die "expected an NCCL checkout at $dest"
 dest=$(cd "$dest" && pwd -P)
 [[ $(git -C "$dest" rev-parse --verify HEAD) == "$pin" ]] || die "expected $tag ($pin) at $dest"
-if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
+if apply_fake_patches --reverse --check 2>/dev/null; then
     echo "=== Patch already applied"
 else
     [[ $mode != check-only ]] || die "missing $version patch in $dest"
     status=$(git -C "$dest" status --porcelain)
     [[ -z $status ]] || die "use a clean independent --dest for $version"
-    git -C "$dest" apply "$patch"
+    apply_fake_patches --check
+    apply_fake_patches
 fi
-echo "=== NCCL $version at $pin ($dest)"
+echo "=== NCCL $version at $pin ($dest) legacy_launch=$legacy_launch"
 if [[ $mode == patch-only ]]; then exit 0; fi
 
 build_dir="$dest/$build"
@@ -86,6 +100,11 @@ lib="$build_dir/lib/libnccl.so.2"
 if [[ $mode == build ]]; then
     plan_flags="-gencode=arch=compute_${plan_arch#sm_},code=$plan_arch"
     if [[ $arch == sm_100 ]]; then plan_flags+=" -DNCCL_PERSISTENT_FP8"; fi
+    # Only rank-selective builds define the extra real Plan entry point.
+    if ! $legacy_launch && grep -qF 'void ncclSymkDevKernel_Persistent_Multimem_Plan_Real(' \
+        "$dest/src/device/persistent_multimem_ag_rs.cu"; then
+        plan_flags+=" -DNCCL_MULTIMEM_FAKE_REAL_PLAN"
+    fi
     log="$dest/$build-persistent-fake-comm.log"
     if ! make -C "$dest" -j"$jobs" src.build CUDA_HOME="$cuda_home" BUILDDIR="$build_dir" \
         NVCC_GENCODE="-gencode=arch=compute_${arch#sm_},code=$arch" \
@@ -96,6 +115,11 @@ if [[ $mode == build ]]; then
 fi
 [[ -f $lib ]] || die "missing $lib"
 LC_ALL=C grep -aqF "NCCL version $version+cuda" "$lib" || die "expected $version in $lib"
+if LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$lib"; then
+    if $legacy_launch; then die "expected pre-alignment library in $lib"; fi
+elif ! $legacy_launch; then
+    die "missing aligned persistent launch in $lib. Rebuild in a fresh --dest"
+fi
 exports=$(nm -D --defined-only "$lib")
 for symbol in ncclMultimem{Check,PlanEntrySize,PlanRecord,PlanRecordFirst}; do
     grep -qw "$symbol" <<< "$exports" || die "missing $symbol in $lib"
@@ -105,6 +129,11 @@ grep -q 'Function ncclSymkDevKernel_Persistent_Multimem_Plan:' <<< "$resources" 
     die "missing $plan_arch persistent Plan kernel in $lib"
 echo "=== $plan_arch library: $lib"
 if $host_test; then
+    if ! $legacy_launch; then
+        "$cuda_home/bin/nvcc" -std=c++17 -I"$dest/src/include" "$script_dir/check-persistent-launch.cc" \
+            -o "$build_dir/check-persistent-launch"
+        "$build_dir/check-persistent-launch"
+    fi
     example="$dest/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu"
     binary="$build_dir/persistent-fake-comm-host-test"
     "$cuda_home/bin/nvcc" -std=c++17 -arch="$plan_arch" -I"$build_dir/include" "$example" \

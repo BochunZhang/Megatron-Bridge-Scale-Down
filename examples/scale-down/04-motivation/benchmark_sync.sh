@@ -55,6 +55,18 @@ check_benchmark_nccl() {
 }
 
 prepare_launch_sync() {
+    # V4/V5 describe the pause site. Old binaries have the same version
+    # string, so record launch support separately and compare across nodes.
+    local launch=legacy key
+    if [[ -f $FSDP3_PERSISTENT_NCCL_LIB ]] && LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$FSDP3_PERSISTENT_NCCL_LIB"; then
+        launch=aligned
+    fi
+    persistent_launch_info="persistent_launch=$launch"
+    for key in NCCL_MEM_SYNC_DOMAIN NCCL_MULTIMEM_CLUSTER_SPREAD NCCL_MULTIMEM_PDL \
+        NCCL_MULTIMEM_SPECIALIZE NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE; do
+        persistent_launch_info+=" $key=${!key:-unset}"
+    done
+    echo "$persistent_launch_info"
     (( nodes > 1 )) || return 0
     stage=launch-sync
     source "$common/launch_barrier.sh"
@@ -63,6 +75,7 @@ prepare_launch_sync() {
     [[ $sync_timeout =~ ^[1-9][0-9]*$ ]] || fail "Invalid FSDP3_SYNC_TIMEOUT_SECONDS"
     sync_plan="$MASTER_ADDR $MASTER_PORT $nodes $gpu $variant $cta_tag $scope $report_only $freq"
     sync_plan+=" $size $groups $kernels $warmup $ag $rs $rs_pause_position $1"
+    sync_plan+=" $persistent_launch_info"
     sync_phase=before
 }
 
