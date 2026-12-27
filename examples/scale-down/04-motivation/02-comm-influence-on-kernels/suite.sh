@@ -66,7 +66,7 @@ if [[ $platform == h800 ]]; then
         *) fail "H800 requires one of the four margin-1 workloads" ;;
     esac
 fi
-cta=1 ag_cta= rs_cta= ce=
+cta=1 ag_cta= rs_cta= ce= stock_sync=
 ce_default=0,16MiB,4MiB,1MiB,256KiB,64KiB
 size=8192 kernels=10 warmup=2 freq=100000
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/$experiment"}
@@ -87,6 +87,7 @@ while (( $# )); do
             else
                 echo "  Save .nsys-rep with GPU metrics. No automatic SQLite export or CSV analysis."
                 echo "  [--stock-nccl]  Stock NCCL 2.32.3 STMC AG and LDMC RS, pause 0, no CE. Override NCCL_STOCK_LIB."
+                echo "  [--stock-sync fork-join|launch-event]  Stock only. Default fork-join waits only at group end."
                 echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
                 echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
                 echo "  Direct V4 CE multicast with rank 0 self-import. Pause options only affect SM sweeps."
@@ -101,6 +102,7 @@ while (( $# )); do
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
     case $1 in
         --gpu|--gpus) gpu=$2 ;;
+        --stock-sync) stock_sync=$2 ;;
         --fake-rank)
             [[ $comm == fake ]] || fail "--fake-rank is only available in the 05 fake communication suite"
             fake_rank=$2 ;;
@@ -124,6 +126,12 @@ while (( $# )); do
     esac
     shift 2
 done
+if [[ $comm == stock ]]; then
+    stock_sync=${stock_sync:-fork-join}
+    [[ $stock_sync == fork-join || $stock_sync == launch-event ]] || fail "Expected --stock-sync fork-join|launch-event"
+elif [[ -n $stock_sync ]]; then
+    fail "--stock-sync requires --stock-nccl"
+fi
 base_dir="$results/$platform/comm_influence_on_$variant"
 if [[ $platform == h800 && ( $nodes != 1 || ! $gpu =~ ^(4|8)$ ) ]]; then
     fail "H800 requires 4 or 8 GPUs on a single node"
@@ -307,8 +315,8 @@ launch() {
         echo "NCCL_MULTIMEM_SPECIALIZE=$NCCL_MULTIMEM_SPECIALIZE"
         comm_args=(--fake-comm --fake-rank "$fake_rank")
     elif [[ $comm == stock ]]; then
-        echo "solo -> placeholder -> AllGather_STMC -> ReduceScatter_LDMC (BF16 SUM, launchCompletionEvent)"
-        comm_args=(--stock-nccl)
+        echo "solo -> placeholder -> AllGather_STMC -> ReduceScatter_LDMC (BF16 SUM, stock_sync=$stock_sync)"
+        comm_args=(--stock-nccl --stock-sync "$stock_sync")
     else
         echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
         echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
@@ -353,7 +361,9 @@ launch() {
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
     report="$out/$platform-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
-    if [[ $comm == stock ]]; then report="$out/$platform-$variant-dp$gpu-$cta_tag-$comm_version-node$NODE_RANK"; fi
+    if [[ $comm == stock ]]; then
+        report="$out/$platform-$variant-dp$gpu-$cta_tag-$comm_version-$stock_sync-node$NODE_RANK"
+    fi
     if [[ $comm == fake ]]; then report+="-v6-fake"; fi
     if [[ $fake_rank != all ]]; then report+="-rank$fake_rank"; fi
     command=()
@@ -382,7 +392,7 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
-    prepare_launch_sync "comm=$comm_version ce=$ce_bytes fake_rank=$fake_rank"
+    prepare_launch_sync "comm=$comm_version ce=$ce_bytes fake_rank=$fake_rank stock_sync=$stock_sync"
     stage=metadata
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     if [[ $comm == stock ]]; then
@@ -404,7 +414,7 @@ launch() {
     {
         printf '%q ' "${command[@]}"; echo
         if [[ $comm == stock ]]; then
-            echo "NCCL_STOCK_LIB=$nccl_lib comm_variant=$comm_version"
+            echo "NCCL_STOCK_LIB=$nccl_lib comm_variant=$comm_version stock_sync=$stock_sync"
             echo "algSelection=SYMK_STMC,SYMK_LDMC NCCL_SYM_CTAS=${NCCL_SYM_CTAS:-per-call} NCCL_LAUNCH_ORDER_IMPLICIT=0"
         else
             echo "FSDP3_PERSISTENT_NCCL_LIB=$nccl_lib"

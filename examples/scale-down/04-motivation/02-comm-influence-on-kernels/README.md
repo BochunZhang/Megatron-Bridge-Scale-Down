@@ -63,20 +63,27 @@ bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --nsys all \
 
 五个入口加 `--stock-nccl` 即可切换。沿用同一份 MCore、对称注册缓冲区、锁频、计算图和 GPU metrics。每个入口只跑独跑、占位、标准 SM AG、标准 SM RS 四个配置。默认每个配置采集 2 组，GPU 端不导出 SQLite。
 
-在 Bridge 根目录用 `bash install/install-nccl-2.32.3.sh --arch sm_100` 构建原版 `v2.32.3-1`。默认使用 `nccl/nccl-2.32.3/build/lib/libnccl.so.2`，也可用 `NCCL_STOCK_LIB` 指定已有原版库。启动脚本替换 `LD_PRELOAD` 中的 NCCL，忽略 `FSDP3_PERSISTENT_NCCL_LIB`。各 rank 核对实际加载的库路径和版本。需要 CUDA 驱动 API 12.9 或更高版本。
+在 Bridge 根目录用 `bash install/install-nccl-2.32.3.sh --arch sm_100` 构建原版 `v2.32.3-1`。默认使用 `nccl/nccl-2.32.3/build/lib/libnccl.so.2`，也可用 `NCCL_STOCK_LIB` 指定已有原版库。启动脚本替换 `LD_PRELOAD` 中的 NCCL，忽略 `FSDP3_PERSISTENT_NCCL_LIB`。各 rank 核对实际加载的库路径和版本。
 
 ```bash
 # 在本目录预览。去掉 --dry-run 执行
 bash run_gb200_comm_influence_on_gemm.sh --gpu 4 --stock-nccl --dry-run
 
-# DP32，每个节点执行同一条命令
+# DP32，每个节点按相同顺序运行两轮，第一轮结束后再启动第二轮
 bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --cta 1 --stock-nccl
+bash run_gb200_comm_influence_on_rmsnorm.sh --gpu 32 --nnode 8 --cta 1 --stock-nccl --stock-sync launch-event
 ```
 
-- 使用 [stock_nccl.py](stock_nccl.py) 调用 `ncclAllGatherConfig` 和 `ncclReduceScatterConfig`，逐次指定 `SYMK_STMC` 和 `SYMK_LDMC`，RS 为 BF16 SUM。计算流在第一个计算前等待 NCCL 的 `launchCompletionEvent`，在最后一个计算后等待通信流完成。启动事件不保证全程有流量，仍需在本地验收覆盖率和方向带宽。
+[stock_nccl.py](stock_nccl.py) 调用 `ncclAllGatherConfig` 和 `ncclReduceScatterConfig`，逐次指定 `SYMK_STMC` 和 `SYMK_LDMC`，RS 为 BF16 SUM。两种同步方式都先在高优先级通信流提交集合通信，保留计算之间的 external event，在最后一个计算后汇合。图外的单元素 AllReduce 是组前屏障，检查重叠时只看图内的 STMC 或 LDMC。
+
+- **默认 `--stock-sync fork-join`**。通信与计算使用独立缓冲区。同一张图从组首分出两条分支，所有 rank 传入空的 `launchCompletionEvent`，首个计算没有来自通信 kernel 的依赖。GPU 可以并发调度，也可能先执行计算。仅适用于计算不读取本次通信结果的场景。
+- **原路径 `--stock-sync launch-event`**。首个计算额外等待 `launchCompletionEvent`，脚本要求 CUDA 驱动 API ≥ 12.9。NCCL 将该事件传给 [CUDA 的启动属性](https://docs.nvidia.com/cuda/archive/13.0.3/cuda-driver-api/group__CUDA__EXEC.html)。CUDA 只尽力在所有 block 开始执行时放行，允许下游等到整个 kernel 完成。persistent Plan 在 cluster 同步后主动写 ready，原版 STMC/LDMC 没有这个信号。
+
+**对照时先看 `groups.csv`。** `compute_start_minus_comm_end_us >= 0` 表示通信已结束才开始计算，`compute_start_minus_comm_start_us < 0` 表示计算先启动。两列都取同卡同次回放首个计算的起点。只有 `overlap_pct=100` 且主方向有流量才通过通信覆盖验收。若只在 `launch-event` 下串行，支持启动等待导致串行的解释。若两者均串行，还需核对实际图依赖和资源调度。两种模式分目录分析，保留失败回放。
+
 - 标准库模式仅接受零 pause，不执行定制 CE 分块。传非零 pause、`--rs-pause-position` 或 `--ce-granularity` 会报错。要与默认模式比较，可在默认模式加 `--pause 0`，单独比较相同计算、通信量和 CTA 配置下的 AG、RS 行。
 - 两个方向 CTA 数相同时，用 `NCCL_SYM_CTAS` 固定为 `--cta N`。不同时，按原版 GB200 LSA 调优规则，两个值均须不超过 `ceil(32 / DP)`。例如 DP8 支持 `--ag-cta 2 --rs-cta 4`，DP32 可用 `--cta 4` 让两方向各用 4 CTA。
-- 报告名含 `stock-2.32.3`。清单和 CSV 记录 `comm_variant=stock-2.32.3`、`rs_pause_position=none`。本地 `analyse.py` 逐回放核对 `ncclSymkDevKernel_AllGather_STMC`、`ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16` 和实际 CTA 数，不接受方向错误、其他算法或 persistent Plan。标准库采用 NCCL 原生 cluster 策略。
+- 报告名含 `stock-2.32.3` 和同步方式。清单和四张 CSV 记录 `comm_variant=stock-2.32.3`、`stock_sync`、`rs_pause_position=none`。未写 `stock_sync` 且记录了 `launch_event=launchCompletionEvent` 的旧报告按 `launch-event` 分析。本地 `analyse.py` 逐回放核对 `ncclSymkDevKernel_AllGather_STMC`、`ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16` 和实际 CTA 数，不接受方向错误、其他算法或 persistent Plan。标准库采用 NCCL 原生 cluster 策略。
 
 ### CE AllGather 分块与 GPU 0 验收
 

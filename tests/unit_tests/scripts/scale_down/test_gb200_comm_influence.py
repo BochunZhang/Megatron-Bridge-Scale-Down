@@ -108,7 +108,8 @@ def test_stock_schedule(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--stock-nccl" in cmd and "--ce-granularity-bytes" not in cmd
     assert "--gpu-metrics-frequency=100000" in cmd and "--cuda-graph-trace=node" in cmd
     assert "--export=none" in cmd and "--stats=false" in cmd
-    assert "stock-2.32.3-node0" in result.stdout
+    assert cmd[cmd.index("--stock-sync") + 1] == "fork-join"
+    assert "stock-2.32.3-fork-join-node0" in result.stdout
     for flag in ("--ag-pause", "--rs-pause"):
         assert cmd[cmd.index(flag) + 1] == "0"
     assert cmd[cmd.index("--rs-pause-position") + 1] == "none"
@@ -123,10 +124,21 @@ def test_stock_schedule(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
         ("--ag-pause", "32"),
         ("--rs-pause", "32"),
         ("--rs-cta", "2"),
+        ("--stock-sync", "unknown"),
     ],
 )
 def test_stock_invalid_options(bad: tuple[str, ...]) -> None:
     assert _launch("gemm", "--gpu", "32", *bad, "--stock-nccl").returncode == 2
+
+
+def test_stock_sync_control() -> None:
+    args = ("--gpu", "4", "--stock-sync", "launch-event")
+    assert _launch("gemm", *args).returncode == 2
+    result = _launch("gemm", *args, "--stock-nccl")
+    assert result.returncode == 0, result.stderr
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert cmd[cmd.index("--stock-sync") + 1] == "launch-event"
+    assert "stock-2.32.3-launch-event-node0" in result.stdout
 
 
 def test_stock_per_call_ctas() -> None:
@@ -331,12 +343,12 @@ def _startup(tmp_path: Path, *args: str, nodes: int = 1, **overrides: str) -> su
 
 @pytest.mark.parametrize(
     "scenario",
-    ["success", "latency", "setup", "mismatch", "fake_mismatch", "worker"],
+    ["success", "latency", "setup", "mismatch", "fake_mismatch", "stock_mismatch", "worker"],
 )
 def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     """Run the actual launchers with staggered timestamp clients and a single shared port."""
     env = _startup_env(tmp_path)
-    if scenario not in ("mismatch", "fake_mismatch"):
+    if scenario not in ("mismatch", "fake_mismatch", "stock_mismatch"):
         env.pop("RUN_TIME")
     core = tmp_path / "megatron-lm"
     _mcore_fixture(core)
@@ -347,6 +359,9 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     if scenario == "fake_mismatch":
         entry = FAKE / "run_gb200_fake_comm_influence_on_gemm_more_wave.sh"
         Path(env["FSDP3_PERSISTENT_NCCL_LIB"]).write_text(FAKE_LIBRARY)
+    if scenario == "stock_mismatch":
+        env["NCCL_STOCK_LIB"] = str(tmp_path / "stock.so")
+        Path(env["NCCL_STOCK_LIB"]).write_text("NCCL version 2.32.3+cuda13.0")
     if scenario == "setup":
         env["FAIL_SETUP"] = "1"
     if scenario == "worker":
@@ -359,6 +374,8 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
             args.extend(["--ce-granularity", "0"])
         if scenario == "fake_mismatch":
             args.extend(["--fake-rank", str(rank)])
+        if scenario == "stock_mismatch":
+            args.extend(["--stock-nccl", "--stock-sync", "launch-event" if rank else "fork-join"])
         return subprocess.run(
             ["bash", entry, *args], env=dict(env, NODE_RANK=str(rank)), capture_output=True, text=True, timeout=25
         )
@@ -367,7 +384,7 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         results = list(pool.map(run, range(nodes)))
     root = tmp_path / "results"
     (sync,) = root.glob("gb200/*/dp*/.sync")
-    started = scenario not in {"setup", "mismatch", "fake_mismatch"}
+    started = scenario not in {"setup", "mismatch", "fake_mismatch", "stock_mismatch"}
     passed = scenario in {"success", "latency"}
     assert all((p.returncode == 0) == passed for p in results), results
     assert len(list(root.glob("launched-*"))) == (nodes if started else 0)
@@ -610,14 +627,16 @@ def test_single_kernel_needs_no_boundary(benchmark):
     benchmark.torch.cuda.Event.assert_not_called()
 
 
+@pytest.mark.parametrize("stock_sync", ["fork-join", "launch-event"])
 @pytest.mark.parametrize("rs", [False, True])
-def test_stock_launch_and_join(benchmark, rs: bool) -> None:
+def test_stock_launch_and_join(benchmark, rs: bool, stock_sync: str) -> None:
     compute, background, task, lib = (Mock() for _ in range(4))
     task.op = "sum" if rs else None
     task.descriptor.return_value = SimpleNamespace(send=10, recv=20, count=64, dtype=9, op=0)
     background.cuda_stream = 123
     started = background.record_event.return_value
     started.cuda_event = 456
+    wait_launch = stock_sync == "launch-event"
     events = []
     background.wait_stream.side_effect = lambda stream: events.append(("fork", stream))
     compute.wait_event.side_effect = lambda event: events.append(("launch", event))
@@ -629,7 +648,7 @@ def test_stock_launch_and_join(benchmark, rs: bool) -> None:
         config = args[-1]._obj
         assert config.size == ctypes.sizeof(config) == 72
         assert config.magic == 0xCAFEBEEF and config.version == 23203
-        assert config.launchCompletionEvent == 456
+        assert config.launchCompletionEvent == (456 if wait_launch else None)
         assert config.minCTAs == config.maxCTAs == 2
         assert config.forceAlgSelection == 1 and config.algSelection == (b"SYMK_LDMC" if rs else b"SYMK_STMC")
         return 0
@@ -637,7 +656,8 @@ def test_stock_launch_and_join(benchmark, rs: bool) -> None:
     fn = lib.ncclReduceScatterConfig if rs else lib.ncclAllGatherConfig
     fn.side_effect = submit
     kwargs = dict(
-        calls=[lambda: events.append("compute")],
+        calls=[lambda: events.append("first"), lambda: events.append("last")],
+        stock_sync=stock_sync,
         lib=lib,
         comm=42,
         group=Mock(),
@@ -647,8 +667,15 @@ def test_stock_launch_and_join(benchmark, rs: bool) -> None:
         background=background,
     )
     _, retained = benchmark._capture_stock(**kwargs)
-    assert retained is started
-    assert events == [("fork", compute), "rs" if rs else "ag", ("launch", started), "compute", ("join", background)]
+    assert retained is (started if wait_launch else None)
+    waits = [("launch", started)] if wait_launch else []
+    assert events == [("fork", compute), "rs" if rs else "ag", *waits, "first", "last", ("join", background)]
+    if not wait_launch:
+        background.record_event.assert_not_called()
+        compute.wait_event.assert_not_called()
+    benchmark.torch.cuda.synchronize.assert_not_called()
+    compute.synchronize.assert_not_called()
+    background.synchronize.assert_not_called()
     fn.side_effect = None
     fn.return_value = 5
     with pytest.raises(RuntimeError, match="NCCL result 5"):
@@ -1073,7 +1100,7 @@ def test_serial_timing_separates_event_gaps(tmp_path):
     assert float(rs["us"]) == 110
 
 
-def _stock_report(folder: Path) -> Path:
+def _stock_report(folder: Path, *, stock_sync: str | None = None) -> Path:
     trace = _report(folder)
     for path in folder.glob("rank*.json"):
         cfg = json.loads(path.read_text())
@@ -1083,8 +1110,10 @@ def _stock_report(folder: Path) -> Path:
             nccl=[2, 32, 3],
             rs_pause_position="none",
             plan_entry_bytes=0,
-            launch_event="launchCompletionEvent",
+            launch_event=None if stock_sync == "fork-join" else "launchCompletionEvent",
         )
+        if stock_sync is not None:
+            cfg["stock_sync"] = stock_sync
         path.write_text(json.dumps(cfg))
     with sqlite3.connect(trace) as db:
         db.executescript("""
@@ -1096,18 +1125,57 @@ def _stock_report(folder: Path) -> Path:
     return trace
 
 
-def test_stock_analysis(tmp_path: Path) -> None:
-    result = _analyse(_stock_report(tmp_path))
+@pytest.mark.parametrize("stock_sync", [None, "launch-event", "fork-join"])
+def test_stock_analysis(tmp_path: Path, stock_sync: str | None) -> None:
+    result = _analyse(_stock_report(tmp_path, stock_sync=stock_sync))
     assert result.returncode == 0, result.stderr
     for name in ("samples", "kernels", "groups", "summary"):
         with (tmp_path / f"{name}.csv").open() as stream:
             rows = {r["mode"]: r for r in csv.DictReader(stream)}
         assert set(rows) == {"solo", "placeholder", "ag", "rs"}
         assert all(r["comm_variant"] == "stock-2.32.3" and r["rs_pause_position"] == "none" for r in rows.values())
+        assert {r["stock_sync"] for r in rows.values()} == {stock_sync or "launch-event"}
         assert "AllGather_STMC" in rows["ag"]["background_kernel"]
         assert "ReduceScatter_LDMC_sum_bf16" in rows["rs"]["background_kernel"]
         assert rows["ag"]["background_ctas"] == "2" and rows["rs"]["background_ctas"] == "4"
         assert rows["rs"]["background_cluster"] == "1"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"stock_sync": "fork-join", "launch_event": None},
+        {"stock_sync": "fork-join"},
+        {"stock_sync": "invalid"},
+        {"launch_event": None},
+    ],
+)
+def test_stock_reject_mixed_or_invalid_sync(tmp_path: Path, change: dict[str, str | None]) -> None:
+    trace = _stock_report(tmp_path)
+    path = tmp_path / "rank1.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | change))
+    result = _analyse(trace)
+    assert result.returncode != 0 and "stock NCCL synchronization" in result.stderr
+
+
+def test_stock_distinguishes_serial_and_late_communication(tmp_path: Path) -> None:
+    trace = _stock_report(tmp_path, stock_sync="fork-join")
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=2990000,end=2999000 WHERE demangledName=6")
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=4001000 WHERE demangledName=7")
+    result = _analyse(trace)
+    assert result.returncode != 0 and "Incomplete overlap" in result.stderr
+    assert "fork-join AG rank_replays=2 comm_finished_before_compute=2 compute_started_first=0" in result.stderr
+    assert "fork-join RS rank_replays=2 comm_finished_before_compute=0 compute_started_first=2" in result.stderr
+    with (tmp_path / "groups.csv").open() as stream:
+        rows = {r["mode"]: r for r in csv.DictReader(stream)}
+    assert rows["ag"]["valid"] == rows["rs"]["valid"] == "False"
+    assert float(rows["ag"]["compute_start_minus_comm_end_us"]) == 1
+    assert float(rows["ag"]["overlap_pct"]) == 0
+    assert float(rows["rs"]["compute_start_minus_comm_start_us"]) == -1
+    assert 0 < float(rows["rs"]["overlap_pct"]) < 100
+    with (tmp_path / "summary.csv").open() as stream:
+        assert all(not r["slowdown_pct"] for r in csv.DictReader(stream) if r["mode"] in ("ag", "rs"))
 
 
 @pytest.mark.parametrize(

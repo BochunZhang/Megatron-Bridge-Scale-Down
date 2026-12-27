@@ -39,6 +39,7 @@ from analyse_hbm_conflict import Sample, overlap_ns  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ce_trace import _ce_channels, _ce_payloads  # noqa: E402
+from stock_nccl import STOCK_SYNC_EVENTS  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
@@ -352,6 +353,8 @@ def _summarize(groups):
         }
         if "fake_rank" in first:
             row.update({field: first[field] for field in _FAKE_FIELDS})
+        if "stock_sync" in first:
+            row["stock_sync"] = first["stock_sync"]
         row.update(groups=len(records), valid_groups=sum(r["valid"] for r in records))
         valid = row["valid_groups"] == len(records)
         for field in first:
@@ -391,6 +394,18 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     if variants not in ({"real"}, {_STOCK}, {"v6-fake"}, {"v6-mixed"}):
         raise ValueError(f"Unknown or inconsistent communication variant: {variants}")
     comm_variant = variants.pop()
+    if comm_variant == _STOCK:
+        # The original stock reports only recorded launch_event. Require its
+        # exact value even when inferring the old synchronization mode.
+        stock_sync = next(iter(cfgs.values())).get("stock_sync", "launch-event")
+        for rank, cfg in cfgs.items():
+            if (
+                stock_sync not in STOCK_SYNC_EVENTS
+                or cfg.get("stock_sync", "launch-event") != stock_sync
+                or "launch_event" not in cfg
+                or cfg["launch_event"] != STOCK_SYNC_EVENTS[stock_sync]
+            ):
+                raise ValueError(f"Unknown or inconsistent stock NCCL synchronization on rank {rank}")
     if comm_variant in ("v6-fake", "v6-mixed"):
         _check_fake_ranks(cfgs, comm_variant)
     platforms = {cfg.get("platform", "gb200") for cfg in cfgs.values()}
@@ -403,7 +418,6 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             or compute_sync != "external_event"
             or rs_pause_position != "none"
             or cfg.get("nccl", [])[:3] != [2, 32, 3]
-            or cfg.get("launch_event") != "launchCompletionEvent"
             or cfg.get("plan_entry_bytes") != 0
             or cfg.get("ce_backend") is not None
             or cfg.get("ce_granularities_bytes")
@@ -505,6 +519,8 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
             )
             if comm_variant in ("v6-fake", "v6-mixed"):
                 label.update({field: cfg[field] for field in _FAKE_FIELDS})
+            if comm_variant == _STOCK:
+                label["stock_sync"] = stock_sync
             rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"], platform=platform)
             if writer is None:
                 writer = csv.DictWriter(f, fieldnames=[*label, *rows[0]])
@@ -576,6 +592,8 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
                     direction_active_pct=direction_active_pct,
                     background_start_ns=bg["start"] if bg else None,
                     background_end_ns=bg["end"] if bg else None,
+                    compute_start_minus_comm_start_us=(start_ns - bg["start"]) / 1000 if comm_ns else None,
+                    compute_start_minus_comm_end_us=(start_ns - bg["end"]) / 1000 if comm_ns else None,
                     comm_us=comm_ns / 1000 if comm_ns else None,
                     comm_bus_gbps=cfg["full_bytes"] * (cfg["world"] - 1) / cfg["world"] / comm_ns if comm_ns else None,
                     sample_count=len(rows),
@@ -587,6 +605,17 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     summary = _summarize(groups)
     _write(out / "summary.csv", summary)
     if any(row["groups"] != row["valid_groups"] for row in summary):
+        if comm_variant == _STOCK:
+            for mode in ("ag", "rs"):
+                runs = [r for (_, op, _), records in groups.items() if op == mode for r in records]
+                _LOG.warning(
+                    "%s %s rank_replays=%d comm_finished_before_compute=%d compute_started_first=%d",
+                    stock_sync,
+                    mode.upper(),
+                    len(runs),
+                    sum(r["compute_start_minus_comm_end_us"] >= 0 for r in runs),
+                    sum(r["compute_start_minus_comm_start_us"] < 0 for r in runs),
+                )
         raise ValueError(
             "Incomplete overlap or no directional NVLink traffic. Check groups.csv for late payload or early completion"
         )

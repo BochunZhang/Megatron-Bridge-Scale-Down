@@ -34,7 +34,7 @@ from ce_graph import _bind_ce, _capture_ce, _ce_ag, _init_ce, _serial_calls  # n
 from ce_multicast import _loaded_nccl  # noqa: E402
 from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan  # noqa: E402
 from sm_placeholder import SMPlaceholder  # noqa: E402
-from stock_nccl import _bind_stock, _capture_stock  # noqa: E402
+from stock_nccl import STOCK_SYNC_EVENTS, _bind_stock, _capture_stock  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
@@ -176,7 +176,7 @@ def _run(args, device, cleanup):
     os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ[lib_env]
     lib = _loaded_nccl()
     if args.stock_nccl:
-        _bind_stock(lib)
+        _bind_stock(lib, stock_sync=args.stock_sync)
         entry_bytes = 0
     else:
         entry_bytes = bind_multimem_plan(lib, launch_first=True)
@@ -236,7 +236,9 @@ def _run(args, device, cleanup):
         "plan_entry_bytes": entry_bytes,
     }
     if args.stock_nccl:
-        cfg.update(comm_variant="stock-2.32.3", launch_event="launchCompletionEvent")
+        cfg.update(
+            comm_variant="stock-2.32.3", stock_sync=args.stock_sync, launch_event=STOCK_SYNC_EVENTS[args.stock_sync]
+        )
     elif args.fake_comm:
         cfg.update(
             comm_variant="v6-fake" if fake_rank is None else "v6-mixed",
@@ -286,6 +288,7 @@ def _run(args, device, cleanup):
         if args.stock_nccl and mode in tasks:
             graph, keepalive = _capture_stock(
                 calls=steps,
+                stock_sync=args.stock_sync,
                 lib=lib,
                 comm=comm,
                 group=group,
@@ -374,6 +377,7 @@ def main() -> None:
     backend.add_argument("--ce-granularity-bytes")
     backend.add_argument("--fake-comm", action="store_true")
     backend.add_argument("--stock-nccl", action="store_true")
+    parser.add_argument("--stock-sync", choices=STOCK_SYNC_EVENTS, help="Stock NCCL graph synchronization (fork-join)")
     parser.add_argument("--fake-rank", help="all (default) or one global rank for --fake-comm")
     for name in ("size-mib", "kernels", "groups", "warmup", "metric"):
         parser.add_argument(f"--{name}", type=int, required=True)
@@ -386,6 +390,10 @@ def main() -> None:
         parser.error("--rs-pause-position none is required exclusively for --stock-nccl")
     if args.stock_nccl and (args.platform != "gb200" or args.ag_pause != "0" or args.rs_pause != "0"):
         parser.error("--stock-nccl requires GB200 and zero AG/RS pause")
+    if args.stock_nccl:
+        args.stock_sync = args.stock_sync or "fork-join"
+    elif args.stock_sync is not None:
+        parser.error("--stock-sync requires --stock-nccl")
     if args.fake_rank is None:
         args.fake_rank = "all"
     elif not args.fake_comm:

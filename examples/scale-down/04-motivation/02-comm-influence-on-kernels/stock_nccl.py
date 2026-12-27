@@ -5,6 +5,9 @@
 import ctypes as ct
 
 
+STOCK_SYNC_EVENTS = {"fork-join": None, "launch-event": "launchCompletionEvent"}
+
+
 class _CollConfig(ct.Structure):
     # ncclCollConfig_v23200 from v2.32.3-1/src/nccl.h.in, in public ABI order.
     _fields_ = [
@@ -24,16 +27,17 @@ class _CollConfig(ct.Structure):
     ]
 
 
-def _bind_stock(lib: ct.CDLL) -> None:
+def _bind_stock(lib: ct.CDLL, *, stock_sync: str) -> None:
     from ce_multicast import _check_nccl
 
     version = ct.c_int()
     _check_nccl(lib, lib.ncclGetVersion(ct.byref(version)), "ncclGetVersion")
     if version.value != 23203 or hasattr(lib, "ncclMultimemPlanRecordFirst"):
         raise RuntimeError("Expected stock NCCL 2.32.3")
-    driver = ct.c_int()
-    if ct.CDLL("libcuda.so.1").cuDriverGetVersion(ct.byref(driver)) or driver.value < 12090:
-        raise RuntimeError("Stock NCCL launch events in CUDA Graphs require CUDA driver API >= 12.9")
+    if STOCK_SYNC_EVENTS[stock_sync] is not None:
+        driver = ct.c_int()
+        if ct.CDLL("libcuda.so.1").cuDriverGetVersion(ct.byref(driver)) or driver.value < 12090:
+            raise RuntimeError("Stock NCCL launch events in CUDA Graphs require CUDA driver API >= 12.9")
     ptr = ct.c_void_p
     buffers = [ptr, ptr, ct.c_size_t, ct.c_int]
     launch = [ptr, ptr, ct.POINTER(_CollConfig)]
@@ -41,15 +45,15 @@ def _bind_stock(lib: ct.CDLL) -> None:
     lib.ncclReduceScatterConfig.argtypes = [*buffers, ct.c_int, *launch]
 
 
-def _capture_stock(*, calls, lib, comm, group, task, ctas, compute, background):
+def _capture_stock(*, calls, lib, comm, group, task, ctas, compute, background, stock_sync):
     import torch
     from ce_multicast import _check_nccl
 
     # Reuse layout checks and record_stream, without submitting a persistent Plan.
     desc = task.descriptor(group, background)
     rs = task.op is not None
-    started = background.record_event()
-    if not started.cuda_event:
+    started = background.record_event() if STOCK_SYNC_EVENTS[stock_sync] is not None else None
+    if started is not None and not started.cuda_event:
         raise RuntimeError("Missing NCCL launch-completion event handle")
     unset = -(2**31)
     config = _CollConfig(
@@ -63,7 +67,7 @@ def _capture_stock(*, calls, lib, comm, group, task, ctas, compute, background):
         algSelection=b"SYMK_LDMC" if rs else b"SYMK_STMC",
         forceAlgSelection=1,
         CTAPolicy=unset,
-        launchCompletionEvent=started.cuda_event,
+        launchCompletionEvent=started.cuda_event if started is not None else None,
     )
     name = "ncclReduceScatterConfig" if rs else "ncclAllGatherConfig"
     submit = getattr(lib, name)
@@ -74,8 +78,11 @@ def _capture_stock(*, calls, lib, comm, group, task, ctas, compute, background):
     with torch.cuda.graph(graph, stream=compute):
         background.wait_stream(compute)
         _check_nccl(lib, submit(*args, comm, background.cuda_stream, ct.byref(config)), name)
-        # Wait for launch here, and for completion only after all the compute calls.
-        compute.wait_event(started)
+        # These workloads have disjoint buffers. In fork-join the two branches
+        # are independent until the join. CUDA may defer a launch-event waiter
+        # until the collective finishes, so keep that edge only for the control.
+        if started is not None:
+            compute.wait_event(started)
         for call in calls:
             call()
         compute.wait_stream(background)
