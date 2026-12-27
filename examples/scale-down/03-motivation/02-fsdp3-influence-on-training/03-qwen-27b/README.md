@@ -19,7 +19,7 @@ H800 使用 `--arch sm_90` 和 `build-sm_90/lib/libnccl.so.2`。显式指定的 
 
 ```bash
 bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 16 --nnode 4 --dry-run
-bash run_gb200_03_fsdp_rs_slow_down_benefit.sh --gpu 32 --nnode 8 --pause 0,2048,3584
+bash run_gb200_03_fsdp_rs_slow_down_benefit.sh --gpu 32 --nnode 8
 bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
 ```
 
@@ -33,7 +33,9 @@ bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
 | 04、05 | AG-only 只累加本地梯度分片，禁止用于收敛或精度评估 | C/C |
 | 06 | 混合批次用单 CTA，AG/RS 分别 8/8、6/10、4/12（共 16 warp，512 线程），各跑无 pause 和 AG pause | 1/1 |
 
-GB200 4/8/16/32/64 卡在 02、04 依次扫描 6/4/2/1、4/2/1、2/1、1、1。H800 4/8 卡扫描 4/2/1、2/1。01 默认每组首值。6+6 需要设备允许 12 CTA 非便携 cluster，启动时检查上限和驻留能力，失败时不降级。00 默认 1 CTA。03、05、06 固定 1 CTA。05 在 16/32/64 卡以 3072/7168/16384 SM cycles 为中心，03 取一半。各组均包含 0 对照。自定义 --pause 替换整组。01、06 可指定单个正值。默认值供探索，未做硬件校准。
+GB200 4/8/16/32/64 卡在 02、04 依次扫描 6/4/2/1、4/2/1、2/1、1、1。H800 4/8 卡扫描 4/2/1、2/1。01 默认每组首值。6+6 需要设备允许 12 CTA 非便携 cluster，启动时检查上限和驻留能力，失败时不降级。00 默认 1 CTA。03、05、06 固定 1 CTA。
+
+本目录的 03 组在 GB200 32 卡上默认依次扫描 RS pause `0,5120,6144,8192,10240,12288`（SM cycles），AG pause 固定为 0。其他规模的 03 组仍取同规模 05 组默认周期的一半。05 在 16/32/64 卡以 3072/7168/16384 SM cycles 为中心。默认扫描包含 0 对照，显式 `--pause` 替换整组。01、06 可指定单个正值。默认值供探索，未做硬件校准。
 
 默认根目录为 `results/scale-down/03-motivation/02-fsdp3-influence-on-training/03-qwen-27b`。`--results-root DIR` 只替换根目录，下面仍按 `gb200` 或 `h800` 和实验名分组。以 GB200 的 00 组为例，原始结果和 node0 精简副本使用相同的运行名和 case 名。
 

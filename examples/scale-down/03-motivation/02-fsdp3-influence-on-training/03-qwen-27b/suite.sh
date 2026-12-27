@@ -114,6 +114,8 @@ if [[ $experiment =~ ^0[356]$ ]]; then
     if [[ -n $pause ]]; then
         IFS=, read -ra periods <<< "$pause"
         period=${periods[0]}
+    elif [[ $experiment == 03 && $result_suite == 03-qwen-27b && $device/$gpu == GB200/32 ]]; then
+        periods=(0 5120 6144 8192 10240 12288)
     elif [[ $experiment == 03 ]]; then
         for i in "${!periods[@]}"; do periods[i]=$((periods[i] / 2)); done
     fi

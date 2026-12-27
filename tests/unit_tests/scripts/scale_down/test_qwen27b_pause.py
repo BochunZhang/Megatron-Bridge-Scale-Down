@@ -328,6 +328,28 @@ def test_suite_result_layout(tmp_path: Path, platform: str, widths: list[int]) -
         assert list((raw / case).rglob(report.name))
 
 
+@pytest.mark.parametrize(
+    "suite,args,periods",
+    [
+        ("03-qwen-27b", [], [0, 5120, 6144, 8192, 10240, 12288]),
+        ("03-qwen-27b", ["--pause", "4096,14336"], [4096, 14336]),
+        ("05-qwen-27b-end-to-end", [], [0, 2048, 3072, 3584, 4096, 5120]),
+    ],
+)
+def test_suite_gb200_dp32_rs_pause(tmp_path: Path, suite: str, args: list[str], periods: list[int]) -> None:
+    """Check the DP32 RS sweep and explicit overrides in the generated worker commands."""
+    entry = f"../{suite}/run_gb200_03_fsdp_rs_slow_down_benefit.sh"
+    output = _run(tmp_path, 32, "--dry-run", *args, entry=entry)
+    workers = [line.split() for line in output.splitlines() if line.startswith("command:")]
+    assert len(workers) == len(periods)
+    for worker, rs in zip(workers, periods):
+        assert {
+            "NCCL_SYM_CTAS=1",
+            "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
+            f"NCCL_SYM_RS_LDMC_PAUSE_CYCLES={rs}",
+        } <= set(worker)
+
+
 def test_suite_detects_old_nccl_before_launch(tmp_path: Path) -> None:
     """Check mixed 6+6 CTA capability independently of the idle kernel."""
     entry = next((CASES.parent / "03-qwen-27b").glob("run_gb200_01_*.sh"))
