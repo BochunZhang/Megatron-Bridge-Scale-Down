@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay a compute group with real (02) or synthetic (05) persistent collectives."""
+"""Replay a compute group with persistent or stock (02) or synthetic (05) collectives."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from ce_graph import _bind_ce, _capture_ce, _ce_ag, _init_ce, _serial_calls  # n
 from ce_multicast import _loaded_nccl  # noqa: E402
 from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan  # noqa: E402
 from sm_placeholder import SMPlaceholder  # noqa: E402
+from stock_nccl import _bind_stock, _capture_stock  # noqa: E402
 
 
 _LOG = logging.getLogger(__name__)
@@ -102,10 +103,12 @@ def _check_collective(task, group):
 
 def _capture(*, calls, mode, pause, ctas, placeholder, lib, entry_bytes, group, comm, tasks, compute, background):
     graph = torch.cuda.CUDAGraph()
-    host = torch.empty(entry_bytes, dtype=torch.uint8, pin_memory=True)
-    plan = torch.empty_like(host, device=compute.device)
-    started = background.record_event()
-    options = MultimemOptions(ag_cycles=pause if mode == "ag" else 0, rs_cycles=pause if mode == "rs" else 0)
+    plan = None
+    if mode in tasks:
+        host = torch.empty(entry_bytes, dtype=torch.uint8, pin_memory=True)
+        plan = torch.empty_like(host, device=compute.device)
+        started = background.record_event()
+        options = MultimemOptions(ag_cycles=pause if mode == "ag" else 0, rs_cycles=pause if mode == "rs" else 0)
     with torch.cuda.graph(graph, stream=compute):
         if mode == "placeholder":
             placeholder.start()
@@ -169,9 +172,14 @@ def _run(args, device, cleanup):
     props = torch.cuda.get_device_properties(device)
     rmsnorm_margin = _validate_platform(args, props, dist.get_world_size())
     uuid = str(props.uuid).removeprefix("GPU-")
-    os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ["FSDP3_PERSISTENT_NCCL_LIB"]
+    lib_env = "NCCL_STOCK_LIB" if args.stock_nccl else "FSDP3_PERSISTENT_NCCL_LIB"
+    os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ[lib_env]
     lib = _loaded_nccl()
-    entry_bytes = bind_multimem_plan(lib, launch_first=True)
+    if args.stock_nccl:
+        _bind_stock(lib)
+        entry_bytes = 0
+    else:
+        entry_bytes = bind_multimem_plan(lib, launch_first=True)
     check_collective: Callable[[MultimemTask, dist.ProcessGroup], None]
     if args.fake_comm:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "05-fake-comm-influence-on-kernels"))
@@ -184,14 +192,15 @@ def _run(args, device, cleanup):
         is_fake = fake_rank is None or rank == fake_rank
         check_collective = partial(check_fake_collective, fake_rank=fake_rank)
     else:
-        _bind_ce(lib)
+        if not args.stock_nccl:
+            _bind_ce(lib)
         check_collective = _check_collective
     ctas = {"solo": 0, "placeholder": 1, "ag": args.ag_cta, "rs": args.rs_cta}
     reserve_gemm_sm = args.variant in ("gemm_with_margin", "gemm_more_wave_with_margin")
     cases = [("solo", 0), ("placeholder", 0)]
     for mode, values in (("ag", args.ag_pause), ("rs", args.rs_pause)):
         cases.extend((mode, int(cycles)) for cycles in values.split(","))
-    granularities = [] if args.fake_comm else [int(value) for value in args.ce_granularity_bytes.split(",")]
+    granularities = [int(value) for value in args.ce_granularity_bytes.split(",")] if args.ce_granularity_bytes else []
     shard_bytes = (args.size_mib << 20) // dist.get_world_size()
     if len(set(granularities)) != len(granularities) or not all(0 <= n <= shard_bytes for n in granularities):
         raise ValueError(f"Invalid or duplicate CE chunk sizes for {shard_bytes} bytes: {granularities}")
@@ -214,8 +223,8 @@ def _run(args, device, cleanup):
         "gemm_sm_target": props.multi_processor_count - 1 if reserve_gemm_sm else None,
         "ag_ctas": args.ag_cta,
         "rs_ctas": args.rs_cta,
-        "ce_mc_self_import": int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
-        "ce_backend": None if args.fake_comm else "direct",
+        "ce_mc_self_import": None if args.stock_nccl else int(os.environ["NCCL_CE_MC_SELF_IMPORT"]),
+        "ce_backend": "direct" if granularities else None,
         "ce_granularities_bytes": granularities,
         "rmsnorm_fwd_margin": rmsnorm_margin,
         "rmsnorm_bwd_margin": int(os.environ["NVTE_BWD_LAYERNORM_SM_MARGIN"]),
@@ -226,7 +235,9 @@ def _run(args, device, cleanup):
         "cuda": torch.version.cuda,
         "plan_entry_bytes": entry_bytes,
     }
-    if args.fake_comm:
+    if args.stock_nccl:
+        cfg.update(comm_variant="stock-2.32.3", launch_event="launchCompletionEvent")
+    elif args.fake_comm:
         cfg.update(
             comm_variant="v6-fake" if fake_rank is None else "v6-mixed",
             fake_rank="all" if fake_rank is None else fake_rank,
@@ -268,12 +279,23 @@ def _run(args, device, cleanup):
     graphs = {}
     # Reset graphs before releasing the captured plan pointers, then unregister the pool.
     cleanup.callback(graphs.clear)
-    edges = None if args.fake_comm else _init_ce(lib, comm, tasks["ag"], background)
+    edges = _init_ce(lib, comm, tasks["ag"], background) if granularities else None
     for mode, value in cases:
         # Give every graph its own events. Only the compute branch waits on them.
         steps = _serial_calls(calls, compute)
-        if mode == "ce_ag":
-            graph, plan = _capture_ce(
+        if args.stock_nccl and mode in tasks:
+            graph, keepalive = _capture_stock(
+                calls=steps,
+                lib=lib,
+                comm=comm,
+                group=group,
+                task=tasks[mode],
+                ctas=ctas[mode],
+                compute=compute,
+                background=background,
+            )
+        elif mode == "ce_ag":
+            graph, keepalive = _capture_ce(
                 calls=steps,
                 lib=lib,
                 comm=comm,
@@ -284,7 +306,7 @@ def _run(args, device, cleanup):
                 granularity=value,
             )
         else:
-            graph, plan = _capture(
+            graph, keepalive = _capture(
                 calls=steps,
                 mode=mode,
                 pause=value,
@@ -298,13 +320,13 @@ def _run(args, device, cleanup):
                 compute=compute,
                 background=background,
             )
-        # Keep the plan descriptor and external events alive through graph.reset().
-        graphs[mode, value] = (graph, plan, steps)
+        # Keep the Plan descriptor or stock launch event and serial events through graph.reset().
+        graphs[mode, value] = (graph, keepalive, steps)
         cleanup.callback(graph.reset)
         task = tasks.get("ag" if mode == "ce_ag" else mode)
         if task is not None:
             if args.fake_comm:
-                check_plan(bytes(plan.tolist()), mode=mode, cycles=value, is_fake=is_fake)
+                check_plan(bytes(keepalive.tolist()), mode=mode, cycles=value, is_fake=is_fake)
             task.recv.fill_(-1)
         for output, _ in checks:
             output.fill_(float("nan"))
@@ -351,14 +373,19 @@ def main() -> None:
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--ce-granularity-bytes")
     backend.add_argument("--fake-comm", action="store_true")
+    backend.add_argument("--stock-nccl", action="store_true")
     parser.add_argument("--fake-rank", help="all (default) or one global rank for --fake-comm")
     for name in ("size-mib", "kernels", "groups", "warmup", "metric"):
         parser.add_argument(f"--{name}", type=int, required=True)
     for name in ("ag-cta", "rs-cta"):
         parser.add_argument(f"--{name}", type=int, choices=(1, 2, 4, 6, 8), default=1)
-    parser.add_argument("--rs-pause-position", choices=("before-stg", "after-stg"), required=True)
+    parser.add_argument("--rs-pause-position", choices=("before-stg", "after-stg", "none"), required=True)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.stock_nccl != (args.rs_pause_position == "none"):
+        parser.error("--rs-pause-position none is required exclusively for --stock-nccl")
+    if args.stock_nccl and (args.platform != "gb200" or args.ag_pause != "0" or args.rs_pause != "0"):
+        parser.error("--stock-nccl requires GB200 and zero AG/RS pause")
     if args.fake_rank is None:
         args.fake_rank = "all"
     elif not args.fake_comm:

@@ -4,6 +4,7 @@
 """Host-only tests of the GB200 motivation launchers and SQLite processing."""
 
 import csv
+import ctypes
 import importlib.util
 import json
 import os
@@ -56,12 +57,17 @@ def test_schedule(variant):
     assert "--rs-pause-position after-stg" in result.stdout
     assert "NCCL=v5-after-stg" in result.stdout
     assert "1800 MHz" in result.stdout
-    assert "groups=5 kernels=10 full=8192" in result.stdout
+    assert "groups=2 kernels=10 full=8192" in result.stdout
+    assert "--groups 2 --kernels 10" in result.stdout
+    assert "--warmup 2" in result.stdout
     assert "Serial compute: 9 external event boundaries per graph" in result.stdout
     assert "GEMM margin=" + ("1 " if variant.endswith("margin") else "unset ") in result.stdout
     assert "--nnodes=2 --nproc_per_node=4" in result.stdout
     assert "--cuda-graph-trace=node" in result.stdout
-    assert "gb200-hbm-nvlink.config" in result.stdout
+    assert "--gpu-metrics-devices=" in result.stdout
+    assert "--gpu-metrics-set=file:" in result.stdout and "gb200-hbm-nvlink.config" in result.stdout
+    assert "--gpu-metrics-frequency=100000" in result.stdout
+    assert "--export=none --stats=false" in result.stdout
     assert f"--variant {variant} " in result.stdout
     assert f"comm_influence_on_{variant}/" in result.stdout
 
@@ -78,6 +84,56 @@ def test_asymmetric_ctas(variant):
     elif variant == "rmsnorm":
         assert "Q RMSNorm 98304x256, target=148 SM" in result.stdout
     assert "GEMM margin=" + ("1 " if variant.endswith("margin") else "unset ") in result.stdout
+
+
+def test_replay_override_keeps_metrics_and_report_only() -> None:
+    result = _launch("gemm", "--gpu", "4", "--groups", "5", "--metric", "50000")
+    assert result.returncode == 0, result.stderr
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert cmd[cmd.index("--groups") + 1] == "5"
+    assert cmd[cmd.index("--metric") + 1] == "50000"
+    assert "--gpu-metrics-frequency=50000" in cmd
+    assert "--export=none" in cmd and "--stats=false" in cmd
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_stock_schedule(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NCCL_STOCK_LIB", raising=False)
+    result = _launch(variant, "--stock-nccl", "--gpu", "32", "--nnode", "8", "--cta", "4")
+    assert result.returncode == 0, result.stderr
+    assert "/nccl/nccl-2.32.3/build/lib/libnccl.so.2 NCCL_SYM_CTAS=4" in result.stdout
+    assert "solo -> placeholder -> AllGather_STMC -> ReduceScatter_LDMC" in result.stdout
+    assert "RMSNorm margin=4 groups=2 kernels=10" in result.stdout
+    cmd = shlex.split(result.stdout.splitlines()[-1])
+    assert "--stock-nccl" in cmd and "--ce-granularity-bytes" not in cmd
+    assert "--gpu-metrics-frequency=100000" in cmd and "--cuda-graph-trace=node" in cmd
+    assert "--export=none" in cmd and "--stats=false" in cmd
+    assert "stock-2.32.3-node0" in result.stdout
+    for flag in ("--ag-pause", "--rs-pause"):
+        assert cmd[cmd.index(flag) + 1] == "0"
+    assert cmd[cmd.index("--rs-pause-position") + 1] == "none"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ("--ce-granularity", "0"),
+        ("--rs-pause-position", "after-stg"),
+        ("--pause", "0,512"),
+        ("--ag-pause", "32"),
+        ("--rs-pause", "32"),
+        ("--rs-cta", "2"),
+    ],
+)
+def test_stock_invalid_options(bad: tuple[str, ...]) -> None:
+    assert _launch("gemm", "--gpu", "32", *bad, "--stock-nccl").returncode == 2
+
+
+def test_stock_per_call_ctas() -> None:
+    result = _launch("rmsnorm", "--gpu", "8", "--ag-cta", "2", "--rs-cta", "4", "--pause", "0", "--stock-nccl")
+    assert result.returncode == 0, result.stderr
+    assert "NCCL_SYM_CTAS=per-call" in result.stdout and "RMSNorm margin=4" in result.stdout
+    assert "--ag-cta 2 --rs-cta 4" in result.stdout
 
 
 def test_shared_cta_and_override():
@@ -205,11 +261,15 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         "stdbuf": "exec sleep 10",
         "nsys": """
             if [[ $1 == --version ]]; then echo fixture-nsys; exit; fi
-            if [[ $1 == profile && " $* " == *" --export=none --stats=false "* ]]; then
+            if [[ $1 == profile && -z $FAIL_PROFILE && " $* " == *" --export=none --stats=false "* ]]; then
                 if [[ $NNODES != 1 ]]; then
                     (while [[ $1 != uv ]]; do shift || exit 38; done; "$@") || exit $?
                 fi
-                if [[ $* == *benchmark.py* ]]; then
+                if [[ " $* " == *" --stock-nccl "* ]]; then
+                    [[ $LD_PRELOAD == "$NCCL_STOCK_LIB:other.so" && -z $FSDP3_PERSISTENT_NCCL_LIB ]] || exit 40
+                    [[ -z $NCCL_SYM_KERNEL && -z $NCCL_CE_MC_SELF_IMPORT && $NCCL_SYM_CTAS == 1 ]] || exit 41
+                    [[ $NCCL_LAUNCH_ORDER_IMPLICIT == 0 && -z $NCCL_CTA_POLICY && -z $NCCL_ALGO ]] || exit 42
+                elif [[ $* == *benchmark.py* ]]; then
                     [[ $NCCL_CE_MC_SELF_IMPORT == 1 && $NCCL_ENQUEUE_REARCH_ENABLE == 0 && -z $NCCL_CTA_POLICY ]] || exit 33
                     if [[ " $* " == *" --fake-comm "* ]]; then
                         [[ $NCCL_MULTIMEM_FAKE_COMM == 1 && ${LD_PRELOAD%%:*} == "$FSDP3_PERSISTENT_NCCL_LIB" ]] || exit 34
@@ -358,7 +418,7 @@ def test_submodule_fallback_and_failed_worker_log(tmp_path):
     (tmp_path / "megatron-lm/megatron/core/full_cuda_graph.py").unlink()
     deployed = tmp_path / "bridge/3rdparty/Megatron-LM"
     _mcore_fixture(deployed)
-    result = _startup(tmp_path)
+    result = _startup(tmp_path, FAIL_PROFILE="1")
     assert result.returncode == 31, result.stdout + result.stderr
     logs = list((tmp_path / "results").rglob("benchmark.log"))
     assert len(logs) == 1 and "dp4-ag1-rs1-20261226-120000/node0" in str(logs[0])
@@ -369,14 +429,41 @@ def test_submodule_fallback_and_failed_worker_log(tmp_path):
     assert log.count("reset-clocks") == 1
 
 
-def test_report_only_skips_remote_sqlite(tmp_path):
+@pytest.mark.parametrize("args", [(), ("--report-only",), ("--nsys-report-only",)])
+def test_report_only_skips_remote_sqlite(tmp_path: Path, args: tuple[str, ...]) -> None:
     _mcore_fixture(tmp_path / "megatron-lm")
-    result = _startup(tmp_path, "--report-only", NCCL_CE_MC_SELF_IMPORT="0", NCCL_CTA_POLICY="EFFICIENCY")
+    result = _startup(tmp_path, *args, NCCL_CE_MC_SELF_IMPORT="0", NCCL_CTA_POLICY="EFFICIENCY")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "for local analysis" in result.stdout
     assert len(list((tmp_path / "results").rglob("*.nsys-rep"))) == 1
     assert not list((tmp_path / "results").rglob("*.sqlite"))
     assert "rank 0 self-imported FABRIC handle" in result.stdout
+
+
+@pytest.mark.parametrize("stock", [True, False])
+def test_stock_library_and_preload(tmp_path: Path, stock: bool) -> None:
+    _mcore_fixture(tmp_path / "megatron-lm")
+    library = tmp_path / "sdk/libnccl.so.2"
+    library.parent.mkdir()
+    library.write_text("NCCL version 2.32.3+cuda13.0" if stock else "NCCL version 2.32.3-cta-pause+cuda13.0")
+    result = _startup(
+        tmp_path,
+        "--stock-nccl",
+        SKIP_IMPORT="1",
+        NCCL_STOCK_LIB=str(library),
+        LD_PRELOAD="/pause/libnccl.so.2:other.so",
+        NCCL_SYM_KERNEL="other",
+        NCCL_ALGO="Ring",
+        NCCL_CTA_POLICY="ZERO",
+    )
+    if not stock:
+        assert result.returncode == 2 and "Expected stock NCCL 2.32.3" in result.stdout
+        assert "lock-clocks" not in result.stdout
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    node = next((tmp_path / "results").rglob("node0"))
+    assert len(list(node.glob("*stock-2.32.3*.nsys-rep"))) == 1 and not list(node.glob("*.sqlite"))
+    assert f"NCCL_STOCK_LIB={library} comm_variant=stock-2.32.3" in (node / "command.txt").read_text()
 
 
 def test_wrong_rs_pause_build_fails_before_lock(tmp_path):
@@ -521,6 +608,51 @@ def test_single_kernel_needs_no_boundary(benchmark):
     calls = [Mock()]
     assert benchmark._serial_calls(calls, Mock()) == calls
     benchmark.torch.cuda.Event.assert_not_called()
+
+
+@pytest.mark.parametrize("rs", [False, True])
+def test_stock_launch_and_join(benchmark, rs: bool) -> None:
+    compute, background, task, lib = (Mock() for _ in range(4))
+    task.op = "sum" if rs else None
+    task.descriptor.return_value = SimpleNamespace(send=10, recv=20, count=64, dtype=9, op=0)
+    background.cuda_stream = 123
+    started = background.record_event.return_value
+    started.cuda_event = 456
+    events = []
+    background.wait_stream.side_effect = lambda stream: events.append(("fork", stream))
+    compute.wait_event.side_effect = lambda event: events.append(("launch", event))
+    compute.wait_stream.side_effect = lambda stream: events.append(("join", stream))
+
+    def submit(*args):
+        events.append("rs" if rs else "ag")
+        assert args[:-1] == (10, 20, 64, 9, *((0,) if rs else ()), 42, 123)
+        config = args[-1]._obj
+        assert config.size == ctypes.sizeof(config) == 72
+        assert config.magic == 0xCAFEBEEF and config.version == 23203
+        assert config.launchCompletionEvent == 456
+        assert config.minCTAs == config.maxCTAs == 2
+        assert config.forceAlgSelection == 1 and config.algSelection == (b"SYMK_LDMC" if rs else b"SYMK_STMC")
+        return 0
+
+    fn = lib.ncclReduceScatterConfig if rs else lib.ncclAllGatherConfig
+    fn.side_effect = submit
+    kwargs = dict(
+        calls=[lambda: events.append("compute")],
+        lib=lib,
+        comm=42,
+        group=Mock(),
+        task=task,
+        ctas=2,
+        compute=compute,
+        background=background,
+    )
+    _, retained = benchmark._capture_stock(**kwargs)
+    assert retained is started
+    assert events == [("fork", compute), "rs" if rs else "ag", ("launch", started), "compute", ("join", background)]
+    fn.side_effect = None
+    fn.return_value = 5
+    with pytest.raises(RuntimeError, match="NCCL result 5"):
+        benchmark._capture_stock(**kwargs)
 
 
 def test_v4_ce_capture(monkeypatch, benchmark):
@@ -941,6 +1073,61 @@ def test_serial_timing_separates_event_gaps(tmp_path):
     assert float(rs["us"]) == 110
 
 
+def _stock_report(folder: Path) -> Path:
+    trace = _report(folder)
+    for path in folder.glob("rank*.json"):
+        cfg = json.loads(path.read_text())
+        cfg.update(
+            cases=[["solo", 0], ["placeholder", 0], ["ag", 0], ["rs", 0]],
+            comm_variant="stock-2.32.3",
+            nccl=[2, 32, 3],
+            rs_pause_position="none",
+            plan_entry_bytes=0,
+            launch_event="launchCompletionEvent",
+        )
+        path.write_text(json.dumps(cfg))
+    with sqlite3.connect(trace) as db:
+        db.executescript("""
+            UPDATE NVTX_EVENTS SET text=replace(replace(text,'ag/1024','ag/0'),'rs/2048','rs/0');
+            INSERT INTO StringIds VALUES (6,'ncclSymkDevKernel_AllGather_STMC(ncclSymkDevWorkArgs4K)'),
+                (7,'ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16(ncclSymkDevWorkArgs4K)');
+            UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=correlationId+3,clusterX=1 WHERE demangledName=4;
+        """)
+    return trace
+
+
+def test_stock_analysis(tmp_path: Path) -> None:
+    result = _analyse(_stock_report(tmp_path))
+    assert result.returncode == 0, result.stderr
+    for name in ("samples", "kernels", "groups", "summary"):
+        with (tmp_path / f"{name}.csv").open() as stream:
+            rows = {r["mode"]: r for r in csv.DictReader(stream)}
+        assert set(rows) == {"solo", "placeholder", "ag", "rs"}
+        assert all(r["comm_variant"] == "stock-2.32.3" and r["rs_pause_position"] == "none" for r in rows.values())
+        assert "AllGather_STMC" in rows["ag"]["background_kernel"]
+        assert "ReduceScatter_LDMC_sum_bf16" in rows["rs"]["background_kernel"]
+        assert rows["ag"]["background_ctas"] == "2" and rows["rs"]["background_ctas"] == "4"
+        assert rows["rs"]["background_cluster"] == "1"
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=4 WHERE demangledName=6", "Expected stock"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=6 WHERE demangledName=7", "Expected stock"),
+        ("UPDATE StringIds SET value='ncclSymkDevKernel_ReduceScatter_LDMC_sum_f32' WHERE id=7", "Expected stock"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=1 WHERE demangledName=7", "Unexpected CTA geometry"),
+        ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start+1000 WHERE demangledName=6", "Incomplete overlap"),
+    ],
+)
+def test_stock_reject_wrong_launch(tmp_path: Path, change: str, error: str) -> None:
+    trace = _stock_report(tmp_path)
+    with sqlite3.connect(trace) as db:
+        db.execute(change)
+    result = _analyse(trace)
+    assert result.returncode != 0 and error in result.stderr
+
+
 def test_reject_mixed_compute_sync(tmp_path):
     trace = _report(tmp_path)
     path = tmp_path / "rank0.json"
@@ -1125,7 +1312,7 @@ def test_fake_pause_sweep(variant, monkeypatch):
         assert cmd[cmd.index(flag) + 1] == baseline[baseline.index(flag) + 1]
 
 
-@pytest.mark.parametrize("bad", [("--ce-granularity", "0"), ("--rs-pause-position", "before-stg")])
+@pytest.mark.parametrize("bad", [("--ce-granularity", "0"), ("--rs-pause-position", "before-stg"), ("--stock-nccl",)])
 def test_fake_rejects_real_only_options(bad):
     args = ["bash", FAKE / "suite.sh", "gemm", "--gpu", "4", "--dry-run", *bad]
     assert subprocess.run(args, capture_output=True).returncode == 2

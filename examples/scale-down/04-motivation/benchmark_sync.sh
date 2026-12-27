@@ -58,7 +58,9 @@ prepare_launch_sync() {
     # V4/V5 describe the pause site. Old binaries have the same version
     # string, so record launch support separately and compare across nodes.
     local launch=legacy key
-    if [[ -f $FSDP3_PERSISTENT_NCCL_LIB ]] && LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$FSDP3_PERSISTENT_NCCL_LIB"; then
+    if [[ ${comm:-} == stock ]]; then
+        launch=none
+    elif [[ -f $FSDP3_PERSISTENT_NCCL_LIB ]] && LC_ALL=C grep -aqF NCCL_MULTIMEM_PDL "$FSDP3_PERSISTENT_NCCL_LIB"; then
         launch=aligned
     fi
     persistent_launch_info="persistent_launch=$launch"

@@ -47,6 +47,11 @@ _TABLES = (
     "^CUPTI_ACTIVITY_KIND_MEMCPY$,^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
 )
 _COMM = "ncclSymkDevKernel_Persistent_Multimem_Plan"
+_STOCK = "stock-2.32.3"
+_STOCK_KERNELS = {
+    "ag": "ncclSymkDevKernel_AllGather_STMC",
+    "rs": "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16",
+}
 _FAKE_FIELDS = ("fake_rank", "rank_is_fake", "rs_pause_site", "plan_specialized")
 _RMSNORM_SHAPES = {"rmsnorm": (98304, 256, 0), "rmsnorm_hidden": (4096, 5120, 0)}
 _H800_SHAPES = {
@@ -111,6 +116,8 @@ def _replays(db, cfgs, channels):
 
 def _rs_pause_position(cfgs):
     positions = {cfg.get("rs_pause_position", "unknown") for cfg in cfgs.values()}
+    if positions == {"none"} and all(cfg.get("comm_variant") == _STOCK for cfg in cfgs.values()):
+        return "none"
     if len(positions) != 1 or not positions <= {"before-stg", "after-stg", "unknown"}:
         raise ValueError(f"Unknown or inconsistent RS pause position: {positions}")
     return positions.pop()
@@ -145,11 +152,15 @@ def _check_fake_ranks(cfgs: dict[int, dict[str, Any]], variant: str) -> None:
 
 
 def _split_nodes(nodes, mode, cfg):
-    comm = [n for n in nodes if _COMM in n["name"]]
+    stock = cfg.get("comm_variant") == _STOCK
+    marker = "nccl" if stock else _COMM
+    comm = [n for n in nodes if marker in n["name"]]
     idle = [n for n in nodes if "fsdpPlaceholder" in n["name"]]
     if len(comm) != int(mode in {"ag", "rs"}) or len(idle) != int(mode == "placeholder"):
         raise ValueError(f"Unexpected background kernels for {mode}")
     bg = (comm or idle or [None])[0]
+    if comm and stock and not re.search(rf"\b{_STOCK_KERNELS[mode]}\b", bg["name"]):
+        raise ValueError(f"Expected stock {_STOCK_KERNELS[mode]}, observed {bg['name']}")
     if comm and cfg.get("comm_variant") in ("v6-fake", "v6-mixed"):
         if cfg["plan_specialized"]:
             suffix = "_Fake_BF16" if cfg["rank_is_fake"] else "_Real_BF16"
@@ -163,7 +174,8 @@ def _split_nodes(nodes, mode, cfg):
         bg["grid"] != width
         or bg["threads"] != 512
         or (idle and bg["smem"] != 131072)
-        or (comm and bg["cluster"] != width)
+        # Stock uses NCCL's native CGA policy. Only a persistent Plan requires one cluster.
+        or (comm and not stock and bg["cluster"] != width)
     ):
         raise ValueError(f"Unexpected CTA geometry for {mode}, expected {width} CTAs, observed {dict(bg)}")
     ops = [n for n in nodes if n is not bg and not (idle and "FillFunctor<int>" in n["name"])]
@@ -321,6 +333,8 @@ def _summarize(groups):
                 "ag_ctas",
                 "rs_ctas",
                 "background_ctas",
+                "background_kernel",
+                "background_cluster",
                 "ce_channel",
                 "ce_payload_bytes",
                 "ce_granularity_bytes",
@@ -374,16 +388,28 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     compute_sync = sync_modes.pop()
     rs_pause_position = _rs_pause_position(cfgs)
     variants = {cfg.get("comm_variant", "real") for cfg in cfgs.values()}
-    if variants not in ({"real"}, {"v6-fake"}, {"v6-mixed"}):
+    if variants not in ({"real"}, {_STOCK}, {"v6-fake"}, {"v6-mixed"}):
         raise ValueError(f"Unknown or inconsistent communication variant: {variants}")
     comm_variant = variants.pop()
-    if comm_variant != "real":
+    if comm_variant in ("v6-fake", "v6-mixed"):
         _check_fake_ranks(cfgs, comm_variant)
     platforms = {cfg.get("platform", "gb200") for cfg in cfgs.values()}
     if platforms not in ({"h800"}, {"gb200"}):
         raise ValueError(f"Unknown or inconsistent GPU platform: {platforms}")
     platform = platforms.pop()
     for rank, cfg in cfgs.items():
+        if comm_variant == _STOCK and (
+            platform != "gb200"
+            or compute_sync != "external_event"
+            or rs_pause_position != "none"
+            or cfg.get("nccl", [])[:3] != [2, 32, 3]
+            or cfg.get("launch_event") != "launchCompletionEvent"
+            or cfg.get("plan_entry_bytes") != 0
+            or cfg.get("ce_backend") is not None
+            or cfg.get("ce_granularities_bytes")
+            or cfg["cases"] != [["solo", 0], ["placeholder", 0], ["ag", 0], ["rs", 0]]
+        ):
+            raise ValueError(f"Expected stock NCCL 2.32.3 with zero pause and no CE or Plan on rank {rank}")
         if platform == "h800":
             shape = _H800_SHAPES.get(cfg["variant"])
             if (
@@ -470,12 +496,14 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
                 ag_ctas=cfg.get("ag_ctas", 1),
                 rs_ctas=cfg.get("rs_ctas", 1),
                 background_ctas=bg["grid"] if bg and not ce else 0,
+                background_kernel=bg["name"] if bg and not ce else None,
+                background_cluster=bg["cluster"] if bg and not ce else None,
                 ce_channel="Async Memcpy" if ce else None,
                 ce_payload_bytes=bg["bytes"] if ce else None,
                 ce_granularity_bytes=value if ce else None,
                 ce_chunks=bg["chunks"] if ce else None,
             )
-            if comm_variant != "real":
+            if comm_variant in ("v6-fake", "v6-mixed"):
                 label.update({field: cfg[field] for field in _FAKE_FIELDS})
             rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"], platform=platform)
             if writer is None:

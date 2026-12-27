@@ -6,9 +6,11 @@ comm=real
 fake_rank=all
 platform=gb200
 experiment=02-comm-influence-on-kernels
+groups=2 report_only=true
 if [[ $1 == --fake-comm ]]; then
     comm=fake
     experiment=05-fake-comm-influence-on-kernels
+    groups=5 report_only=false
     shift
     if [[ ${1:-} == h800 ]]; then platform=h800; shift; fi
 fi
@@ -53,7 +55,7 @@ resolve_mcore() {
 
 source "$dir/../benchmark_sync.sh"
 
-gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 report_only=false
+gpu= nodes=${NNODES:-1} pause= ag= rs= dry=false scope=node0 rs_position_set=false
 model_name=GB200 sm_count=152 clock_policy="1800 MHz"
 if [[ $platform == h800 ]]; then
     model_name=H800 sm_count=132 clock_policy="monitor clocks only"
@@ -66,7 +68,7 @@ if [[ $platform == h800 ]]; then
 fi
 cta=1 ag_cta= rs_cta= ce=
 ce_default=0,16MiB,4MiB,1MiB,256KiB,64KiB
-size=8192 groups=5 kernels=10 warmup=2 freq=100000
+size=8192 kernels=10 warmup=2 freq=100000
 results=${RESULTS_ROOT:-"$root/results/scale-down/04-motivation/$experiment"}
 while (( $# )); do
     case $1 in
@@ -76,19 +78,24 @@ while (( $# )); do
                 echo "  H800 single node, 4 or 8 GPUs (default 8), margin 1. Capture only, analyse locally."
             fi
             echo "  [--cta N] [--ag-cta N] [--rs-cta N]    N=1|2|4|6|8, default 1 per direction"
-            echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
+            echo "  [--size-mib 8192] [--groups $groups] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
             if [[ $comm == fake ]]; then
                 echo "  [--fake-rank all|N]  Fake AG/RS on all ranks (default) or global rank N. Other ranks use real AG/RS."
                 echo "  All ranks use the same pause. RS pauses after XOR on fake ranks and after STG on real ranks."
                 echo "  NCCL_MULTIMEM_SPECIALIZE=1 (default) uses BF16 Plans. Set 0 for generic Plans."
             else
+                echo "  Save .nsys-rep with GPU metrics. No automatic SQLite export or CSV analysis."
+                echo "  [--stock-nccl]  Stock NCCL 2.32.3 STMC AG and LDMC RS, pause 0, no CE. Override NCCL_STOCK_LIB."
                 echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
                 echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
                 echo "  Direct V4 CE multicast with rank 0 self-import. Pause options only affect SM sweeps."
             fi
             exit ;;
         --dry-run) dry=true; shift; continue ;;
+        --stock-nccl)
+            [[ $comm != fake ]] || fail "--stock-nccl is only available in experiment 02"
+            comm=stock; shift; continue ;;
         --report-only|--nsys-report-only) report_only=true; shift; continue ;;
     esac
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
@@ -104,7 +111,7 @@ while (( $# )); do
         --pause) pause=$2 ;;
         --ag-pause) ag=$2 ;;
         --rs-pause) rs=$2 ;;
-        --rs-pause-position) rs_pause_position=$2 ;;
+        --rs-pause-position) rs_pause_position=$2; rs_position_set=true ;;
         --ce-granularity|--ce-ag-granularity) ce=$2 ;;
         --size-mib) size=$2 ;;
         --groups) groups=$2 ;;
@@ -129,6 +136,12 @@ if [[ $comm == fake ]]; then
     [[ $NCCL_MULTIMEM_SPECIALIZE =~ ^[01]$ ]] || fail "Expected NCCL_MULTIMEM_SPECIALIZE=0 or 1"
 else
     unset NCCL_MULTIMEM_FAKE_COMM NCCL_MULTIMEM_FAKE_RANK
+    if [[ $comm == stock ]]; then
+        [[ -z $ce ]] || fail "--stock-nccl does not support CE granularity"
+        if $rs_position_set; then fail "--stock-nccl does not support --rs-pause-position"; fi
+        ce_default=
+        rs_pause_position=none
+    fi
 fi
 
 launch() {
@@ -164,6 +177,14 @@ launch() {
     done
     # AG and RS are separate sweeps. Keep one RMSNorm launch geometry across all cases.
     margin=$((ag_cta > rs_cta ? ag_cta : rs_cta))
+    if [[ $comm == stock ]]; then
+        ag_default=0 rs_default=0
+        # Stock LSA clamps per-call widths to ceil(32 / ranks) on GB200.
+        # Only the process-wide NCCL_SYM_CTAS override can exceed that cap.
+        if (( ag_cta != rs_cta && margin > (32 + gpu - 1) / gpu )); then
+            fail "Stock NCCL at DP$gpu requires equal CTA counts above $(((32 + gpu - 1) / gpu)). Use --cta N"
+        fi
+    fi
     if [[ $platform == h800 ]]; then
         # Preserve the original short sweep, including the existing DP4 AG 4096 point.
         margin=1
@@ -203,6 +224,7 @@ launch() {
     [[ -z $pause || -z $ag$rs ]] || fail "Choose --pause or per-direction lists"
     ag=${pause:-${ag:-$ag_default}}
     rs=${pause:-${rs:-$rs_default}}
+    if [[ $comm == stock && ( $ag != 0 || $rs != 0 ) ]]; then fail "--stock-nccl only supports pause 0"; fi
     for values in "$ag" "$rs"; do
         [[ $values =~ ^(0|[1-9][0-9]{0,9})(,(0|[1-9][0-9]{0,9}))*$ ]] || fail "Invalid pause list"
         IFS=, read -ra cycles <<< "$values"
@@ -224,13 +246,21 @@ launch() {
         *) fail "Unknown variant $variant" ;;
     esac
     export NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_CUMEM_ENABLE=1
-    export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC'
     export NCCL_SYM_CE_THRESHOLD=9223372036854775807 CUDA_DEVICE_MAX_CONNECTIONS=32
-    # V4 requests ZERO per call, bypassing the automatic threshold. Keep the Plan controls on SMs.
-    export NCCL_CE_MC_SELF_IMPORT=1 NCCL_ENQUEUE_REARCH_ENABLE=0
-    # No CE on H800. Let NCCL choose its native handle policy for the NVLS domain.
-    if [[ $platform == h800 ]]; then export NCCL_CE_MC_SELF_IMPORT=-1; fi
+    export NCCL_ENQUEUE_REARCH_ENABLE=0
     export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT
+    if [[ $comm == stock ]]; then
+        # Use strict per-call algSelection without forcing the barrier AllReduce.
+        unset NCCL_SYM_KERNEL NCCL_MIN_CTAS NCCL_MAX_CTAS NCCL_CGA_CLUSTER_SIZE NCCL_CE_MC_SELF_IMPORT
+        unset FSDP3_PERSISTENT_NCCL_LIB
+        if (( ag_cta == rs_cta )); then export NCCL_SYM_CTAS=$ag_cta; fi
+        export NCCL_LAUNCH_ORDER_IMPLICIT=0 NCCL_DEBUG_SUBSYS=INIT,TUNING
+    else
+        export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC'
+        # V4 requests ZERO per call, bypassing the automatic threshold. Keep the Plan controls on SMs.
+        export NCCL_CE_MC_SELF_IMPORT=1
+        if [[ $platform == h800 ]]; then export NCCL_CE_MC_SELF_IMPORT=-1; fi
+    fi
     unset NCCL_DEBUG_FILE
     export NNODES=$nodes MASTER_PORT=${MASTER_PORT:-29501}
     stage=node-config
@@ -241,7 +271,16 @@ launch() {
     else
         export NODE_RANK=0 MASTER_ADDR=127.0.0.1 GLOO_SOCKET_IFNAME=lo
     fi
-    resolve_benchmark_nccl "$comm" "$platform"
+    if [[ $comm == stock ]]; then
+        export NCCL_STOCK_LIB=${NCCL_STOCK_LIB:-"$root/nccl/nccl-2.32.3/build/lib/libnccl.so.2"}
+        nccl_lib=$NCCL_STOCK_LIB
+        comm_version=stock-2.32.3
+        echo "NCCL=$comm_version lib=$nccl_lib NCCL_SYM_CTAS=${NCCL_SYM_CTAS:-per-call}"
+    else
+        resolve_benchmark_nccl "$comm" "$platform"
+        nccl_lib=$FSDP3_PERSISTENT_NCCL_LIB
+        comm_version=$persistent_version
+    fi
     nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
     if [[ -z ${NSYS_BIN:-} && ! -x $nsys ]]; then nsys=nsys; fi
     metrics="$root/examples/gb200/nvls-collective-gemm-background/gb200-hbm-nvlink.config"
@@ -267,6 +306,9 @@ launch() {
         fi
         echo "NCCL_MULTIMEM_SPECIALIZE=$NCCL_MULTIMEM_SPECIALIZE"
         comm_args=(--fake-comm --fake-rank "$fake_rank")
+    elif [[ $comm == stock ]]; then
+        echo "solo -> placeholder -> AllGather_STMC -> ReduceScatter_LDMC (BF16 SUM, launchCompletionEvent)"
+        comm_args=(--stock-nccl)
     else
         echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
         echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
@@ -281,7 +323,14 @@ launch() {
         IFS=$'\t' read -r model visible <<< "$inventory"
         [[ $model == *"$model_name"* && $visible == "$per_node" ]] || fail "Expected $per_node visible $model_name GPUs, got $inventory"
         stage=nccl
-        check_benchmark_nccl "$platform"
+        if [[ $comm == stock ]]; then
+            if [[ ! -f $nccl_lib ]] || ! LC_ALL=C grep -aqF 'NCCL version 2.32.3+cuda' "$nccl_lib" ||
+                LC_ALL=C grep -aqF 'ncclMultimemPlanRecordFirst' "$nccl_lib"; then
+                fail "Expected stock NCCL 2.32.3 at $nccl_lib. Check NCCL_STOCK_LIB or run bash install/install-nccl-2.32.3.sh"
+            fi
+        else
+            check_benchmark_nccl "$platform"
+        fi
         if [[ $fake_rank != all ]] && ! LC_ALL=C grep -aqF 'NCCL_MULTIMEM_FAKE_RANK' "$FSDP3_PERSISTENT_NCCL_LIB"; then
             fail "This library lacks --fake-rank support. Rebuild with install/install-nccl-2.32.3-persistent-fake-comm.sh"
         fi
@@ -304,6 +353,7 @@ launch() {
     resolve_run_time "$dry" >/dev/null
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
     report="$out/$platform-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
+    if [[ $comm == stock ]]; then report="$out/$platform-$variant-dp$gpu-$cta_tag-$comm_version-node$NODE_RANK"; fi
     if [[ $comm == fake ]]; then report+="-v6-fake"; fi
     if [[ $fake_rank != all ]]; then report+="-rank$fake_rank"; fi
     command=()
@@ -332,10 +382,20 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
-    prepare_launch_sync "comm=$persistent_version ce=$ce_bytes fake_rank=$fake_rank"
+    prepare_launch_sync "comm=$comm_version ce=$ce_bytes fake_rank=$fake_rank"
     stage=metadata
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
-    export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+    if [[ $comm == stock ]]; then
+        # The activated training environment may already preload a patched NCCL.
+        local preload
+        local -a preloads
+        IFS=" :" read -ra preloads <<< "${LD_PRELOAD:-}"
+        unset LD_PRELOAD
+        for preload in ${preloads[@]+"${preloads[@]}"}; do
+            [[ -z $preload || ${preload##*/} == libnccl.so* ]] || LD_PRELOAD+="${LD_PRELOAD:+:}$preload"
+        done
+    fi
+    export LD_PRELOAD="$nccl_lib${LD_PRELOAD:+:$LD_PRELOAD}"
     export TORCH_EXTENSIONS_DIR="$out/extensions"
     if [[ $platform == h800 && -n ${FAKE_COMM_EXTENSIONS_DIR:-} ]]; then
         export TORCH_EXTENSIONS_DIR=$FAKE_COMM_EXTENSIONS_DIR
@@ -343,19 +403,24 @@ launch() {
     export NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
     {
         printf '%q ' "${command[@]}"; echo
-        echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
-        echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
+        if [[ $comm == stock ]]; then
+            echo "NCCL_STOCK_LIB=$nccl_lib comm_variant=$comm_version"
+            echo "algSelection=SYMK_STMC,SYMK_LDMC NCCL_SYM_CTAS=${NCCL_SYM_CTAS:-per-call} NCCL_LAUNCH_ORDER_IMPLICIT=0"
+        else
+            echo "FSDP3_PERSISTENT_NCCL_LIB=$nccl_lib"
+            echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
+        fi
         echo "$persistent_launch_info"
         if [[ $comm == fake ]]; then
             echo "NCCL_MULTIMEM_FAKE_COMM=1 $rs_sites NCCL_MULTIMEM_FAKE_RANK=$NCCL_MULTIMEM_FAKE_RANK"
         fi
-        echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
+        echo "NCCL_CE_MC_SELF_IMPORT=${NCCL_CE_MC_SELF_IMPORT:-unset} NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
         echo "NVTE_BWD_LAYERNORM_SM_MARGIN=$margin NVTE_NORM_FWD_USE_CUDNN=0 clock_policy=$clock_policy"
         git -C "$root" rev-parse HEAD
         git -C "$MEGATRON_LM_DIR" rev-parse HEAD
-        sha256sum "$FSDP3_PERSISTENT_NCCL_LIB" "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} \
+        sha256sum "$nccl_lib" "$fsdp"/{multimem.py,sm_placeholder.py,sm_placeholder.cu} \
             "$metrics" "$dir"/*.py "$dir"/*.sh "$dir"/*.cc \
             "$dir/../benchmark_sync.sh" "$common"/{launch_barrier,run_timestamp_and_logs}.sh \
             "$root/examples/gb200/hbm-conflict"/{analyse_ce_hbm,analyse_ce_hbm_overlap,ce_multicast}.py
