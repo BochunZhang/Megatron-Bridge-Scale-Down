@@ -59,7 +59,7 @@ GB200 的 04 单卡 pause 实验固定使用下表中的 `-v5-after-stg` 目录�
 | `NCCL_MULTIMEM_CLUSTER_SPREAD` | 默认 1，设置 SPREAD 偏好。0 省略提示。cluster 大小始终等于整个 grid，保证跨 CTA 同步覆盖所有参与者 |
 | `NCCL_MULTIMEM_PDL` | 默认 1，在 SM90+ 且编译和驱动均满足 CUDA 12.3 时允许 PDL。0 关闭主机端提示。设备端在轮询 FIFO、读取描述符和发布 ready 之前调用 `cudaGridDependencySynchronize()` |
 | `NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE` | SM100+、CUDA 13+ 使用 communicator 解析后的 `nvlinkCentricSched`，原版默认 0 |
-| `NCCL_MULTIMEM_SPECIALIZE` | 默认 1。真实的串行 HBM Plan 在整批都是 BF16 AG、BF16 RS SUM 或 BF16 RS AVG 时选用专用入口，保留各任务的 pause。0 强制通用入口。FIFO、混合任务、QoS、split、warp 和 fake 继续用原有入口 |
+| `NCCL_MULTIMEM_SPECIALIZE` | 默认 1。串行 HBM Plan 在整批都是 BF16 AG、BF16 RS SUM 或 BF16 RS AVG 时选用专用入口，保留各任务的 pause。05 的独立库还区分 fake 和 real rank。0 强制通用入口。FIFO、混合任务、QoS、split 和 warp 继续用原有入口 |
 
 以上参数在启动进程前设置。每次切换后重新启动并捕获图。对比同步域时固定 `NCCL_MULTIMEM_SPECIALIZE=0`，关闭 TP QoS，仅切换 `NCCL_MEM_SYNC_DOMAIN=0/1`。原版对照需要固定 STMC/LDMC、CTA 数、消息大小和计算形状，避免原版自动选用 CE。保留现有单 cluster、通信先启动、完成事件和跨 rank barrier。直接启动仍由调用者保证共享 barrier 的串行使用，未引入 NCCL 自动选路、分组调度或跨 communicator 排序。
 
@@ -118,13 +118,17 @@ bash "$installer" --arch sm_100 --rs-pause-position before-stg
 
 ## V6 fake AG / RS
 
-仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。[独立安装脚本](install-nccl-2.32.3-persistent-fake-comm.sh)先在 `v2.32.3-1` 上应用 [fake 基础补丁](patches/nccl-2.32.3-persistent-fake-comm.patch)，默认再叠加启动补丁，安装到 `nccl/nccl-2.32.3-persistent-fake-comm/`。GB200 默认使用 `sm_100`，H800 需指定 `--arch sm_90`。V4 和 V5 的安装命令保持不变。旧安装器的 `--fake-comm` 仅保留用于复现旧版，当前 05 会拒绝旧库的版本标记。
+仅用于 [05 算子干扰实验](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md)。[独立安装脚本](install-nccl-2.32.3-persistent-fake-comm.sh) 在 `v2.32.3-1` 上直接应用 [完整 fake 补丁](patches/nccl-2.32.3-persistent-fake-comm.patch)，安装到 `nccl/nccl-2.32.3-persistent-fake-comm/`。补丁包含当前版启动属性和 BF16 Plan，RS 沿用 V5 的写回后暂停位置。GB200 默认使用 `sm_100`，H800 需指定 `--arch sm_90`。训练安装器的 `--fake-comm` 仅用于历史复现，05 会拒绝其库标记。
 
 ```bash
 bash install/install-nccl-2.32.3-persistent-fake-comm.sh --arch sm_100 --host-test
 ```
 
-AG 用寄存器生成数据并真实 multicast。RS 真实读取归约结果，改用 XOR 消费结果，按 `after-stg` 的位置在操作后暂停。05 启动器设置 `NCCL_MULTIMEM_FAKE_COMM=1` 并校验固定的测试数据。禁止把该库用于训练。使用 05 的验证流程，原来的 `--smoke-test` 和 `--graph-test` 要求真实结果，不能用于 V6。
+05 默认所有 rank 执行 fake AG / RS。传入 `--fake-rank N` 可只让全局 rank N 执行 fake，其余 rank 使用真实的 AG 读取和 RS 写回。启动器设置 `NCCL_MULTIMEM_FAKE_COMM=1` 和 `NCCL_MULTIMEM_FAKE_RANK`，后者为 `-1`（全部）或指定的 N。旧目录已有补丁时，用 `--dest` 指定新目录，参考 [05 的构建和选卡示例](../examples/scale-down/04-motivation/05-fake-comm-influence-on-kernels/README.md#选择执行-fake-的-gpu)。
+
+默认构建检查两种角色各三个 BF16 入口和两个通用入口。`--host-test` 另行检查启动属性和 112 字节 Plan ABI。05 默认要求 BF16 特化。对照通用入口时用同一新库设置 `NCCL_MULTIMEM_SPECIALIZE=0`。如需复现旧启动方式，用独立安装脚本的 `--legacy-launch` 选择 [归档补丁](patches/nccl-2.32.3-persistent-fake-comm-legacy-launch.patch)，运行时指定该库并设置 `NCCL_MULTIMEM_SPECIALIZE=0`。
+
+在 fake rank 上，AG 用寄存器生成数据并真实 multicast。RS 真实读取归约结果，改用 XOR 消费结果，随后暂停。禁止把该库用于训练。使用 05 的验证流程，原来的 `--smoke-test` 和 `--graph-test` 要求真实结果，不能用于 V6。
 
 ## V4 CE Multicast AllGather
 

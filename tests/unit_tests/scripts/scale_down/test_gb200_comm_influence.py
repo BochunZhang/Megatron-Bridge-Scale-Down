@@ -26,11 +26,15 @@ import pytest
 pytestmark = pytest.mark.unit
 SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
 FAKE = SUITE.parent / "05-fake-comm-influence-on-kernels"
+FAKE_LIBRARY = (
+    "NCCL version 2.32.3-persistent-fake-comm+cuda13.0 NCCL_MULTIMEM_PDL NCCL_MULTIMEM_FAKE_RANK "
+    "ncclSymkDevKernel_Persistent_Multimem_Plan_Fake_BF16 ncclSymkDevKernel_Persistent_Multimem_Plan_Real_BF16"
+)
 VARIANTS = ("gemm", "gemm_more_wave", "gemm_more_wave_with_margin", "rmsnorm", "rmsnorm_hidden")
 NORMS = [("rmsnorm", 98304, 256), ("rmsnorm_hidden", 4096, 5120)]
 
 
-def _launch(variant, *args, rank="0"):
+def _launch(variant: str, *args: str, rank: str = "0") -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, MASTER_ADDR="localhost", NODE_RANK=rank, NVTE_EXT_MARGIN_SM="8", NNODES="1")
     return subprocess.run(
         ["bash", SUITE / f"run_gb200_comm_influence_on_{variant}.sh", "--dry-run", *args],
@@ -267,12 +271,12 @@ def _startup(tmp_path: Path, *args: str, nodes: int = 1, **overrides: str) -> su
 
 @pytest.mark.parametrize(
     "scenario",
-    ["success", "latency", "setup", "mismatch", "worker"],
+    ["success", "latency", "setup", "mismatch", "fake_mismatch", "worker"],
 )
 def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     """Run the actual launchers with staggered timestamp clients and a single shared port."""
     env = _startup_env(tmp_path)
-    if scenario != "mismatch":
+    if scenario not in ("mismatch", "fake_mismatch"):
         env.pop("RUN_TIME")
     core = tmp_path / "megatron-lm"
     _mcore_fixture(core)
@@ -280,6 +284,9 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     entry = SUITE / "run_gb200_comm_influence_on_gemm_more_wave.sh"
     if scenario == "latency":
         entry = SUITE.parent / "03-memory-latency-detect/run_gb200_memory_latency_gemm_more_wave.sh"
+    if scenario == "fake_mismatch":
+        entry = FAKE / "run_gb200_fake_comm_influence_on_gemm_more_wave.sh"
+        Path(env["FSDP3_PERSISTENT_NCCL_LIB"]).write_text(FAKE_LIBRARY)
     if scenario == "setup":
         env["FAIL_SETUP"] = "1"
     if scenario == "worker":
@@ -290,6 +297,8 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         args = ["--gpu", str(nodes * 4), "--nnode", str(nodes), "--report-only"]
         if scenario == "mismatch" and rank == 1:
             args.extend(["--ce-granularity", "0"])
+        if scenario == "fake_mismatch":
+            args.extend(["--fake-rank", str(rank)])
         return subprocess.run(
             ["bash", entry, *args], env=dict(env, NODE_RANK=str(rank)), capture_output=True, text=True, timeout=25
         )
@@ -298,7 +307,7 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         results = list(pool.map(run, range(nodes)))
     root = tmp_path / "results"
     (sync,) = root.glob("gb200/*/dp*/.sync")
-    started = scenario not in {"setup", "mismatch"}
+    started = scenario not in {"setup", "mismatch", "fake_mismatch"}
     passed = scenario in {"success", "latency"}
     assert all((p.returncode == 0) == passed for p in results), results
     assert len(list(root.glob("launched-*"))) == (nodes if started else 0)
@@ -1105,6 +1114,9 @@ def test_fake_pause_sweep(variant, monkeypatch):
     assert "/nccl/nccl-2.32.3-persistent-fake-comm/build/lib/libnccl.so.2" in result.stdout
     cmd = shlex.split(result.stdout.splitlines()[-1])
     assert "--fake-comm" in cmd and "--ce-granularity-bytes" not in cmd
+    assert cmd[cmd.index("--groups") + 1] == "5"
+    assert "--export=none" not in cmd
+    assert cmd[cmd.index("--fake-rank") + 1] == "all"
     assert any(arg.endswith("/gb200-hbm-nvlink.config") for arg in cmd)
     assert FAKE.name in cmd[cmd.index("--out") + 1]
     assert cmd[cmd.index("--rs-pause-position") + 1] == "after-stg"
@@ -1119,17 +1131,61 @@ def test_fake_rejects_real_only_options(bad):
     assert subprocess.run(args, capture_output=True).returncode == 2
 
 
-def test_fake_plan(monkeypatch):
+@pytest.mark.parametrize("target", ["all", "0", "7"])
+def test_fake_rank_global_selection(target: str) -> None:
+    cmd = ["bash", str(FAKE / "suite.sh"), "gemm", "--gpu", "8", "--nnode", "2", "--dry-run", "--fake-rank", target]
+    for node in ("0", "1"):
+        env = dict(os.environ, MASTER_ADDR="localhost", NODE_RANK=node)
+        output = subprocess.check_output(cmd, env=env, text=True)
+        launch = shlex.split(output.splitlines()[-1])
+        assert launch[launch.index("--fake-rank") + 1] == target
+        assert "--nproc_per_node=4" in launch and "--ce-granularity-bytes" not in launch
+    assert _launch("gemm", "--gpu", "8", "--fake-rank", target).returncode == 2
+
+
+@pytest.mark.parametrize("target", ["-1", "4", "01", "0,1", "gpu0", "18446744073709551616"])
+def test_fake_rank_invalid(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    cmd = ["bash", str(FAKE / "suite.sh"), "gemm", "--gpu", "4", "--dry-run", "--fake-rank", target]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 2 and "--fake-rank" in result.stderr
+    monkeypatch.syspath_prepend(str(FAKE))
+    from fake_comm import resolve_fake_rank
+
+    with pytest.raises(ValueError, match="global rank"):
+        resolve_fake_rank(target, 4)
+
+
+def test_fake_rank_worker_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(FAKE))
+    from fake_comm import resolve_fake_rank
+
+    monkeypatch.setenv("NCCL_MULTIMEM_FAKE_RANK", "-1")
+    assert resolve_fake_rank("all", 4) is None
+    with pytest.raises(ValueError, match="disagrees"):
+        resolve_fake_rank("0", 4)
+    monkeypatch.setenv("NCCL_MULTIMEM_FAKE_RANK", "7")
+    assert resolve_fake_rank("7", 8) == 7
+    with pytest.raises(ValueError, match="disagrees"):
+        resolve_fake_rank("all", 8)
+
+
+def test_fake_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(FAKE))
     from fake_comm import check_plan
 
     entry = bytearray(112)
-    struct.pack_into("<I12xII", entry, 80, 1, 1234, 0)
+    struct.pack_into("<III4xII", entry, 80, 1, 9, 0, 1234, 0)
     check_plan(bytes(entry), mode="rs", cycles=1234)
     with pytest.raises(RuntimeError, match="pause"):
         check_plan(bytes(entry), mode="rs", cycles=0)
     with pytest.raises(RuntimeError, match="Expected fake ag"):
         check_plan(bytes(entry), mode="ag", cycles=1234)
+    for dtype, op in ((6, 0), (9, 4)):
+        struct.pack_into("<III4xII", entry, 80, 1, dtype, op, 1234, 0)
+        with pytest.raises(RuntimeError, match="Expected real rs BF16"):
+            check_plan(bytes(entry), mode="rs", cycles=1234, is_fake=False)
+    struct.pack_into("<III4xII", entry, 80, 0, 9, 0, 0, 0)
+    check_plan(bytes(entry), mode="ag", cycles=0)
 
 
 def test_fake_collective_guards(monkeypatch):
@@ -1151,6 +1207,34 @@ def test_fake_collective_guards(monkeypatch):
         check_collective(rs, group)
 
 
+@pytest.mark.parametrize("target", [0, 3])
+def test_mixed_collective_guards(monkeypatch: pytest.MonkeyPatch, target: int) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(FAKE))
+    from fake_comm import check_collective
+
+    shards = torch.arange(1, 5, dtype=torch.bfloat16).repeat_interleave(8).view(4, 8)
+    shards[target].view(torch.int32).copy_(torch.arange(4, dtype=torch.int32) ^ ((target + 1) << 24))
+    ag = SimpleNamespace(op=None, recv=shards.flatten())
+    group = Mock()
+    group.size.return_value = 4
+    for rank in range(4):
+        group.rank.return_value = rank
+        check_collective(ag, group, fake_rank=target)
+        # Even destinations sum [1, 2, 1, 2], odd destinations sum [2, 3, 2, 3].
+        expected = -1 if rank == target else (6, 10)[rank % 2]
+        rs = SimpleNamespace(op="sum", recv=torch.full((8,), expected, dtype=torch.bfloat16))
+        check_collective(rs, group, fake_rank=target)
+        rs.recv[0] = 0
+        with pytest.raises(RuntimeError, match="RS"):
+            check_collective(rs, group, fake_rank=target)
+    for sender in (target, (target + 1) % 4):
+        corrupted = shards.clone()
+        corrupted[sender, -1] = -1
+        with pytest.raises(RuntimeError, match="AG"):
+            check_collective(SimpleNamespace(op=None, recv=corrupted.flatten()), group, fake_rank=target)
+
+
 @pytest.mark.parametrize(
     "version",
     ["persistent-multimem-ag-rs-v5-after-stg", "persistent-multimem-ag-rs-v6-fake", "persistent-fake-comm", None],
@@ -1163,12 +1247,12 @@ def test_fake_launch_checks_library_and_skips_ce(tmp_path: Path, version: str | 
     _mcore_fixture(tmp_path / "megatron-lm")
     library = repo / "nccl/nccl-2.32.3-persistent-fake-comm/build/lib/libnccl.so.2"
     library.parent.mkdir(parents=True)
-    library.write_text("NCCL version 2.32.3-persistent-fake-comm+cuda13.0")
+    library.write_text(FAKE_LIBRARY)
     if version is None:
         del env["FSDP3_PERSISTENT_NCCL_LIB"]
     else:
         library = Path(env["FSDP3_PERSISTENT_NCCL_LIB"])
-        library.write_text(f"NCCL version 2.32.3-{version}+cuda13.0")
+        library.write_text(FAKE_LIBRARY.replace("persistent-fake-comm", version))
     cmd = ["bash", relative / "suite.sh", "rmsnorm", "--gpu", "4", "--pause", "0,512", "--report-only"]
     result = subprocess.run(cmd, env=dict(env, SKIP_IMPORT="1"), cwd=repo, capture_output=True, text=True, timeout=15)
     if version not in (None, "persistent-fake-comm"):
@@ -1180,27 +1264,139 @@ def test_fake_launch_checks_library_and_skips_ce(tmp_path: Path, version: str | 
         command = next((tmp_path / "results").rglob("command.txt")).read_text()
         assert f"FSDP3_PERSISTENT_NCCL_LIB={library}" in command
         assert "persistent_version=persistent-fake-comm" in command
+        assert "persistent_launch=aligned" in command and "NCCL_MULTIMEM_SPECIALIZE=1" in command
         assert "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor" in command
+        assert "NCCL_MULTIMEM_FAKE_RANK=-1" in command
         assert "--fake-comm" in command and "--ce-granularity-bytes" not in command
 
 
-def test_fake_analysis_separates_real_and_fake(tmp_path):
+@pytest.mark.parametrize("supported", [False, True])
+def test_mixed_launch_requires_rank_aware_library(tmp_path: Path, supported: bool) -> None:
+    env = _startup_env(tmp_path)
+    repo = tmp_path / "bridge"
+    relative = FAKE.relative_to(SUITE.parents[3])
+    shutil.copytree(FAKE, repo / relative)
+    _mcore_fixture(tmp_path / "megatron-lm")
+    marker = FAKE_LIBRARY if supported else FAKE_LIBRARY.replace("NCCL_MULTIMEM_FAKE_RANK", "")
+    Path(env["FSDP3_PERSISTENT_NCCL_LIB"]).write_text(marker)
+    cmd = ["bash", str(relative / "suite.sh"), "gemm", "--gpu", "4", "--fake-rank", "2", "--report-only"]
+    result = subprocess.run(cmd, env=dict(env, SKIP_IMPORT="1"), cwd=repo, capture_output=True, text=True, timeout=15)
+    if not supported:
+        assert result.returncode == 2 and "lacks --fake-rank" in result.stdout
+        assert not (tmp_path / "results/lock-0").exists()
+        return
+    assert result.returncode == 0, result.stdout
+    command = next((tmp_path / "results").rglob("command.txt")).read_text()
+    assert "NCCL_MULTIMEM_FAKE_RANK=2" in command and "--fake-rank 2" in command
+    assert "v6-fake-rank2" in command
+
+
+@pytest.mark.parametrize("role", ["Fake", "Real"])
+def test_fake_bf16_preflight_and_generic_opt_out(tmp_path: Path, role: str) -> None:
+    env = _startup_env(tmp_path)
+    repo = tmp_path / "bridge"
+    relative = FAKE.relative_to(SUITE.parents[3])
+    shutil.copytree(FAKE, repo / relative)
+    _mcore_fixture(tmp_path / "megatron-lm")
+    # An older aligned library can advertise the NCCL parameter without specializing either role.
+    library = Path(env["FSDP3_PERSISTENT_NCCL_LIB"])
+    library.write_text(FAKE_LIBRARY.replace(f"_{role}_BF16", "") + " NCCL_MULTIMEM_SPECIALIZE")
+    cmd = ["bash", str(relative / "suite.sh"), "gemm", "--gpu", "4", "--pause", "0", "--report-only"]
+    result = subprocess.run(cmd, env=env, cwd=repo, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 2 and f"Missing {role} BF16 Plan" in result.stdout
+    assert not (tmp_path / "results/lock-0").exists()
+    env.update(NCCL_MULTIMEM_SPECIALIZE="0", SKIP_IMPORT="1")
+    result = subprocess.run(cmd, env=env, cwd=repo, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout
+    assert "NCCL_MULTIMEM_SPECIALIZE=0" in next((tmp_path / "results").rglob("command.txt")).read_text()
+
+
+@pytest.mark.parametrize("specialized", [False, True])
+def test_fake_analysis_separates_real_and_fake(tmp_path: Path, specialized: bool) -> None:
     trace = _report(tmp_path)
     for rank in (0, 1):
         path = tmp_path / f"rank{rank}.json"
         cfg = json.loads(path.read_text())
         cfg["rs_pause_position"] = "after-stg"
+        if specialized:
+            cfg["plan_specialized"] = True
         if rank == 0:
             cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
         path.write_text(json.dumps(cfg))
     assert "inconsistent communication variant" in _analyse(trace).stderr
     cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
     path.write_text(json.dumps(cfg))
+    if specialized:
+        with sqlite3.connect(trace) as db:
+            db.execute("UPDATE StringIds SET value=value || '_Fake_BF16' WHERE id=4")
     result = _analyse(trace)
     assert result.returncode == 0, result.stderr
     for name in ("kernels", "groups", "samples", "summary"):
         with (tmp_path / f"{name}.csv").open() as stream:
             assert {row["comm_variant"] for row in csv.DictReader(stream)} == {"v6-fake"}
+    cfg["plan_specialized"] = not specialized
+    path.write_text(json.dumps(cfg))
+    assert "Inconsistent V6 Plan specialization" in _analyse(trace).stderr
+
+
+def _set_mixed_plan_kernels(trace: Path, target: int) -> None:
+    with sqlite3.connect(trace) as db:
+        db.execute("INSERT INTO StringIds VALUES (6,'ncclSymkDevKernel_Persistent_Multimem_Plan_Real')")
+        db.execute(
+            "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=6 WHERE demangledName=4 AND deviceId!=?", (target,)
+        )
+
+
+@pytest.mark.parametrize("target", [0, 1, 3])
+@pytest.mark.parametrize("specialized", [False, True])
+def test_mixed_rank_analysis(tmp_path: Path, target: int, specialized: bool) -> None:
+    # Only ranks 0 and 1 are profiled. The fake rank can be on a different node.
+    trace = _report(tmp_path)
+    _set_mixed_plan_kernels(trace, target)
+    for rank in (0, 1):
+        path = tmp_path / f"rank{rank}.json"
+        cfg = json.loads(path.read_text())
+        cfg.update(
+            comm_variant="v6-mixed",
+            fake_rank=target,
+            rank_is_fake=rank == target,
+            rs_pause_position="after-stg",
+            rs_pause_site="after-xor" if rank == target else "after-stg",
+        )
+        if specialized:
+            cfg["plan_specialized"] = True
+        path.write_text(json.dumps(cfg))
+    if specialized:
+        assert "kernel disagrees" in _analyse(trace).stderr
+        with sqlite3.connect(trace) as db:
+            for name_id, role in ((4, "Fake"), (6, "Real")):
+                name = f"void ncclSymkDevKernel_Persistent_Multimem_Plan_{role}_BF16<...>(...)"
+                db.execute("UPDATE StringIds SET value=? WHERE id=?", (name, name_id))
+    result = _analyse(trace)
+    assert result.returncode == 0, result.stderr
+    for name in ("kernels", "groups", "samples", "summary"):
+        with (tmp_path / f"{name}.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        assert {row["comm_variant"] for row in rows} == {"v6-mixed"}
+        assert {row["fake_rank"] for row in rows} == {str(target)}
+        assert {row["plan_specialized"] for row in rows} == {str(specialized)}
+        for row in rows:
+            fake = int(row["rank"]) == target
+            assert row["rank_is_fake"] == str(fake)
+            assert row["rs_pause_site"] == ("after-xor" if fake else "after-stg")
+    with sqlite3.connect(trace) as db:
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET demangledName=4 WHERE demangledName=6")
+    assert "kernel disagrees" in _analyse(trace).stderr
+    cfg["fake_rank"] = (target + 1) % 4
+    path.write_text(json.dumps(cfg))
+    assert "Inconsistent V6" in _analyse(trace).stderr
+
+
+def test_h800_fake_rank_forwarded() -> None:
+    output = subprocess.check_output(
+        ["bash", FAKE / "h800.sbatch", "--dry-run", "profile-margin1", "--fake-rank", "3"], text=True
+    )
+    assert output.count("--fake-comm --fake-rank 3") == 4
 
 
 @pytest.mark.parametrize("phase", ["profile", "profile-margin1"])
@@ -1261,10 +1457,13 @@ def test_h800_fake_worker(benchmark, monkeypatch):
         benchmark._clock("device", platform="gb200")
 
 
-def test_h800_fake_metrics_and_archive(tmp_path):
+@pytest.mark.parametrize("target", [None, 2])
+def test_h800_fake_metrics_and_archive(tmp_path: Path, target: int | None) -> None:
     node = tmp_path / "h800/comm_influence_on_gemm_more_wave_with_margin/dp4-ag2-rs4-123/node0"
     node.mkdir(parents=True)
     trace = _report(node, ranks=4)
+    if target is not None:
+        _set_mixed_plan_kernels(trace, target)
     _add_native_rates(trace)
     for path in node.glob("rank*.json"):
         cfg = json.loads(path.read_text())
@@ -1281,6 +1480,13 @@ def test_h800_fake_metrics_and_archive(tmp_path):
             rmsnorm_fwd_margin=1,
             rmsnorm_bwd_margin=1,
         )
+        if target is not None:
+            cfg.update(
+                comm_variant="v6-mixed",
+                fake_rank=target,
+                rank_is_fake=cfg["rank"] == target,
+                rs_pause_site="after-xor" if cfg["rank"] == target else "after-stg",
+            )
         path.write_text(json.dumps(cfg))
     with sqlite3.connect(trace) as db:
         db.execute("DELETE FROM GPU_METRICS WHERE metricId IN (0,3,4)")

@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from typing import Any
 from zipfile import BadZipFile, ZipFile
 
 
@@ -45,6 +47,7 @@ _TABLES = (
     "^CUPTI_ACTIVITY_KIND_MEMCPY$,^TARGET_INFO_GPU$,^TARGET_INFO_GPU_METRICS$,^GPU_METRICS$"
 )
 _COMM = "ncclSymkDevKernel_Persistent_Multimem_Plan"
+_FAKE_FIELDS = ("fake_rank", "rank_is_fake", "rs_pause_site", "plan_specialized")
 _RMSNORM_SHAPES = {"rmsnorm": (98304, 256, 0), "rmsnorm_hidden": (4096, 5120, 0)}
 _H800_SHAPES = {
     "gemm_with_margin": (4096, 17408, 5120),
@@ -113,12 +116,47 @@ def _rs_pause_position(cfgs):
     return positions.pop()
 
 
+def _check_fake_ranks(cfgs: dict[int, dict[str, Any]], variant: str) -> None:
+    # A node's trace need not contain the selected global rank. Older V6
+    # manifests predate rank selection and always ran fake communication.
+    first = next(iter(cfgs.values()))
+    target = first.get("fake_rank", "all")
+    # Before BF16 specialization both roles always used the generic kernel.
+    specialized = first.get("plan_specialized", False)
+    for rank, cfg in cfgs.items():
+        if type(specialized) is not bool or cfg.setdefault("plan_specialized", False) is not specialized:
+            raise ValueError(f"Inconsistent V6 Plan specialization on rank {rank}")
+        if variant == "v6-fake":
+            cfg.setdefault("fake_rank", "all")
+            cfg.setdefault("rank_is_fake", True)
+            if target != "all":
+                raise ValueError("Expected all fake ranks for v6-fake")
+        elif type(cfg.get("fake_rank")) is not int or not 0 <= cfg["fake_rank"] < cfg["world"]:
+            raise ValueError(f"Invalid global fake rank on rank {rank}")
+        is_fake = target == "all" or target == rank
+        if (
+            cfg.get("fake_rank") != target
+            or cfg.get("rank_is_fake") is not is_fake
+            or cfg.get("rs_pause_position") != "after-stg"
+            or cfg.get("rs_pause_site") != ("after-xor" if is_fake else "after-stg")
+            or any(mode == "ce_ag" for mode, _ in cfg["cases"])
+        ):
+            raise ValueError(f"Inconsistent V6 fake rank, RS pause site or CE schedule on rank {rank}")
+
+
 def _split_nodes(nodes, mode, cfg):
     comm = [n for n in nodes if _COMM in n["name"]]
     idle = [n for n in nodes if "fsdpPlaceholder" in n["name"]]
     if len(comm) != int(mode in {"ag", "rs"}) or len(idle) != int(mode == "placeholder"):
         raise ValueError(f"Unexpected background kernels for {mode}")
     bg = (comm or idle or [None])[0]
+    if comm and cfg.get("comm_variant") in ("v6-fake", "v6-mixed"):
+        if cfg["plan_specialized"]:
+            suffix = "_Fake_BF16" if cfg["rank_is_fake"] else "_Real_BF16"
+        else:
+            suffix = "" if cfg["rank_is_fake"] else "_Real"
+        if not re.search(rf"\b{_COMM}{suffix}\b", bg["name"]):
+            raise ValueError(f"Persistent Plan kernel disagrees on rank {cfg['rank']}, expected {_COMM}{suffix}")
     # Older single-CTA rank manifests did not store direction-specific widths.
     width = cfg.get(f"{mode}_ctas", 1) if comm else 1
     if bg and (
@@ -298,6 +336,8 @@ def _summarize(groups):
                 "waves_minus_one_slot_model",
             )
         }
+        if "fake_rank" in first:
+            row.update({field: first[field] for field in _FAKE_FIELDS})
         row.update(groups=len(records), valid_groups=sum(r["valid"] for r in records))
         valid = row["valid_groups"] == len(records)
         for field in first:
@@ -334,9 +374,11 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
     compute_sync = sync_modes.pop()
     rs_pause_position = _rs_pause_position(cfgs)
     variants = {cfg.get("comm_variant", "real") for cfg in cfgs.values()}
-    if variants not in ({"real"}, {"v6-fake"}):
+    if variants not in ({"real"}, {"v6-fake"}, {"v6-mixed"}):
         raise ValueError(f"Unknown or inconsistent communication variant: {variants}")
     comm_variant = variants.pop()
+    if comm_variant != "real":
+        _check_fake_ranks(cfgs, comm_variant)
     platforms = {cfg.get("platform", "gb200") for cfg in cfgs.values()}
     if platforms not in ({"h800"}, {"gb200"}):
         raise ValueError(f"Unknown or inconsistent GPU platform: {platforms}")
@@ -345,7 +387,7 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
         if platform == "h800":
             shape = _H800_SHAPES.get(cfg["variant"])
             if (
-                comm_variant != "v6-fake"
+                comm_variant == "real"
                 or compute_sync != "external_event"
                 or cfg["world"] not in (4, 8)
                 or set(cfgs) != set(range(cfg["world"]))
@@ -358,12 +400,6 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
                 or cfg.get("rmsnorm_bwd_margin") != 1
             ):
                 raise ValueError(f"Expected a complete H800 V6 margin-1 run, check rank {rank}")
-        if comm_variant == "v6-fake" and (
-            rs_pause_position != "after-stg"
-            or cfg.get("rs_pause_site") != "after-xor"
-            or any(mode == "ce_ag" for mode, _ in cfg["cases"])
-        ):
-            raise ValueError(f"Expected V6 after-XOR pause and no CE on rank {rank}")
         expected = _RMSNORM_SHAPES.get(cfg["variant"])
         if expected is not None and tuple(cfg["shape"]) != expected:
             raise ValueError(f"Unexpected {cfg['variant']} shape on rank {rank}: {cfg['shape']}, expected {expected}")
@@ -439,6 +475,8 @@ def _analyse_sqlite(path: Path, report: Path, nsys: str) -> None:
                 ce_granularity_bytes=value if ce else None,
                 ce_chunks=bg["chunks"] if ce else None,
             )
+            if comm_variant != "real":
+                label.update({field: cfg[field] for field in _FAKE_FIELDS})
             rows = _metrics(samples.pop(key, []), ops, 1e9 / cfg["metric_hz"], platform=platform)
             if writer is None:
                 writer = csv.DictWriter(f, fieldnames=[*label, *rows[0]])

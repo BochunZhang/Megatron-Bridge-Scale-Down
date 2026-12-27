@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -171,12 +172,17 @@ def _run(args, device, cleanup):
     os.environ["CE_HBM_EXPECTED_NCCL_LIB"] = os.environ["FSDP3_PERSISTENT_NCCL_LIB"]
     lib = _loaded_nccl()
     entry_bytes = bind_multimem_plan(lib, launch_first=True)
+    check_collective: Callable[[MultimemTask, dist.ProcessGroup], None]
     if args.fake_comm:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "05-fake-comm-influence-on-kernels"))
-        from fake_comm import check_collective, check_plan
+        from fake_comm import check_collective as check_fake_collective
+        from fake_comm import check_plan, resolve_fake_rank
 
         if args.rs_pause_position != "after-stg" or os.getenv("NCCL_MULTIMEM_FAKE_COMM") != "1":
             raise ValueError("V6 requires after-stg and NCCL_MULTIMEM_FAKE_COMM=1")
+        fake_rank = resolve_fake_rank(args.fake_rank, dist.get_world_size())
+        is_fake = fake_rank is None or rank == fake_rank
+        check_collective = partial(check_fake_collective, fake_rank=fake_rank)
     else:
         _bind_ce(lib)
         check_collective = _check_collective
@@ -221,18 +227,28 @@ def _run(args, device, cleanup):
         "plan_entry_bytes": entry_bytes,
     }
     if args.fake_comm:
-        cfg.update(comm_variant="v6-fake", rs_pause_site="after-xor")
+        cfg.update(
+            comm_variant="v6-fake" if fake_rank is None else "v6-mixed",
+            fake_rank="all" if fake_rank is None else fake_rank,
+            plan_specialized=os.getenv("NCCL_MULTIMEM_SPECIALIZE", "1") == "1",
+        )
     configs = [None] * cfg["world"]
     dist.all_gather_object(configs, cfg)
     if any(other != cfg for other in configs):
         raise ValueError("Inconsistent schedule, libraries or margins across nodes")
+    if args.fake_comm:
+        cfg.update(rank_is_fake=is_fake, rs_pause_site="after-xor" if is_fake else "after-stg")
     if tuple(cfg["nccl"][:3]) != (2, 32, 3) or cfg["gemm_margin"] != ("1" if reserve_gemm_sm else None):
         raise RuntimeError(f"Unexpected NCCL or GEMM configuration: {cfg}")
 
     options = dist.ProcessGroupNCCL.Options()
     options.config.blocking = 1
     group = dist.new_group(backend="nccl", device_id=device, pg_options=options)
+    if not isinstance(group, dist.ProcessGroup):
+        raise RuntimeError("Expected every global rank in the NCCL group")
     cleanup.callback(dist.destroy_process_group, group)
+    if group.rank() != rank or group.size() != cfg["world"]:
+        raise RuntimeError("Expected NCCL rank numbering to match the global ranks")
     comm, tasks = _symmetric_tasks(group, device, cfg["full_bytes"], cleanup)
     placeholder = SMPlaceholder(ctas["placeholder"], device)
     # Initialize the MCore graph wrapper import outside capture.
@@ -288,7 +304,7 @@ def _run(args, device, cleanup):
         task = tasks.get("ag" if mode == "ce_ag" else mode)
         if task is not None:
             if args.fake_comm:
-                check_plan(bytes(plan.tolist()), mode=mode, cycles=value)
+                check_plan(bytes(plan.tolist()), mode=mode, cycles=value, is_fake=is_fake)
             task.recv.fill_(-1)
         for output, _ in checks:
             output.fill_(float("nan"))
@@ -335,6 +351,7 @@ def main() -> None:
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--ce-granularity-bytes")
     backend.add_argument("--fake-comm", action="store_true")
+    parser.add_argument("--fake-rank", help="all (default) or one global rank for --fake-comm")
     for name in ("size-mib", "kernels", "groups", "warmup", "metric"):
         parser.add_argument(f"--{name}", type=int, required=True)
     for name in ("ag-cta", "rs-cta"):
@@ -342,6 +359,10 @@ def main() -> None:
     parser.add_argument("--rs-pause-position", choices=("before-stg", "after-stg"), required=True)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.fake_rank is None:
+        args.fake_rank = "all"
+    elif not args.fake_comm:
+        parser.error("--fake-rank requires --fake-comm")
     logging.basicConfig(level=logging.INFO)
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)

@@ -30,6 +30,10 @@ if [[ $phase == sdk ]]; then
 fi
 variants=(gemm_with_margin gemm_more_wave_with_margin rmsnorm rmsnorm_hidden)
 options=(--gpu 8 --cta 1)
+if (( $# > 2 )); then
+    [[ $# == 4 && $3 == --fake-rank ]] || { echo "Expected [--fake-rank all|N]" >&2; exit 2; }
+    options+=(--fake-rank "$4")
+fi
 if [[ $phase == profile-margin1 ]]; then
     # Match the short 04 sweep, but apply the pause to every rank.
     options+=(--pause 0,4096,8192,16384)

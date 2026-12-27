@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 comm=real
+fake_rank=all
 platform=gb200
 experiment=02-comm-influence-on-kernels
 if [[ $1 == --fake-comm ]]; then
@@ -78,7 +79,9 @@ while (( $# )); do
             echo "  [--size-mib 8192] [--groups 5] [--kernels 10] [--warmup 2] [--metric 100000]"
             echo "  [--nsys node0|all] [--report-only] [--results-root DIR] [--dry-run]"
             if [[ $comm == fake ]]; then
-                echo "  V6 fake AG/RS only. --rs-pause-position after-stg pauses after consuming LDMC in registers."
+                echo "  [--fake-rank all|N]  Fake AG/RS on all ranks (default) or global rank N. Other ranks use real AG/RS."
+                echo "  All ranks use the same pause. RS pauses after XOR on fake ranks and after STG on real ranks."
+                echo "  NCCL_MULTIMEM_SPECIALIZE=1 (default) uses BF16 Plans. Set 0 for generic Plans."
             else
                 echo "  [--rs-pause-position after-stg|before-stg]  default after-stg (V5), before-stg uses V4"
                 echo "  [--ce-granularity $ce_default]  per-rank bytes, KiB, MiB or GiB. 0 = whole shard"
@@ -91,6 +94,9 @@ while (( $# )); do
     [[ -n ${2:-} && $2 != --* ]] || fail "Missing value for $1"
     case $1 in
         --gpu|--gpus) gpu=$2 ;;
+        --fake-rank)
+            [[ $comm == fake ]] || fail "--fake-rank is only available in the 05 fake communication suite"
+            fake_rank=$2 ;;
         --nnode|--nnodes) nodes=$2 ;;
         --cta|--ctas) cta=$2 ;;
         --ag-cta|--ag-ctas) ag_cta=$2 ;;
@@ -118,9 +124,11 @@ fi
 if [[ $comm == fake ]]; then
     [[ -z $ce ]] || fail "CE granularity is not applicable to fake AG/RS"
     ce_default=
-    export NCCL_MULTIMEM_FAKE_COMM=1
+    export NCCL_MULTIMEM_FAKE_COMM=1 NCCL_MULTIMEM_FAKE_RANK=-1
+    export NCCL_MULTIMEM_SPECIALIZE=${NCCL_MULTIMEM_SPECIALIZE:-1}
+    [[ $NCCL_MULTIMEM_SPECIALIZE =~ ^[01]$ ]] || fail "Expected NCCL_MULTIMEM_SPECIALIZE=0 or 1"
 else
-    unset NCCL_MULTIMEM_FAKE_COMM
+    unset NCCL_MULTIMEM_FAKE_COMM NCCL_MULTIMEM_FAKE_RANK
 fi
 
 launch() {
@@ -142,6 +150,11 @@ launch() {
         64) ag_default=0,4096,6144,8192,10240,12288,13312; rs_default=0,6144,7168,7680,8192,8704 ;;
         *) fail "Expected --gpu 4|8|16|32|64 (total GPUs in one NVLS domain)" ;;
     esac
+    if [[ $fake_rank != all ]]; then
+        [[ $fake_rank =~ ^(0|[1-9][0-9]?)$ ]] && (( fake_rank < gpu )) ||
+            fail "Expected --fake-rank all or a global rank in [0, $((gpu - 1))]"
+        export NCCL_MULTIMEM_FAKE_RANK=$fake_rank
+    fi
     [[ $nodes =~ ^[1-9][0-9]?$ ]] && (( gpu % nodes == 0 )) || fail "--nnode must divide --gpu"
     per_node=$((gpu / nodes))
     ag_cta=${ag_cta:-$cta}
@@ -245,8 +258,15 @@ launch() {
         rmsnorm_hidden) echo "Hidden RMSNorm 4096x5120, target=$((sm_count - margin)) SM" ;;
     esac
     if [[ $comm == fake ]]; then
-        echo "solo -> placeholder -> fake AG($ag) -> fake RS($rs) [after-stg: after register XOR]"
-        comm_args=(--fake-comm)
+        if [[ $fake_rank == all ]]; then
+            echo "solo -> placeholder -> fake AG($ag) -> fake RS($rs) [after-stg: after register XOR]"
+            rs_sites="rs_pause_site=after-xor"
+        else
+            echo "solo -> placeholder -> AG($ag) -> RS($rs) [fake on global rank $fake_rank, real on all others]"
+            rs_sites="fake_rs_pause_site=after-xor real_rs_pause_site=after-stg"
+        fi
+        echo "NCCL_MULTIMEM_SPECIALIZE=$NCCL_MULTIMEM_SPECIALIZE"
+        comm_args=(--fake-comm --fake-rank "$fake_rank")
     else
         echo "solo -> placeholder -> AG($ag) -> RS($rs) -> CE AG($ce_labels)"
         echo "CE direct multicast, 0 CTA, NCCL_CE_MC_SELF_IMPORT=1, shard=$shard B, granularity bytes=$ce_bytes"
@@ -262,6 +282,16 @@ launch() {
         [[ $model == *"$model_name"* && $visible == "$per_node" ]] || fail "Expected $per_node visible $model_name GPUs, got $inventory"
         stage=nccl
         check_benchmark_nccl "$platform"
+        if [[ $fake_rank != all ]] && ! LC_ALL=C grep -aqF 'NCCL_MULTIMEM_FAKE_RANK' "$FSDP3_PERSISTENT_NCCL_LIB"; then
+            fail "This library lacks --fake-rank support. Rebuild with install/install-nccl-2.32.3-persistent-fake-comm.sh"
+        fi
+        if [[ $comm == fake && ${NCCL_MULTIMEM_SPECIALIZE:-} == 1 ]]; then
+            # Earlier aligned builds already contain the SPECIALIZE parameter, but no BF16 kernels.
+            for role in Fake Real; do
+                LC_ALL=C grep -aqF "Persistent_Multimem_Plan_${role}_BF16" "$FSDP3_PERSISTENT_NCCL_LIB" ||
+                    fail "Missing $role BF16 Plan. Rebuild with install/install-nccl-2.32.3-persistent-fake-comm.sh in a fresh --dest"
+            done
+        fi
         if (( nodes > 1 )); then
             stage=gloo
             source "$common/gloo_socket_ifname.sh"
@@ -275,6 +305,7 @@ launch() {
     out="$base_dir/dp$gpu-$cta_tag-$RUN_TIME/node$NODE_RANK"
     report="$out/$platform-$variant-dp$gpu-$cta_tag-$rs_pause_position-node$NODE_RANK"
     if [[ $comm == fake ]]; then report+="-v6-fake"; fi
+    if [[ $fake_rank != all ]]; then report+="-rank$fake_rank"; fi
     command=()
     if $profile; then
         metric_devices=all
@@ -301,7 +332,7 @@ launch() {
     rmdir "$startup_dir" || echo "Startup directory retained: $startup_dir" >&2
     echo "Results: $out"
     echo "Log: $log_file"
-    prepare_launch_sync "comm=$persistent_version ce=$ce_bytes"
+    prepare_launch_sync "comm=$persistent_version ce=$ce_bytes fake_rank=$fake_rank"
     stage=metadata
     export PYTHONPATH="$MEGATRON_LM_DIR${PYTHONPATH:+:$PYTHONPATH}"
     export LD_PRELOAD="$FSDP3_PERSISTENT_NCCL_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -315,7 +346,9 @@ launch() {
         echo "FSDP3_PERSISTENT_NCCL_LIB=$FSDP3_PERSISTENT_NCCL_LIB"
         echo "rs_pause_position=$rs_pause_position persistent_version=$persistent_version"
         echo "$persistent_launch_info"
-        if [[ $comm == fake ]]; then echo "NCCL_MULTIMEM_FAKE_COMM=1 rs_pause_site=after-xor"; fi
+        if [[ $comm == fake ]]; then
+            echo "NCCL_MULTIMEM_FAKE_COMM=1 $rs_sites NCCL_MULTIMEM_FAKE_RANK=$NCCL_MULTIMEM_FAKE_RANK"
+        fi
         echo "NCCL_CE_MC_SELF_IMPORT=$NCCL_CE_MC_SELF_IMPORT NCCL_ENQUEUE_REARCH_ENABLE=$NCCL_ENQUEUE_REARCH_ENABLE"
         echo "MEGATRON_LM_DIR=$MEGATRON_LM_DIR"
         echo "NVTE_EXT_MARGIN_SM=${NVTE_EXT_MARGIN_SM:-unset} NVTE_FWD_LAYERNORM_SM_MARGIN=$margin"
