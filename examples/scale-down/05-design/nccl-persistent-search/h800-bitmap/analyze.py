@@ -68,7 +68,10 @@ def trial(rows: list[dict]) -> dict:
             record[f"{name}{suffix}_ns"] = max(0, latency)
     record["local_stop_ns"] = max(r["seen_ns"] for r in rows if r["rank"] == 0) - t0
     record["remote_stop_ns"] = max(sum(limits(r, "seen_ns")) / 2 for r in rows if r["rank"] != 0)
-    record["resume_ns"] = max(sum(limits(r, "next_ns")) / 2 for r in rows) + t0 - head["clear_ns"]
+    # Subtract absolute GPU timestamps as integers before introducing a float.
+    # At ~1.8e18 ns a double cannot resolve individual timer ticks.
+    clear_delay = head["clear_ns"] - t0
+    record["resume_ns"] = max(sum(limits(r, "next_ns")) for r in rows) / 2 - clear_delay
     record["clock_span_ns"] = max(max(r["pre_hi"], r["post_hi"]) - min(r["pre_lo"], r["post_lo"]) for r in rows)
     return record
 
