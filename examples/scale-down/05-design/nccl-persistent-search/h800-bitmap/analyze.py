@@ -308,6 +308,102 @@ def analyze_baseline(directory: Path) -> None:
     _write(directory / "summary.csv", summary)
 
 
+def flag_trial(rows: list[dict]) -> dict:
+    """Bound the group last issue and last observed pause relative to the GPU 0 write."""
+    _check_coverage(rows, 4)
+    h = rows[0]
+    common = ("pre_write", "work_begin", "work_end", "or_begin", "or_end", "and_begin", "and_end", "jitter")
+    if not 0 < h["pre_write"] <= h["work_begin"] <= h["work_end"] - 500_000:
+        raise ValueError("Bad stream timestamps")
+    if h["or_begin"] and not (
+        h["pre_write"] <= h["or_begin"] <= h["or_end"] <= h["and_begin"] <= h["and_end"]
+        and h["work_end"] <= h["and_begin"]
+    ):
+        raise ValueError("Bad publication order")
+    observed = []
+    for r in rows:
+        if (
+            any(r[k] != h[k] for k in common)
+            or r["completed"] != TILES
+            or r["reads"] < TILES
+            or r["abort_reads"]
+            or r["pre_lo"] > r["pre_hi"]
+            or r["post_lo"] > r["post_hi"]
+        ):
+            raise ValueError("Bad flag replay or calibration")
+        if not r["seen"]:
+            continue
+        if not (0 < r["last"] <= r["seen"] < r["resume"] <= r["next"] and 0 < r["tile"] == r["resumed_tile"] < TILES):
+            raise ValueError("Bad flag checkpoint")
+        observed.append(r)
+    result = dict(observed=len(observed), status="miss")
+    if not h["or_begin"] or len(observed) != len(rows):
+        return result
+
+    # Use integer differences before converting epoch-scale timers to floats.
+    t0 = h["pre_write"]
+    width = min(h["work_begin"], h["or_begin"]) - t0
+    result["write_span_ns"] = width
+    result["publish_ns"] = h["or_begin"] - t0 - width / 2
+
+    def bounds(row: dict, field: str) -> tuple[int, int]:
+        dt = row[field] - t0
+        return dt + min(row["pre_lo"], row["post_lo"]), dt + max(row["pre_hi"], row["post_hi"])
+
+    if any(bounds(r, "seen")[1] < 0 or bounds(r, "resume")[1] < h["work_end"] - t0 for r in rows):
+        raise ValueError("Clock calibration violates causality")
+    for field, metric in (("last", "issue_tail"), ("seen", "stop")):
+        spans = [bounds(r, field) for r in rows]
+        result[metric + "_lo_ns"] = max(0, max(lo for lo, hi in spans) - width)
+        result[metric + "_hi_ns"] = max(0, max(hi for lo, hi in spans))
+        result[metric + "_ns"] = max(0, (max(lo + hi for lo, hi in spans) - width) / 2)
+    result["status"] = "ok" if result["stop_hi_ns"] < h["work_end"] - t0 else "uncertain_or_late"
+    return result
+
+
+def analyze_flag(directory: Path) -> None:
+    """Keep missed or late requests in the denominator and separate from latency samples."""
+    trials = {}
+    with (directory / "flag.csv").open(newline="") as f:
+        rows = ({k: v if k == "op" else int(v) for k, v in r.items()} for r in csv.DictReader(f))
+        for key, group in groupby(rows, lambda r: (r["op"], r["cycles"], r["repeat"])):
+            if key in trials:
+                raise ValueError("Duplicate flag trial")
+            trials[key] = flag_trial(list(group))
+    if trials.keys() != set(product(OPS, SMOKE_DELAYS, range(REPEATS))):
+        raise ValueError("Incomplete flag matrix")
+    _write(directory / "trials.csv", [dict(op=o, cycles=c, repeat=i, **v) for (o, c, i), v in trials.items()])
+    summary = []
+    for op, cycles in product(OPS, SMOKE_DELAYS):
+        group = [trials[op, cycles, i] for i in range(REPEATS)]
+        valid = [r for r in group if r["status"] == "ok"]
+        row = dict(
+            op=op,
+            cycles=cycles,
+            n=REPEATS,
+            valid=len(valid),
+            miss=sum(r["status"] == "miss" for r in group),
+            uncertain_or_late=sum(r["status"] == "uncertain_or_late" for r in group),
+        )
+        if valid:
+            for k in (
+                "issue_tail_ns",
+                "issue_tail_lo_ns",
+                "issue_tail_hi_ns",
+                "stop_ns",
+                "stop_lo_ns",
+                "stop_hi_ns",
+                "write_span_ns",
+                "publish_ns",
+            ):
+                values = [r[k] for r in valid]
+                row[k + "_p50"] = median(values)
+                if len(values) > 1:
+                    row[k + "_p95"] = quantiles(values, n=100, method="inclusive")[94]
+        summary.append(row)
+    _write(directory / "summary.csv", summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
@@ -315,8 +411,11 @@ if __name__ == "__main__":
     profile.add_argument("--smoke-gpus", type=int, choices=(4, 8))
     profile.add_argument("--cost", action="store_true")
     profile.add_argument("--baseline", action="store_true")
+    profile.add_argument("--flag", action="store_true")
     args = parser.parse_args()
-    if args.baseline:
+    if args.flag:
+        analyze_flag(args.directory)
+    elif args.baseline:
         analyze_baseline(args.directory)
     elif args.cost:
         analyze_cost(args.directory)

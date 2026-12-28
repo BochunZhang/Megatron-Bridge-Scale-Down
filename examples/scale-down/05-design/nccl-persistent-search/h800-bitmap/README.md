@@ -1,5 +1,15 @@
 # H800 persistent AG / RS 位图暂停与断点续传
 
+## GPU 0 写本地 flag 到全组停发
+
+在七个提交参数后追加 `--flag`。单机 4 卡，每卡 1 CTA、16 warp，分片 128 MiB。通信以 CUDA Graph 和 RecordFirst 启动，保留 LSA 同步。独立通信实验不含模型层和 RMSNorm，层间 strong sync 和 SM margin 不适用。两个方向各测 0、2,816、8,192 和 16,384 cycles，每个条件预热一次后测 60 轮。周期内连续读取本地 flag 和位图，暂停期间不读主机标志，连续阻塞 10 秒即 trap，保留错误并终止测试。
+
+等全部 warp 各发出首块后，GPU 0 的独立非阻塞流抖动 10–50 µs，执行 `cuStreamWriteValue32(1)`、约 500 µs 的合成占位 kernel 和 `cuStreamWriteValue32(0)`。控制流在通信图外提交，不等待暂停 ACK。每卡只有线程 0 能在本地 flag 边沿执行组播 OR 和 AND 清位。flag 与 bitmap 在同一 256 B L2 优先保留窗口的不同缓存行，只有位图使用组播地址。该实验限单次早期请求，未覆盖发布 warp 提前结束或多次并发请求。
+
+驱动写操作没有返回 GPU 时间戳。以写入前的就绪 kernel 末次读表为下界，以业务 kernel 开始和发布者观察到 flag 后准备执行 OR 两者较早值为上界。保留每卡前后两组 32 次握手的校时包络。先做整数时间差，每次取全组最大，再汇总中位数和 P95。`write_span_ns` 为起点区间宽度，`*_lo_ns` 和 `*_hi_ns` 为联合计时区间，中心值使用时间戳中点估计。
+
+主指标 `issue_tail_ns` 取置位后最后一批 STMC 或 LDMC 发出标记的正尾部，`stop_ns` 取全部 64 个 warp 进入暂停的最晚标记，均不代表 NVLink 在途数据已排空。保留 `flag.csv` 逐 warp 原始值。漏检和不能确认在业务结束前全组暂停的回放在 `trials.csv` 中标记，在 `summary.csv` 单独计数，不计入有效延迟。每次检查续传游标、全部输出及 flag 和位图复位。
+
 ## 四卡原始 Plan 与主机标志对照
 
 追加 `--baseline`，沿用四卡短测的分片、CTA、CUDA Graph、通信优先和全量输出校验。没有训练层或 RMSNorm，层间 strong sync 与 SM margin 不适用。每次都不置位。在同一个 BF16 Plan 中，`raw` 将控制表设为空，零周期走 SymkUnpaced，非零周期走固定等待，均无核内探针。其余路径保留控制表。`clock` 跳过位图，`full` 执行完整读取。两者在每个 tile 前都读取 NCCL 的主机映射 abort 标志。后缀 `64gap` 仅在此诊断中将该检查改为每 64 个 tile 一次，可能延迟取消响应，发生等待重试时仍逐次检查。原始 Plan 与探针共用二进制，因此资源占用可能有别于独立编译的生产版。

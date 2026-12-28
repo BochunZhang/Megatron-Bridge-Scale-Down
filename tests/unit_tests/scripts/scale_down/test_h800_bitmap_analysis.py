@@ -16,6 +16,54 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+def test_stream_flag_bounds_and_misses() -> None:
+    """A rank offset and a bracketed stream write both contribute to the interval."""
+    epoch = 1_800_000_000_000_000_000
+    rows = []
+    for rank, warp in product(range(4), range(16)):
+        offset = rank * 1000
+        t = epoch - offset
+        rows.append(
+            dict(
+                rank=rank,
+                warp=warp,
+                jitter=10000,
+                pre_write=epoch,
+                work_begin=epoch + 600,
+                work_end=epoch + 500600,
+                or_begin=epoch + 400,
+                or_end=epoch + 800,
+                and_begin=epoch + 501000,
+                and_end=epoch + 502000,
+                pre_lo=offset - 20,
+                pre_hi=offset + 20,
+                post_lo=offset - 10,
+                post_hi=offset + 10,
+                completed=2048,
+                reads=2048,
+                abort_reads=0,
+                last=t + 1000 + rank * 100,
+                seen=t + 3000 + rank * 100,
+                resume=t + 503000,
+                next=t + 504000,
+                tile=5,
+                resumed_tile=5,
+            )
+        )
+    trial = ANALYSIS["flag_trial"]
+    result = trial(rows)
+    assert result["status"] == "ok" and result["observed"] == 64
+    assert (result["issue_tail_lo_ns"], result["issue_tail_ns"], result["issue_tail_hi_ns"]) == (880, 1100, 1320)
+    assert result["stop_ns"] == 3100 and result["write_span_ns"] == 400
+    rows[-1]["seen"] = epoch - 3000 + 500599
+    assert trial(rows)["status"] == "uncertain_or_late"
+    rows[-1]["seen"] = 0
+    assert trial(rows) == {"observed": 63, "status": "miss"}
+    rows[0]["abort_reads"] = 1
+    with pytest.raises(ValueError, match="Bad flag replay"):
+        trial(rows)
+
+
 def test_external_event_baseline(tmp_path: Path) -> None:
     modes = ("raw", "clock", "clock64gap", "full", "full64gap")
     with (tmp_path / "events.csv").open("w") as f:

@@ -215,7 +215,7 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..91a40dd8
+index 00000000..4e45829d
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,768 @@
@@ -269,7 +269,7 @@ index 00000000..91a40dd8
 +}
 +
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 4; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 5; }
 +#endif
 +
 +namespace {
@@ -1200,10 +1200,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..114c0ce4
+index 00000000..8fb93351
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,270 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1227,6 +1227,7 @@ index 00000000..114c0ce4
 +  unsigned pollGap = BitmapBoundaryOnly, reads = 0;
 +  BitmapRead readMode = BitmapRead::Full;
 +  unsigned sparseAbort = 0, abortReads = 0;
++  bool published = false;
 +  __device__ __forceinline__ uint64_t timestamp() const {
 +    uint64_t t;
 +    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
@@ -1236,6 +1237,54 @@ index 00000000..114c0ce4
 +    asm volatile("st.release.sys.global.u32 [%0],%1;" ::
 +      "l"(probe->acknowledgements + threadIdx.x/32), "r"(value) : "memory");
 +  }
++  // One CTA per rank. Only lane 0 of warp 0 may change its rank's bit.
++  __device__ __forceinline__ void streamGate(unsigned long long start) {
++    auto& cp = probe->worker[threadIdx.x/32];
++    uint64_t blocked = 0;
++    for (;;) {
++      unsigned local;
++      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(local) : "l"(control->marker) : "memory");
++      if (threadIdx.x == 0 && bool(local) != published) {
++        const auto t = timestamp();
++        asm volatile("fence.proxy.alias;" ::: "memory");
++        if (local) {
++          asm volatile("multimem.red.release.sys.global.or.b64 [%0], %1;" ::
++                       "l"(probe->multicast), "l"(probe->bit) : "memory");
++        } else {
++          asm volatile("multimem.red.release.sys.global.and.b64 [%0], %1;" ::
++                       "l"(probe->multicast), "l"(~probe->bit) : "memory");
++        }
++        asm volatile("fence.proxy.alias;" ::: "memory");
++        const auto done = timestamp();
++        if (local) { probe->orStart = t; probe->orEnd = done; }
++        else { probe->andStart = t; probe->andEnd = done; }
++        published = bool(local);
++      }
++      uint64_t mask;
++      asm volatile("fence.proxy.alias;" ::: "memory");
++      asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++      ++reads;
++      if (local || mask) {
++        const auto t = timestamp();
++        if (!blocked) {
++          blocked = t;
++          if (cp.parked) asm volatile("trap;"); // one request per replay
++          cp.parked = t;
++          cp.lastIssue = last;
++          cp.nextTile = total-left;
++          cp.total = total;
++        }
++        if (t-blocked >= 10000000000ull) asm volatile("trap;");
++        continue;
++      }
++      if (wait && clock64()-start < wait) continue;
++      if (blocked) {
++        cp.resumed = timestamp();
++        cp.resumedTile = total-left;
++      }
++      return;
++    }
++  }
 +#endif
 +
 +  __device__ __forceinline__ void before() {
@@ -1244,6 +1293,13 @@ index 00000000..114c0ce4
 +    // Probe inputs consist only of complete 4 KiB tiles. Converge all 32
 +    // lanes after the leader's timestamp/notification before advancing.
 +    if (probe) __syncwarp();
++    if (control->fastCycles == BitmapProbeMode && control->marker) {
++      if (!probe) return; // searchSlice binds the probe before the first tile
++      if (!(threadIdx.x & 31)) streamGate(clock64());
++      __syncwarp();
++      wait = cycles;
++      return;
++    }
 +    const unsigned mask = probe ? 0xffffffffu : __activemask();
 +#else
 +    const unsigned mask = __activemask();
@@ -2010,10 +2066,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..80dd1f56
+index 00000000..9f7452ca
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2051,6 +2107,8 @@ index 00000000..80dd1f56
 +  BitmapRead readMode;
 +  uint32_t sparseAbort;  // Non-publishing diagnostic replays only.
 +  BitmapCheckpoint worker[16];
++  uint64_t* multicast;
++  uint64_t bit, orStart, orEnd, andStart, andEnd;
 +};
 diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h
 new file mode 100644

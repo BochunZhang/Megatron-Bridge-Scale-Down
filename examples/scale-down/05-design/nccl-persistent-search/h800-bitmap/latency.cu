@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Single-process, peer-clock calibrated test of the actual persistent Plan.
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <nccl.h>
@@ -37,6 +38,7 @@ struct Policy {
   bool suspend;
   BitmapRead readMode=BitmapRead::Full;
   bool sparseAbort=false, raw=false;
+  bool streamFlag=false;
 };
 constexpr Policy Boundary{"poll",BitmapBoundaryOnly,false}, Exit{"exit",BitmapBoundaryOnly,true};
 constexpr Policy Continuous{"continuous",0,false}, Periodic{"periodic",1024,false};
@@ -55,7 +57,8 @@ struct Rank {
   ncclDevComm_t dev{};
   ncclWindow_t dataWindow,bitmapWindow;
   T *full,*local;
-  uint64_t* bitmap;
+  uint64_t *bitmap,*multicast;
+  uint32_t* flag;
   unsigned *refs,*errors;
   BitmapProbe* probe;
   SearchControl* table;
@@ -105,19 +108,39 @@ __global__ void calibrate(Ping* all) {
     }
   }
 }
-__global__ void waitWorkers(Control* c,unsigned expected) {
+__global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false) {
   const auto base=now();
   for(;;) {
     bool ok=true;
     for(int i=0;i<N*W;i++) if(get(c->ack+i)!=expected) ok=false;
     if(ok) break;
-    if(now()-base>Timeout) { c->error=expected; return; }
+    if(now()-base>(stamp?10000000000ull:Timeout)) { c->error=expected; return; }
     __nanosleep(64);
   }
   const auto t=now();
   if(expected==2) c->allSeen=t;
   const auto hold=expected==1 ? c->jitter : 25000u;
   while(now()-t<hold) {}
+  if(stamp) c->set[0]=now();
+}
+
+// The write is ordered between the last ready timestamp and the first
+// foreground timestamp. There is deliberately no pause ACK dependency.
+__global__ void foreground(Control* c) {
+  const auto start=now();
+  c->set[1]=start;
+  while(now()-start<500000ull) {}
+  c->clear[0]=now();
+}
+
+void writeFlag(Rank& r,unsigned value) {
+  auto status=cuStreamWriteValue32(r.control,reinterpret_cast<CUdeviceptr>(r.flag),value,0);
+  if(status!=CUDA_SUCCESS) {
+    const char* message=nullptr;
+    cuGetErrorString(status,&message);
+    std::fprintf(stderr,"cuStreamWriteValue32(%u): %d %s\n",value,int(status),message?message:"");
+    std::exit(3);
+  }
 }
 
 __device__ int value(int peer, size_t idx, unsigned seed) {
@@ -164,7 +187,7 @@ std::array<Ping,N> clocks(Team& team, Ping* p) {
   return result;
 }
 
-void capture(Rank& r,int rank,bool rs,bool trigger,Control* control) {
+void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t window) {
   const size_t bytes=ncclMultimemPlanEntrySize();
   void* host;
   CUDA(cudaMallocHost(&host,bytes));
@@ -199,12 +222,12 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control) {
   CUDA(cudaGraphNodeGetType(kernel,&type));
   CHECK(type==cudaGraphNodeTypeKernel);
   cudaKernelNodeAttrValue attr{};
-  attr.accessPolicyWindow={r.bitmap,128,1.0f,cudaAccessPropertyPersisting,cudaAccessPropertyNormal};
+  attr.accessPolicyWindow={r.bitmap,window,1.0f,cudaAccessPropertyPersisting,cudaAccessPropertyNormal};
   CUDA(cudaGraphKernelNodeSetAttribute(kernel,cudaKernelNodeAttributeAccessPolicyWindow,&attr));
   cudaKernelNodeAttrValue readback{};
   CUDA(cudaGraphKernelNodeGetAttribute(kernel,cudaKernelNodeAttributeAccessPolicyWindow,&readback));
   auto a=readback.accessPolicyWindow;
-  CHECK(a.base_ptr==r.bitmap && a.num_bytes==128 && a.hitRatio==1.0f && a.hitProp==cudaAccessPropertyPersisting);
+  CHECK(a.base_ptr==r.bitmap && a.num_bytes==window && a.hitRatio==1.0f && a.hitProp==cudaAccessPropertyPersisting);
   CUDA(cudaGraphInstantiate(&r.graphs[rs][trigger],graph,0));
   CUDA(cudaGraphDestroy(graph));
   CUDA(cudaMemcpy(r.entries[rs],host,bytes,cudaMemcpyHostToDevice));
@@ -212,21 +235,22 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control) {
   NCCL(ncclMultimemPlanSetControls(r.entries[rs],bytes,r.table,1,r.stream));
 }
 
-void initialize(Team& team,Control*& control,Ping*& clock) {
+void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
+  const size_t window=streamFlag?256:128;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==4);
+  CHECK(devices==N && ncclMultimemProbeVersion()==5);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
     CUDA(cudaGetDeviceProperties(&props,i));
-    CHECK(std::strstr(props.name,"H800") && props.persistingL2CacheMaxSize>0 && props.accessPolicyMaxWindowSize>=128);
+    CHECK(std::strstr(props.name,"H800") && props.persistingL2CacheMaxSize>0 && props.accessPolicyMaxWindowSize>=window);
     const size_t request=std::min<size_t>(props.persistingL2CacheMaxSize,1u<<20);
     CUDA(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,request));
     size_t actual;
     CUDA(cudaDeviceGetLimit(&actual,cudaLimitPersistingL2CacheSize));
-    CHECK(actual>=128);
-    std::printf("rank=%d device=%s l2_set_aside=%zu access_window=128 hit_ratio=1\n",i,props.name,actual);
+    CHECK(actual>=window);
+    std::printf("rank=%d device=%s l2_set_aside=%zu access_window=%zu hit_ratio=1\n",i,props.name,actual,window);
     if(i) {
       auto status=cudaDeviceEnablePeerAccess(0,0);
       if(status==cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError(); else CUDA(status);
@@ -258,6 +282,10 @@ void initialize(Team& team,Control*& control,Ping*& clock) {
     CUDA(cudaMemsetAsync(r.bitmap,0,4096,r.stream));
     SearchControl row{};
     row.replica=r.bitmap;
+    if(streamFlag) {
+      r.flag=reinterpret_cast<uint32_t*>(r.bitmap+16);
+      row.marker=r.flag;
+    }
     row.fastCycles=BitmapProbeMode;
     row.regions=reinterpret_cast<const SearchRegion*>(r.probe);
     row.shardBytes=Bytes;
@@ -284,17 +312,33 @@ void initialize(Team& team,Control*& control,Ping*& clock) {
   NCCL(ncclGroupEnd());
   for(int i=0;i<N;i++) {
     CUDA(cudaSetDevice(i));
-    for(bool rs:{false,true}) for(bool trigger:{false,true}) capture(team[i],i,rs,trigger,control);
+    auto& r=team[i];
+    if(streamFlag) NCCL(ncclGetMultimemDevicePointer(r.bitmapWindow,0,r.dev.lsaMultimem,(void**)&r.multicast));
+    for(bool rs:{false,true}) for(bool trigger:{false,true}) {
+      if(streamFlag && trigger) continue;
+      capture(r,i,rs,trigger,control,window);
+    }
   }
 }
 
-void replay(Team& team, bool rs, bool trigger, bool timed=false) {
+void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request=nullptr) {
   for(int i=N-1;i>=0;--i) {
     CUDA(cudaSetDevice(i));
     auto& r=team[i];
     if(timed) CUDA(cudaEventRecord(r.begin,r.stream));
     CUDA(cudaGraphLaunch(r.graphs[rs][trigger],r.stream));
     if(timed) CUDA(cudaEventRecord(r.end,r.stream));
+  }
+  if(request) {
+    auto& r=team[0];
+    CUDA(cudaSetDevice(0));
+    waitWorkers<<<1,1,0,r.control>>>(request,1,true);
+    CUDA(cudaGetLastError());
+    writeFlag(r,1);
+    foreground<<<1,1,0,r.control>>>(request);
+    CUDA(cudaGetLastError());
+    writeFlag(r,0);
+    CUDA(cudaStreamSynchronize(r.control));
   }
   sync(team);
 }
@@ -319,6 +363,11 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     probe.pollGap=policy.gap;
     probe.readMode=policy.readMode;
     probe.sparseAbort=policy.sparseAbort;
+    if(policy.streamFlag) {
+      CHECK(!trigger && !timed && !suspend && r.multicast && policy.gap==0);
+      probe.multicast=r.multicast;
+      probe.bit=uint64_t(1)<<i;
+    }
     if(timed) {
       // The captured kernel reads the Plan descriptor on every replay.
       NCCL(ncclMultimemPlanSetControls(r.entries[rs],ncclMultimemPlanEntrySize(),
@@ -335,12 +384,14 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   }
   sync(team);
   auto pre=clocks(team,clock);
-  replay(team,rs,trigger,timed);
+  replay(team,rs,trigger,timed,policy.streamFlag?device:nullptr);
   auto post=clocks(team,clock);
   CUDA(cudaSetDevice(0));
   CUDA(cudaMemcpy(&c,device,sizeof(c),cudaMemcpyDeviceToHost));
   if(c.error) std::fprintf(stderr,"Worker handshake timeout phase=%u op=%s cycles=%u repeat=%d\n",c.error,rs?"rs":"ag",cycles,repeat);
-  if(trigger) {
+  if(policy.streamFlag) {
+    CHECK(!c.error && c.set[0] && c.set[0]<=c.set[1] && c.set[1]+500000<=c.clear[0]);
+  } else if(trigger) {
     CHECK(c.error==0 && c.set[0]<=c.set[1] && c.set[1]<=c.allSeen && c.allSeen+25000<=c.clear[0]);
   } else {
     CHECK(!c.error && !c.set[0] && !c.allSeen && !c.clear[0]);
@@ -355,6 +406,11 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CUDA(cudaMemcpy(&mask,r.bitmap,sizeof(mask),cudaMemcpyDeviceToHost));
     CUDA(cudaMemcpy(&refs,r.refs,sizeof(refs),cudaMemcpyDeviceToHost));
     CHECK(!mask && !refs);
+    if(policy.streamFlag) {
+      unsigned flag=1;
+      CUDA(cudaMemcpy(&flag,r.flag,sizeof(flag),cudaMemcpyDeviceToHost));
+      CHECK(!flag);
+    }
     if(suspend) {
       CUDA(cudaMemcpy(&history[i],r.probe,sizeof(BitmapProbe),cudaMemcpyDeviceToHost));
       for(auto& w:history[i].worker) CHECK(w.parked && !w.resumed && !w.completed && w.nextTile>0 && w.nextTile<w.total);
@@ -380,6 +436,24 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
+    if(policy.streamFlag) {
+      const auto& pub=history[0];
+      if(i) CHECK(!probe.orStart && !probe.andStart);
+      if(!i && pub.orStart) CHECK(c.set[0]<=pub.orStart && pub.orStart<=pub.orEnd &&
+                                  pub.orEnd<=pub.andStart && c.clear[0]<=pub.andStart && pub.andStart<=pub.andEnd);
+      for(int w=0;w<W;++w) {
+        const auto& x=probe.worker[w];
+        CHECK(!x.abortReads && x.first && x.completed==Bytes/(4096*W) && x.reads>=x.completed);
+        if(x.parked) CHECK(x.first<=x.lastIssue && x.lastIssue<=x.parked && x.parked<x.resumed &&
+                           x.resumed<=x.nextIssue && x.nextTile && x.nextTile==x.resumedTile && x.nextTile<x.completed);
+        if(repeat>=0) std::fprintf(out,
+          "%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u\n",
+          rs?"rs":"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
+          c.set[0],c.set[1],c.clear[0],pub.orStart,pub.orEnd,pub.andStart,pub.andEnd,
+          x.lastIssue,x.parked,x.resumed,x.nextIssue,x.nextTile,x.resumedTile,x.completed,x.reads,x.abortReads);
+      }
+      continue;
+    }
     if(timed) {
       float ms=0;
       CUDA(cudaEventElapsedTime(&ms,r.begin,r.end));
@@ -435,12 +509,13 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
 
 int main(int argc,char** argv) {
   CHECK(argc==2 || argc==3);
+  const bool streamFlag=argc==3 && !std::strcmp(argv[1],"--flag");
   const bool timed=argc==3 && !std::strcmp(argv[1],"--baseline");
   const bool cost=timed || (argc==3 && !std::strcmp(argv[1],"--cost"));
-  const bool smoke=argc==3 && !cost;
-  CHECK(cost ? N==4 : (smoke || N==8));
+  const bool smoke=argc==3 && !cost && !streamFlag;
+  CHECK((cost || streamFlag) ? N==4 : (smoke || N==8));
   std::setvbuf(stdout,nullptr,_IOLBF,0);
-  FILE* out=std::fopen(argv[cost?2:1],"wx");
+  FILE* out=std::fopen(argv[(cost||streamFlag)?2:1],"wx");
   CHECK(out);
   FILE* quiet=nullptr;
   if(smoke || cost) {
@@ -449,19 +524,32 @@ int main(int argc,char** argv) {
     if(timed) std::fputs("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n",quiet);
     else std::fputs("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n",quiet);
   }
-  if(!cost) std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
+  if(streamFlag) std::fputs("op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,pre_write,work_begin,work_end,or_begin,or_end,and_begin,and_end,last,seen,resume,next,tile,resumed_tile,completed,reads,abort_reads\n",out);
+  else if(!cost) std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
   Team team{};
   Control* control;
   Ping* clock;
-  initialize(team,control,clock);
+  initialize(team,control,clock,streamFlag);
   std::printf("BITMAP_MEASURE_START epoch=%ld gpus=%d smoke=%d\n",long(std::time(nullptr)),N,int(smoke));
   std::mt19937 gen(20261228);
   unsigned seed=0;
   struct Case {unsigned delay; Policy policy;};
   std::vector<Case> cases;
-  if(!smoke && !cost) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
+  if(!smoke && !cost && !streamFlag) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
   for(int rep=-1;rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
+    if(streamFlag) {
+      std::shuffle(delays.begin(),delays.end(),gen);
+      const Policy dual{"flag",0,false,BitmapRead::Full,false,false,true};
+      for(unsigned cycles:delays) {
+        unsigned jitter=10000+gen()%40001;
+        const bool rsFirst=(rep+1)%2;
+        for(bool rs:{rsFirst,!rsFirst}) {
+          std::printf("TRIAL repeat=%d mode=flag cycles=%u op=%s\n",rep,cycles,rs?"rs":"ag");
+          trial(team,control,clock,out,rep,rs,cycles,dual,jitter,++seed,false);
+        }
+      }
+    }
     if(smoke || cost) {
       std::shuffle(delays.begin(),delays.end(),gen);
       for(unsigned cycles:delays) {
@@ -505,7 +593,7 @@ int main(int argc,char** argv) {
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     auto& r=team[i];
-    for(auto& pair:r.graphs) for(auto g:pair) CUDA(cudaGraphExecDestroy(g));
+    for(auto& pair:r.graphs) for(auto g:pair) if(g) CUDA(cudaGraphExecDestroy(g));
     NCCL(ncclDevCommDestroy(r.comm,&r.dev));
   }
   NCCL(ncclGroupEnd());

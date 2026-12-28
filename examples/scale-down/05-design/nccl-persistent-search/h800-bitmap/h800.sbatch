@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -46,7 +46,8 @@ if [[ $phase == build ]]; then
         --arch sm_90 --jobs 8 --bitmap-probe --dest "$job/sdk" --host-test
     stage probe-build
     nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -DBITMAP_GPUS="$gpus" -I"$prefix/include" -I"$job/sdk/src/include" \
-        "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl -o "$job/latency"
+        "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
+        -L"$CUDA_HOME/lib64/stubs" -lcuda -o "$job/latency"
     sha256sum "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2" "$job/latency" "$patch" >sdk.sha256
     export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$job/stubs"
 else
@@ -111,6 +112,10 @@ elif [[ $profile == baseline ]]; then
     latency_args=(--baseline "$job/events.csv")
     analysis_args=("$job" --baseline)
     outputs=(events.csv trials.csv summary.csv)
+elif [[ $profile == flag ]]; then
+    latency_args=(--flag "$job/flag.csv")
+    analysis_args=("$job" --flag)
+    outputs=(flag.csv trials.csv summary.csv)
 fi
 rc=0
 "$job/latency" "${latency_args[@]}" || rc=$?
