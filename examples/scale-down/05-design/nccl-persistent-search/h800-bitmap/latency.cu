@@ -391,7 +391,11 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
         if(policy.raw) {
           CHECK(!x.first && !x.completed && !x.reads && !x.abortReads);
         } else {
-          CHECK(x.first && x.completed==tiles && x.abortReads==(policy.sparseAbort?tiles/64:tiles));
+          const unsigned expected=policy.sparseAbort?tiles/64:tiles;
+          if(!x.first || x.completed!=tiles || x.abortReads!=expected)
+            std::fprintf(stderr,"rank=%d warp=%td first=%lu completed=%u abortReads=%u expected=%u\n",
+                         i,&x-probe.worker,x.first,x.completed,x.abortReads,expected);
+          CHECK(x.first && x.completed==tiles && x.abortReads==expected);
           CHECK(x.reads==(policy.readMode==BitmapRead::Clock?0:tiles));
         }
       }

@@ -1200,10 +1200,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..44541aee
+index 00000000..114c0ce4
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,214 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1261,7 +1261,9 @@ index 00000000..44541aee
 +      for (;;) {
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
 +        if (checkAbort && abortFlag) {
-+          ++abortReads;
++          // The common entry check runs before searchSlice binds the probe.
++          // Count only tile-loop reads, exactly like the bitmap counter.
++          if (probe) ++abortReads;
 +          if (*reinterpret_cast<const volatile uint32_t*>(abortFlag)) asm volatile("trap;");
 +        }
 +        checkAbort = true;  // Always recheck on a stalled tile.
