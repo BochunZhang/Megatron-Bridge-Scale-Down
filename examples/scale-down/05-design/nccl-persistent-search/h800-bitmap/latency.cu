@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 extern "C" int ncclMultimemProbeVersion();
@@ -239,7 +240,7 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
   const size_t window=streamFlag?256:128;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==5);
+  CHECK(devices==N && ncclMultimemProbeVersion()==6);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
@@ -348,7 +349,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   const bool suspend=policy.suspend;
   CHECK(trigger || !suspend);
   CHECK(!trigger || policy.readMode==BitmapRead::Full);
-  CHECK(!timed || (!trigger && !suspend && policy.gap==BitmapBoundaryOnly));
+  CHECK(!timed || (!trigger && !suspend && (policy.streamFlag || policy.gap==BitmapBoundaryOnly)));
   CHECK(timed || (!policy.sparseAbort && !policy.raw));
   Control c{};
   c.jitter=jitter;
@@ -364,11 +365,11 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     probe.readMode=policy.readMode;
     probe.sparseAbort=policy.sparseAbort;
     if(policy.streamFlag) {
-      CHECK(!trigger && !timed && !suspend && r.multicast && policy.gap==0);
+      CHECK(!trigger && !suspend && r.multicast && policy.gap==0 && !policy.raw && !policy.sparseAbort);
       probe.multicast=r.multicast;
       probe.bit=uint64_t(1)<<i;
     }
-    if(timed) {
+    if(timed || policy.streamFlag) {
       // The captured kernel reads the Plan descriptor on every replay.
       NCCL(ncclMultimemPlanSetControls(r.entries[rs],ncclMultimemPlanEntrySize(),
                                        policy.raw?nullptr:r.table,1,r.stream));
@@ -384,12 +385,13 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   }
   sync(team);
   auto pre=clocks(team,clock);
-  replay(team,rs,trigger,timed,policy.streamFlag?device:nullptr);
+  const bool publish=policy.streamFlag && !timed;
+  replay(team,rs,trigger,timed,publish?device:nullptr);
   auto post=clocks(team,clock);
   CUDA(cudaSetDevice(0));
   CUDA(cudaMemcpy(&c,device,sizeof(c),cudaMemcpyDeviceToHost));
   if(c.error) std::fprintf(stderr,"Worker handshake timeout phase=%u op=%s cycles=%u repeat=%d\n",c.error,rs?"rs":"ag",cycles,repeat);
-  if(policy.streamFlag) {
+  if(publish) {
     CHECK(!c.error && c.set[0] && c.set[0]<=c.set[1] && c.set[1]+500000<=c.clear[0]);
   } else if(trigger) {
     CHECK(c.error==0 && c.set[0]<=c.set[1] && c.set[1]<=c.allSeen && c.allSeen+25000<=c.clear[0]);
@@ -436,8 +438,9 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
-    if(policy.streamFlag) {
+    if(publish) {
       const auto& pub=history[0];
+      CHECK(probe.readMode==policy.readMode && probe.multicast==r.multicast);
       if(i) CHECK(!probe.orStart && !probe.andStart);
       if(!i && pub.orStart) CHECK(c.set[0]<=pub.orStart && pub.orStart<=pub.orEnd &&
                                   pub.orEnd<=pub.andStart && c.clear[0]<=pub.andStart && pub.andStart<=pub.andEnd);
@@ -464,6 +467,9 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
         CHECK(!x.parked && !x.resumed);
         if(policy.raw) {
           CHECK(!x.first && !x.completed && !x.reads && !x.abortReads);
+        } else if(policy.streamFlag) {
+          CHECK(!probe.orStart && !probe.andStart && !x.abortReads);
+          CHECK(x.first && x.completed==tiles && x.reads>=tiles);
         } else {
           const unsigned expected=policy.sparseAbort?tiles/64:tiles;
           if(!x.first || x.completed!=tiles || x.abortReads!=expected)
@@ -509,13 +515,15 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
 
 int main(int argc,char** argv) {
   CHECK(argc==2 || argc==3);
-  const bool streamFlag=argc==3 && !std::strcmp(argv[1],"--flag");
+  const bool fence=argc==3 && !std::strcmp(argv[1],"--fence");
+  const bool streamFlag=fence || (argc==3 && !std::strcmp(argv[1],"--flag"));
   const bool timed=argc==3 && !std::strcmp(argv[1],"--baseline");
   const bool cost=timed || (argc==3 && !std::strcmp(argv[1],"--cost"));
   const bool smoke=argc==3 && !cost && !streamFlag;
   CHECK((cost || streamFlag) ? N==4 : (smoke || N==8));
   std::setvbuf(stdout,nullptr,_IOLBF,0);
-  FILE* out=std::fopen(argv[(cost||streamFlag)?2:1],"wx");
+  const std::string root=fence?std::string(argv[2])+"/":"";
+  FILE* out=std::fopen(fence?(root+"events.csv").c_str():argv[(cost||streamFlag)?2:1],"wx");
   CHECK(out);
   FILE* quiet=nullptr;
   if(smoke || cost) {
@@ -524,7 +532,23 @@ int main(int argc,char** argv) {
     if(timed) std::fputs("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n",quiet);
     else std::fputs("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n",quiet);
   }
-  if(streamFlag) std::fputs("op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,pre_write,work_begin,work_end,or_begin,or_end,and_begin,and_end,last,seen,resume,next,tile,resumed_tile,completed,reads,abort_reads\n",out);
+  constexpr const char* flagHeader="op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,pre_write,work_begin,work_end,or_begin,or_end,and_begin,and_end,last,seen,resume,next,tile,resumed_tile,completed,reads,abort_reads\n";
+  std::array<FILE*,5> traces{};
+  const std::array<Policy,5> variants{{
+    {"v0",BitmapBoundaryOnly,false,BitmapRead::Clock,false,true},
+    {"v1",0,false,BitmapRead::Full,false,false,true},
+    {"v2",0,false,BitmapRead::Acquire,false,false,true},
+    {"v3",0,false,BitmapRead::Volatile,false,false,true},
+    {"v4",0,false,BitmapRead::VolatileNoFence,false,false,true}
+  }};
+  if(fence) {
+    std::fputs("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n",out);
+    for(int v=1;v<=4;++v) {
+      traces[v]=std::fopen((root+variants[v].name+"/flag.csv").c_str(),"wx");
+      CHECK(traces[v]);
+      std::fputs(flagHeader,traces[v]);
+    }
+  } else if(streamFlag) std::fputs(flagHeader,out);
   else if(!cost) std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
   Team team{};
   Control* control;
@@ -545,8 +569,19 @@ int main(int argc,char** argv) {
         unsigned jitter=10000+gen()%40001;
         const bool rsFirst=(rep+1)%2;
         for(bool rs:{rsFirst,!rsFirst}) {
-          std::printf("TRIAL repeat=%d mode=flag cycles=%u op=%s\n",rep,cycles,rs?"rs":"ag");
-          trial(team,control,clock,out,rep,rs,cycles,dual,jitter,++seed,false);
+          ++seed;
+          if(fence) {
+            std::array<int,5> order{0,1,2,3,4};
+            std::shuffle(order.begin(),order.end(),gen);
+            for(int v:order) {
+              std::printf("TRIAL repeat=%d mode=%s cycles=%u op=%s\n",rep,variants[v].name,cycles,rs?"rs":"ag");
+              trial(team,control,clock,out,rep,rs,cycles,variants[v],jitter,seed,false,true);
+              if(v) trial(team,control,clock,traces[v],rep,rs,cycles,variants[v],jitter,seed,false);
+            }
+          } else {
+            std::printf("TRIAL repeat=%d mode=flag cycles=%u op=%s\n",rep,cycles,rs?"rs":"ag");
+            trial(team,control,clock,out,rep,rs,cycles,dual,jitter,seed,false);
+          }
         }
       }
     }
@@ -588,6 +623,7 @@ int main(int argc,char** argv) {
     std::printf("VERIFIED repeat=%d\n",rep);
   }
   CHECK(!std::fclose(out));
+  for(auto file:traces) if(file) CHECK(!std::fclose(file));
   if(smoke) CHECK(!std::fclose(quiet));
   NCCL(ncclGroupStart());
   for(int i=0;i<N;++i) {

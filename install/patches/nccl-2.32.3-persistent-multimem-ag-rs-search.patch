@@ -215,7 +215,7 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..4e45829d
+index 00000000..ac06135d
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,768 @@
@@ -269,7 +269,7 @@ index 00000000..4e45829d
 +}
 +
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 5; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 6; }
 +#endif
 +
 +namespace {
@@ -1200,10 +1200,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..8fb93351
+index 00000000..eba9789b
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,278 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1240,13 +1240,17 @@ index 00000000..8fb93351
 +  // One CTA per rank. Only lane 0 of warp 0 may change its rank's bit.
 +  __device__ __forceinline__ void streamGate(unsigned long long start) {
 +    auto& cp = probe->worker[threadIdx.x/32];
++    // Only the diagnostic stream gate varies alias ordering. The local
++    // request and the multicast release semantics are held fixed.
++    const bool writerFence = readMode != BitmapRead::VolatileNoFence;
++    const bool volatileRead = readMode == BitmapRead::Volatile || readMode == BitmapRead::VolatileNoFence;
 +    uint64_t blocked = 0;
 +    for (;;) {
 +      unsigned local;
 +      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(local) : "l"(control->marker) : "memory");
 +      if (threadIdx.x == 0 && bool(local) != published) {
 +        const auto t = timestamp();
-+        asm volatile("fence.proxy.alias;" ::: "memory");
++        if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
 +        if (local) {
 +          asm volatile("multimem.red.release.sys.global.or.b64 [%0], %1;" ::
 +                       "l"(probe->multicast), "l"(probe->bit) : "memory");
@@ -1254,15 +1258,19 @@ index 00000000..8fb93351
 +          asm volatile("multimem.red.release.sys.global.and.b64 [%0], %1;" ::
 +                       "l"(probe->multicast), "l"(~probe->bit) : "memory");
 +        }
-+        asm volatile("fence.proxy.alias;" ::: "memory");
++        if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
 +        const auto done = timestamp();
 +        if (local) { probe->orStart = t; probe->orEnd = done; }
 +        else { probe->andStart = t; probe->andEnd = done; }
 +        published = bool(local);
 +      }
 +      uint64_t mask;
-+      asm volatile("fence.proxy.alias;" ::: "memory");
-+      asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++      if (readMode == BitmapRead::Full) asm volatile("fence.proxy.alias;" ::: "memory");
++      if (volatileRead) {
++        asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++      } else {
++        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++      }
 +      ++reads;
 +      if (local || mask) {
 +        const auto t = timestamp();
@@ -2066,7 +2074,7 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..9f7452ca
+index 00000000..1a0cfc61
 --- /dev/null
 +++ b/src/include/multimem_control.h
 @@ -0,0 +1,40 @@
@@ -2094,7 +2102,7 @@ index 00000000..9f7452ca
 +// into the production tile loop. Each rank owns 16 disjoint checkpoints.
 +constexpr uint64_t BitmapProbeMode = uint64_t(1) << 33;
 +constexpr uint32_t BitmapBoundaryOnly = ~uint32_t(0);
-+enum class BitmapRead : uint32_t { Full, Clock, Local, Acquire };
++enum class BitmapRead : uint32_t { Full, Clock, Local, Acquire, Volatile, VolatileNoFence };
 +struct BitmapCheckpoint {
 +  uint64_t first, lastIssue, parked, resumed, nextIssue;
 +  uint32_t nextTile, resumedTile, completed, total, reads;

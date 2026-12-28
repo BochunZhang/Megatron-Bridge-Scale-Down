@@ -55,6 +55,10 @@ def test_stream_flag_bounds_and_misses() -> None:
     assert result["status"] == "ok" and result["observed"] == 64
     assert (result["issue_tail_lo_ns"], result["issue_tail_ns"], result["issue_tail_hi_ns"]) == (880, 1100, 1320)
     assert result["stop_ns"] == 3100 and result["write_span_ns"] == 400
+    assert trial(rows, fence=True)["and_to_next_ns"] == 3000
+    rows[1]["resume"] = epoch + 400000
+    assert trial(rows, fence=True)["status"] == "early_resume"
+    rows[1]["resume"] = epoch + 503000
     rows[-1]["seen"] = epoch - 3000 + 500599
     assert trial(rows)["status"] == "uncertain_or_late"
     rows[-1]["seen"] = 0
@@ -62,6 +66,24 @@ def test_stream_flag_bounds_and_misses() -> None:
     rows[0]["abort_reads"] = 1
     with pytest.raises(ValueError, match="Bad flag replay"):
         trial(rows)
+
+
+def test_fence_control_matrix(tmp_path: Path) -> None:
+    """Require per-rank events, no host reads and the matching adjacent variant."""
+    with (tmp_path / "events.csv").open("w") as f:
+        f.write("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n")
+        for m, op, cycles, rep, rank in product(range(5), ("ag", "rs"), (0, 2816, 8192, 16384), range(60), range(4)):
+            reads = 2048 + int(cycles > 0) if m else 0
+            f.write(f"v{m},{op},{cycles},{rep},{rank},{10 - m + rank},{int(m > 0)},0,{reads}\n")
+    ANALYSIS["analyze_baseline"](tmp_path, fence=True)
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 40
+    assert rows[2]["reference"] == "v1" and rows[2]["faster_pairs"] == "60"
+    path = tmp_path / "events.csv"
+    path.write_text(path.read_text().replace(",0,2048\n", ",1,2048\n", 1))
+    with pytest.raises(ValueError, match="Invalid event"):
+        ANALYSIS["analyze_baseline"](tmp_path, fence=True)
 
 
 def test_external_event_baseline(tmp_path: Path) -> None:

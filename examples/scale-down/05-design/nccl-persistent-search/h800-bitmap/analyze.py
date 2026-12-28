@@ -252,36 +252,44 @@ def analyze_cost(directory: Path) -> None:
     _write(directory / "summary.csv", summary)
 
 
-def analyze_baseline(directory: Path) -> None:
+def analyze_baseline(directory: Path, *, fence: bool = False) -> None:
     """Compare per-replay maximum rank-local CUDA Event spans."""
-    modes = ("raw", "clock", "clock64gap", "full", "full64gap")
+    modes = ("v0", "v1", "v2", "v3", "v4") if fence else ("raw", "clock", "clock64gap", "full", "full64gap")
+    repeats = REPEATS if fence else SMOKE_REPEATS
     observations = {}
     with (directory / "events.csv").open(newline="") as f:
         for row in csv.DictReader(f):
             mode = row["mode"]
             key = mode, row["op"], int(row["cycles"]), int(row["repeat"]), int(row["rank"])
             ms = float(row["event_ms"])
-            abort = 0 if mode == "raw" else TILES // 64 if mode.endswith("64gap") else TILES
+            raw = mode == modes[0]
+            abort = 0 if raw or fence else TILES // 64 if mode.endswith("64gap") else TILES
+            reads = int(row["bitmap_reads"])
+            if fence and not raw:
+                valid_reads = reads == TILES if key[2] == 0 else reads >= TILES
+            else:
+                valid_reads = reads == (TILES if mode.startswith("full") else 0)
             if (
                 key in observations
                 or not math.isfinite(ms)
                 or ms <= 0
                 or int(row["abort_reads"]) != abort
-                or int(row["bitmap_reads"]) != (TILES if mode.startswith("full") else 0)
-                or (int(row["plan_ns"]) != 0 if mode == "raw" else int(row["plan_ns"]) <= 0)
+                or not valid_reads
+                or (int(row["plan_ns"]) != 0 if raw else int(row["plan_ns"]) <= 0)
             ):
                 raise ValueError("Invalid event or control path")
             observations[key] = ms
-    if observations.keys() != set(product(modes, OPS, SMOKE_DELAYS, range(SMOKE_REPEATS), range(4))):
+    if observations.keys() != set(product(modes, OPS, SMOKE_DELAYS, range(repeats), range(4))):
         raise ValueError("Incomplete event matrix")
     records, summary = [], []
     for op, cycles in product(OPS, SMOKE_DELAYS):
         times = {}
-        for mode in modes:
-            reference = mode.removesuffix("64gap") if mode.endswith("64gap") else "raw"
-            times[mode] = [
-                max(observations[mode, op, cycles, i, rank] for rank in range(4)) for i in range(SMOKE_REPEATS)
-            ]
+        for index, mode in enumerate(modes):
+            if fence:
+                reference = modes[max(0, index - 1)]
+            else:
+                reference = mode.removesuffix("64gap") if mode.endswith("64gap") else "raw"
+            times[mode] = [max(observations[mode, op, cycles, i, rank] for rank in range(4)) for i in range(repeats)]
             delta = [a - b for a, b in zip(times[mode], times[reference])]
             for i, ms in enumerate(times[mode]):
                 records.append(
@@ -295,7 +303,7 @@ def analyze_baseline(directory: Path) -> None:
                     mode=mode,
                     op=op,
                     cycles=cycles,
-                    n=SMOKE_REPEATS,
+                    n=repeats,
                     event_ms=center,
                     us_per_step=center * 1000 / TILES,
                     shard_GBps=TILES * WARPS * 4096 / (center * 1e6),
@@ -308,7 +316,7 @@ def analyze_baseline(directory: Path) -> None:
     _write(directory / "summary.csv", summary)
 
 
-def flag_trial(rows: list[dict]) -> dict:
+def flag_trial(rows: list[dict], *, fence: bool = False) -> dict:
     """Bound the group last issue and last observed pause relative to the GPU 0 write."""
     _check_coverage(rows, 4)
     h = rows[0]
@@ -350,8 +358,15 @@ def flag_trial(rows: list[dict]) -> dict:
         dt = row[field] - t0
         return dt + min(row["pre_lo"], row["post_lo"]), dt + max(row["pre_hi"], row["post_hi"])
 
-    if any(bounds(r, "seen")[1] < 0 or bounds(r, "resume")[1] < h["work_end"] - t0 for r in rows):
+    if any(bounds(r, "seen")[1] < 0 for r in rows):
         raise ValueError("Clock calibration violates causality")
+    if any(bounds(r, "resume")[1] < h["work_end"] - t0 for r in rows):
+        if fence:
+            result["status"] = "early_resume"
+            return result
+        raise ValueError("Clock calibration violates causality")
+    if fence:
+        result["and_to_next_ns"] = max(sum(bounds(r, "next")) for r in rows) / 2 - (h["and_begin"] - t0)
     for field, metric in (("last", "issue_tail"), ("seen", "stop")):
         spans = [bounds(r, field) for r in rows]
         result[metric + "_lo_ns"] = max(0, max(lo for lo, hi in spans) - width)
@@ -361,7 +376,7 @@ def flag_trial(rows: list[dict]) -> dict:
     return result
 
 
-def analyze_flag(directory: Path) -> None:
+def analyze_flag(directory: Path, *, fence: bool = False) -> None:
     """Keep missed or late requests in the denominator and separate from latency samples."""
     trials = {}
     with (directory / "flag.csv").open(newline="") as f:
@@ -369,7 +384,7 @@ def analyze_flag(directory: Path) -> None:
         for key, group in groupby(rows, lambda r: (r["op"], r["cycles"], r["repeat"])):
             if key in trials:
                 raise ValueError("Duplicate flag trial")
-            trials[key] = flag_trial(list(group))
+            trials[key] = flag_trial(list(group), fence=fence)
     if trials.keys() != set(product(OPS, SMOKE_DELAYS, range(REPEATS))):
         raise ValueError("Incomplete flag matrix")
     _write(directory / "trials.csv", [dict(op=o, cycles=c, repeat=i, **v) for (o, c, i), v in trials.items()])
@@ -385,6 +400,8 @@ def analyze_flag(directory: Path) -> None:
             miss=sum(r["status"] == "miss" for r in group),
             uncertain_or_late=sum(r["status"] == "uncertain_or_late" for r in group),
         )
+        if fence:
+            row["early_resume"] = sum(r["status"] == "early_resume" for r in group)
         if valid:
             for k in (
                 "issue_tail_ns",
@@ -395,12 +412,29 @@ def analyze_flag(directory: Path) -> None:
                 "stop_hi_ns",
                 "write_span_ns",
                 "publish_ns",
+                *(("and_to_next_ns",) if fence else ()),
             ):
                 values = [r[k] for r in valid]
                 row[k + "_p50"] = median(values)
                 if len(values) > 1:
                     row[k + "_p95"] = quantiles(values, n=100, method="inclusive")[94]
         summary.append(row)
+    _write(directory / "summary.csv", summary)
+
+
+def analyze_fence(directory: Path) -> None:
+    """Join quiet bandwidth with the corresponding notification outcomes."""
+    analyze_baseline(directory, fence=True)
+    with (directory / "summary.csv").open(newline="") as f:
+        summary = list(csv.DictReader(f))
+    for mode in ("v1", "v2", "v3", "v4"):
+        path = directory / mode
+        analyze_flag(path, fence=True)
+        with (path / "summary.csv").open(newline="") as f:
+            metrics = {(r["op"], r["cycles"]): r for r in csv.DictReader(f)}
+        for row in summary:
+            if row["mode"] == mode:
+                row.update(metrics[row["op"], row["cycles"]])
     _write(directory / "summary.csv", summary)
 
 
@@ -412,8 +446,11 @@ if __name__ == "__main__":
     profile.add_argument("--cost", action="store_true")
     profile.add_argument("--baseline", action="store_true")
     profile.add_argument("--flag", action="store_true")
+    profile.add_argument("--fence", action="store_true")
     args = parser.parse_args()
-    if args.flag:
+    if args.fence:
+        analyze_fence(args.directory)
+    elif args.flag:
         analyze_flag(args.directory)
     elif args.baseline:
         analyze_baseline(args.directory)

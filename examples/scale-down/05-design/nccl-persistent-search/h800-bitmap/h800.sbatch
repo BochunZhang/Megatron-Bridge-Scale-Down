@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -116,6 +116,14 @@ elif [[ $profile == flag ]]; then
     latency_args=(--flag "$job/flag.csv")
     analysis_args=("$job" --flag)
     outputs=(flag.csv trials.csv summary.csv)
+elif [[ $profile == fence ]]; then
+    latency_args=(--fence "$job")
+    analysis_args=("$job" --fence)
+    outputs=(events.csv trials.csv summary.csv)
+    for v in v1 v2 v3 v4; do
+        mkdir "$job/$v"
+        outputs+=("$v/flag.csv" "$v/trials.csv" "$v/summary.csv")
+    done
 fi
 rc=0
 "$job/latency" "${latency_args[@]}" || rc=$?
