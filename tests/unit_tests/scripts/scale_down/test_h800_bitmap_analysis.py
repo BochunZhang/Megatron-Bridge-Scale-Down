@@ -16,6 +16,22 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+def test_cost_controls(tmp_path: Path) -> None:
+    modes = ("clock", "local", "acquire", "full")
+    with (tmp_path / "cost.csv").open("w") as f:
+        f.write("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n")
+        for m, op, cycles, rep, worker in product(
+            range(4), ("ag", "rs"), (0, 2816, 8192, 16384), range(12), range(64)
+        ):
+            end = 10000 + 2048 * m + rep
+            f.write(f"{modes[m]},{op},{cycles},{rep},{worker // 16},{worker % 16},1,{end},{2048 if m else 0}\n")
+    ANALYSIS["analyze_cost"](tmp_path)
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 32
+    assert all(float(r["added_ns_per_step"]) == (0 if r["mode"] == "clock" else 1) for r in rows)
+
+
 def test_resume_invariant_to_timer_origin() -> None:
     """Moving all device timers by a large common epoch must preserve sub-microsecond differences."""
     trial = ANALYSIS["trial"]

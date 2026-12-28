@@ -215,7 +215,7 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..fa81398f
+index 00000000..3747ff57
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,768 @@
@@ -269,7 +269,7 @@ index 00000000..fa81398f
 +}
 +
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 2; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 3; }
 +#endif
 +
 +namespace {
@@ -1200,10 +1200,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..e6edc275
+index 00000000..626f5272
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,201 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1225,6 +1225,7 @@ index 00000000..e6edc275
 +  uint64_t last = 0;
 +  unsigned stop = 0;
 +  unsigned pollGap = BitmapBoundaryOnly, reads = 0;
++  BitmapRead readMode = BitmapRead::Full;
 +  __device__ __forceinline__ uint64_t timestamp() const {
 +    uint64_t t;
 +    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
@@ -1259,11 +1260,21 @@ index 00000000..e6edc275
 +        if (abortFlag && *reinterpret_cast<const volatile uint32_t*>(abortFlag)) asm volatile("trap;");
 +        unsigned long long busy = 0;
 +        if (control->replica) {
++#ifdef NCCL_MULTIMEM_BITMAP_PROBE
++          // Reduced paths are for static, never-published replicas only.
++          if (readMode == BitmapRead::Local) {
++            asm volatile("ld.global.u64 %0, [%1];" : "=l"(busy) : "l"(control->replica) : "memory");
++          } else if (readMode != BitmapRead::Clock) {
++            if (readMode == BitmapRead::Full) asm volatile("fence.proxy.alias;" ::: "memory");
++            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(busy) : "l"(control->replica) : "memory");
++          }
++#else
 +          asm volatile("fence.proxy.alias;" ::: "memory");
 +          asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(busy) : "l"(control->replica) : "memory");
++#endif
 +        }
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+        if (probe) ++reads;
++        if (probe && readMode != BitmapRead::Clock) ++reads;
 +        if (probe && busy) {
 +          auto& cp = probe->worker[threadIdx.x/32];
 +          if (!cp.parked) {
@@ -1363,6 +1374,7 @@ index 00000000..e6edc275
 +  if (p.control && p.control->fastCycles == BitmapProbeMode) {
 +    p.probe = (BitmapProbe*)p.control->regions;
 +    p.pollGap = p.probe->pollGap;
++    p.readMode = p.probe->readMode;
 +    if (gridDim.x != 1 || blockDim.x != 512 || !count || p.begin || p.end != 65536)
 +      asm volatile("trap;");
 +    if (p.probe->continuation) {
@@ -1985,10 +1997,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..e0a3e847
+index 00000000..51af0174
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,36 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2013,6 +2025,7 @@ index 00000000..e0a3e847
 +// into the production tile loop. Each rank owns 16 disjoint checkpoints.
 +constexpr uint64_t BitmapProbeMode = uint64_t(1) << 33;
 +constexpr uint32_t BitmapBoundaryOnly = ~uint32_t(0);
++enum class BitmapRead : uint32_t { Full, Clock, Local, Acquire };
 +struct BitmapCheckpoint {
 +  uint64_t first, lastIssue, parked, resumed, nextIssue;
 +  uint32_t nextTile, resumedTile, completed, total, reads;
@@ -2021,6 +2034,7 @@ index 00000000..e0a3e847
 +  uint32_t* acknowledgements;  // rank 0 memory, one release store per transition
 +  uint32_t suspend, continuation;
 +  uint32_t pollGap;  // BoundaryOnly, zero for continuous, or SM cycles between reads
++  BitmapRead readMode;
 +  BitmapCheckpoint worker[16];
 +};
 diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h

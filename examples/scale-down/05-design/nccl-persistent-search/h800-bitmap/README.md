@@ -1,5 +1,11 @@
 # H800 persistent AG / RS 位图暂停与断点续传
 
+## 四卡 bitmap 读取成本
+
+在七个参数后传 `--cost`。沿用下方短测的 4 卡几何、CUDA Graph、通信优先、L2 窗口及输出校验。独立 AG/RS 无训练层和 RMSNorm。全程保持本地位图为零，禁用发布流。每个 warp 都在原 tile 边界执行相同的等待和同步。按 `clock`（仅按周期等待）、`local`（普通全局读）、`acquire`（系统级 acquire）、`full`（别名栅栏后系统级 acquire）逐项比较。简化读取路径只用于无置位对照，不能用于跨卡通知。
+
+每个方向和周期每轮随机排列四种路径，共 12 轮、384 次正式回放。零周期不空转。每次取四卡最长的本地 Plan 时长，除以每 warp 的 2,048 个 tile 步得到摊销时间。`summary.csv` 的 `added_ns_per_step` 为同轮相邻路径之差的中位数，clock 为参考零值。该值包含并发 warp、同步和通信影响，不能解读成单指令延迟。`cost.csv` 记录原始时间与读取次数。
+
 ## 4 卡和 8 卡的 pause 内轮询短测
 
 在下文的 `submit.sh` 七个参数后加 `--smoke 4` 或 `--smoke 8`，每个作业使用独立的源码、SDK 和 allocator 构建目录。每卡仍为 1 CTA、16 warp、128 MiB 分片，完整消息分别为 512 MiB 和 1 GiB。保留 CUDA Graph、通信优先、原生 LSA 同步、位图 L2 策略和全量输出校验。独立通信测试没有训练层或 RMSNorm，因此不涉及层间 strong sync 或前后向 SM margin。

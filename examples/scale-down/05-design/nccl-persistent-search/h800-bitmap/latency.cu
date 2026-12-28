@@ -35,6 +35,7 @@ struct Policy {
   const char* name;
   unsigned gap;
   bool suspend;
+  BitmapRead readMode=BitmapRead::Full;
 };
 constexpr Policy Boundary{"poll",BitmapBoundaryOnly,false}, Exit{"exit",BitmapBoundaryOnly,true};
 constexpr Policy Continuous{"continuous",0,false}, Periodic{"periodic",1024,false};
@@ -213,7 +214,7 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control) {
 void initialize(Team& team,Control*& control,Ping*& clock) {
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==2);
+  CHECK(devices==N && ncclMultimemProbeVersion()==3);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
@@ -297,6 +298,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
            Policy policy,unsigned jitter,unsigned seed,bool trigger) {
   const bool suspend=policy.suspend;
   CHECK(trigger || !suspend);
+  CHECK(!trigger || policy.readMode==BitmapRead::Full);
   Control c{};
   c.jitter=jitter;
   CUDA(cudaSetDevice(0));
@@ -308,6 +310,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     auto& probe=history[i];
     probe.suspend=suspend;
     probe.pollGap=policy.gap;
+    probe.readMode=policy.readMode;
     probe.acknowledgements=device->ack+i*W;
     CUDA(cudaMemcpy(r.probe,&probe,sizeof(probe),cudaMemcpyHostToDevice));
     CUDA(cudaMemsetAsync(r.errors,0,sizeof(unsigned),r.stream));
@@ -363,13 +366,15 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
-    CHECK(probe.pollGap==policy.gap && first[i].endNs>first[i].startNs);
+    CHECK(probe.pollGap==policy.gap && probe.readMode==policy.readMode && first[i].endNs>first[i].startNs);
     for(int w=0;w<W;++w) {
       const auto& x=probe.worker[w];
       if(!trigger) {
         constexpr unsigned tiles=Bytes/(4096*W);
-        CHECK(x.first && x.completed==tiles && !x.parked && !x.resumed && x.reads>=tiles);
-        CHECK((cycles && policy.gap!=BitmapBoundaryOnly) || x.reads==tiles);
+        CHECK(x.first && x.completed==tiles && !x.parked && !x.resumed);
+        if(policy.readMode==BitmapRead::Clock) CHECK(!x.reads);
+        else if(!cycles || policy.gap==BitmapBoundaryOnly) CHECK(x.reads==tiles);
+        else CHECK(x.reads>=tiles);
         if(repeat>=0) std::fprintf(out,"%s,%s,%u,%d,%d,%d,%lu,%lu,%u\n",
           policy.name,rs?"rs":"ag",cycles,repeat,i,w,first[i].startNs,first[i].endNs,x.reads);
         continue;
@@ -390,18 +395,19 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
 
 int main(int argc,char** argv) {
   CHECK(argc==2 || argc==3);
-  const bool smoke=argc==3;
-  CHECK(smoke || N==8);
+  const bool cost=argc==3 && !std::strcmp(argv[1],"--cost");
+  const bool smoke=argc==3 && !cost;
+  CHECK(cost ? N==4 : (smoke || N==8));
   std::setvbuf(stdout,nullptr,_IOLBF,0);
-  FILE* out=std::fopen(argv[1],"wx");
+  FILE* out=std::fopen(argv[cost?2:1],"wx");
   CHECK(out);
   FILE* quiet=nullptr;
-  if(smoke) {
-    quiet=std::fopen(argv[2],"wx");
+  if(smoke || cost) {
+    quiet=cost?out:std::fopen(argv[2],"wx");
     CHECK(quiet);
     std::fputs("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n",quiet);
   }
-  std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
+  if(!cost) std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
   Team team{};
   Control* control;
   Ping* clock;
@@ -411,14 +417,18 @@ int main(int argc,char** argv) {
   unsigned seed=0;
   struct Case {unsigned delay; Policy policy;};
   std::vector<Case> cases;
-  if(!smoke) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
+  if(!smoke && !cost) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
-  for(int rep=-1;rep<(smoke?SmokeSamples:Samples);rep++) {
-    if(smoke) {
+  for(int rep=-1;rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
+    if(smoke || cost) {
       std::shuffle(delays.begin(),delays.end(),gen);
       for(unsigned cycles:delays) {
         const unsigned jitter=10000+gen()%40001;
-        std::array<Policy,3> policies{Boundary,Continuous,Periodic};
+        std::vector<Policy> policies{Boundary,Continuous,Periodic};
+        if(cost) policies={{"clock",BitmapBoundaryOnly,false,BitmapRead::Clock},
+                           {"local",BitmapBoundaryOnly,false,BitmapRead::Local},
+                           {"acquire",BitmapBoundaryOnly,false,BitmapRead::Acquire},
+                           {"full",BitmapBoundaryOnly,false,BitmapRead::Full}};
         std::shuffle(policies.begin(),policies.end(),gen);
         const bool rsFirst=(rep+1)%2;
         for(bool rs:{rsFirst,!rsFirst}) {
@@ -426,7 +436,7 @@ int main(int argc,char** argv) {
           for(auto policy:policies) {
             std::printf("TRIAL repeat=%d mode=%s cycles=%u op=%s\n",rep,policy.name,cycles,rs?"rs":"ag");
             trial(team,control,clock,quiet,rep,rs,cycles,policy,jitter,seed,false);
-            trial(team,control,clock,out,rep,rs,cycles,policy,jitter,seed,true);
+            if(!cost) trial(team,control,clock,out,rep,rs,cycles,policy,jitter,seed,true);
           }
         }
       }
@@ -443,7 +453,7 @@ int main(int argc,char** argv) {
     std::printf("VERIFIED repeat=%d\n",rep);
   }
   CHECK(!std::fclose(out));
-  if(quiet) CHECK(!std::fclose(quiet));
+  if(smoke) CHECK(!std::fclose(quiet));
   NCCL(ncclGroupStart());
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));

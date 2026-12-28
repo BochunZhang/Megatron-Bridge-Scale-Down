@@ -110,7 +110,12 @@ def _quiet(rows: list[dict], *, gpus: int) -> dict:
     if len(spans) != gpus or any(not 0 < start < end for _, start, end in spans):
         raise ValueError("Inconsistent untriggered Plan duration")
     for row in rows:
-        if row["reads"] < TILES or ((row["mode"] == "poll" or not row["cycles"]) and row["reads"] != TILES):
+        if row["mode"] == "clock":
+            if row["reads"]:
+                raise ValueError("Clock control read bitmap")
+        elif row["reads"] < TILES or (
+            (row["mode"] not in ("continuous", "periodic") or not row["cycles"]) and row["reads"] != TILES
+        ):
             raise ValueError("Unexpected untriggered bitmap read count")
     duration = max(end - start for _, start, end in spans)
     return dict(
@@ -215,9 +220,45 @@ def analyze(directory: Path, *, smoke_gpus: int | None = None) -> None:
     _write(directory / "effects.csv", effects)
 
 
+def analyze_cost(directory: Path) -> None:
+    """Compare adjacent read policies within each matched replay round."""
+    modes = ("clock", "local", "acquire", "full")
+    trials = _load(directory / "cost.csv", gpus=4, quiet=True)
+    if trials.keys() != set(product(modes, OPS, SMOKE_DELAYS, range(SMOKE_REPEATS))):
+        raise ValueError("Incomplete cost matrix")
+    records, summary = [], []
+    for op, cycles in product(OPS, SMOKE_DELAYS):
+        previous = []
+        for mode in modes:
+            times = [trials[mode, op, cycles, i]["quiet_ns"] for i in range(SMOKE_REPEATS)]
+            deltas = [t - p for t, p in zip(times, previous or times)]
+            for i, (duration, delta) in enumerate(zip(times, deltas)):
+                records.append(dict(mode=mode, op=op, cycles=cycles, repeat=i, quiet_ns=duration, delta_ns=delta))
+            summary.append(
+                dict(
+                    mode=mode,
+                    op=op,
+                    cycles=cycles,
+                    n=len(times),
+                    plan_ms=median(times) / 1e6,
+                    plan_p95_ms=quantiles(times, n=100, method="inclusive")[94] / 1e6,
+                    ns_per_step=median(times) / TILES,
+                    added_ns_per_step=median(deltas) / TILES,
+                )
+            )
+            previous = times
+    _write(directory / "trials.csv", records)
+    _write(directory / "summary.csv", summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--smoke-gpus", type=int, choices=(4, 8))
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--smoke-gpus", type=int, choices=(4, 8))
+    profile.add_argument("--cost", action="store_true")
     args = parser.parse_args()
-    analyze(args.directory, smoke_gpus=args.smoke_gpus)
+    if args.cost:
+        analyze_cost(args.directory)
+    else:
+        analyze(args.directory, smoke_gpus=args.smoke_gpus)
