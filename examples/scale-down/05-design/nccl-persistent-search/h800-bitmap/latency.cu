@@ -50,7 +50,7 @@ struct alignas(128) Ping {
   int64_t lo,hi;
 };
 struct Control {
-  uint32_t ack[N*W],error,jitter;
+  uint32_t ack[N*W*4],error,jitter;
   uint64_t set[2],allSeen,clear[2];
 };
 struct Rank {
@@ -62,6 +62,7 @@ struct Rank {
   uint32_t* flag;
   unsigned *refs,*errors;
   BitmapProbe* probe;
+  BitmapSweep* sweep;
   SearchControl* table;
   cudaStream_t stream,control;
   cudaEvent_t event, begin, end;
@@ -109,15 +110,19 @@ __global__ void calibrate(Ping* all) {
     }
   }
 }
-__global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false) {
+__global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false,int workers=W) {
   const auto base=now();
   for(;;) {
     bool ok=true;
-    for(int i=0;i<N*W;i++) if(get(c->ack+i)!=expected) ok=false;
+    for(int i=threadIdx.x;i<N*workers;i+=blockDim.x) if(get(c->ack+i)!=expected) ok=false;
+    if(blockDim.x==32) ok=__all_sync(0xffffffffu,ok);
     if(ok) break;
-    if(now()-base>(stamp?10000000000ull:Timeout)) { c->error=expected; return; }
+    bool expired=now()-base>(stamp?10000000000ull:Timeout);
+    if(blockDim.x==32) expired=__any_sync(0xffffffffu,expired);
+    if(expired) { if(!threadIdx.x) c->error=expected; return; }
     __nanosleep(64);
   }
+  if(threadIdx.x) return;
   const auto t=now();
   if(expected==2) c->allSeen=t;
   const auto hold=expected==1 ? c->jitter : 25000u;
@@ -188,7 +193,7 @@ std::array<Ping,N> clocks(Team& team, Ping* p) {
   return result;
 }
 
-void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t window) {
+void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t window,int ctas) {
   const size_t bytes=ncclMultimemPlanEntrySize();
   void* host;
   CUDA(cudaMallocHost(&host,bytes));
@@ -196,7 +201,7 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t windo
                                 rs?ncclMultimemRS:ncclMultimemAG},0,0};
   cudaGraph_t graph{};
   CUDA(cudaStreamBeginCapture(r.stream,cudaStreamCaptureModeThreadLocal));
-  NCCL(ncclMultimemPlanRecordFirst(r.comm,&r.dev,1,0,&task,1,host,r.entries[rs],bytes,
+  NCCL(ncclMultimemPlanRecordFirst(r.comm,&r.dev,ctas,0,&task,1,host,r.entries[rs],bytes,
                                    r.stream,0,0,r.event));
   cudaStreamCaptureStatus status;
   cudaGraph_t source{};
@@ -222,6 +227,12 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t windo
   cudaGraphNodeType type;
   CUDA(cudaGraphNodeGetType(kernel,&type));
   CHECK(type==cudaGraphNodeTypeKernel);
+  CUDA_KERNEL_NODE_PARAMS params{};
+  CHECK(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(kernel),&params)==CUDA_SUCCESS);
+  CHECK(params.gridDimX==ctas && params.blockDimX==512);
+  cudaKernelNodeAttrValue cluster{};
+  CUDA(cudaGraphKernelNodeGetAttribute(kernel,cudaKernelNodeAttributeClusterDimension,&cluster));
+  CHECK(cluster.clusterDim.x==ctas);
   cudaKernelNodeAttrValue attr{};
   attr.accessPolicyWindow={r.bitmap,window,1.0f,cudaAccessPropertyPersisting,cudaAccessPropertyNormal};
   CUDA(cudaGraphKernelNodeSetAttribute(kernel,cudaKernelNodeAttributeAccessPolicyWindow,&attr));
@@ -236,11 +247,12 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control,size_t windo
   NCCL(ncclMultimemPlanSetControls(r.entries[rs],bytes,r.table,1,r.stream));
 }
 
-void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
+void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag,int sweepCtas) {
+  const int ctas=sweepCtas?sweepCtas:1;
   const size_t window=streamFlag?256:128;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==6);
+  CHECK(devices==N && ncclMultimemProbeVersion()==7);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
@@ -275,6 +287,7 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
     CUDA(cudaMalloc(&r.refs,sizeof(unsigned)));
     CUDA(cudaMalloc(&r.errors,sizeof(unsigned)));
     CUDA(cudaMalloc(&r.probe,sizeof(BitmapProbe)));
+    if(sweepCtas) CUDA(cudaMalloc(&r.sweep,sizeof(BitmapSweep)));
     CUDA(cudaMalloc(&r.table,sizeof(SearchControl)));
     CUDA(cudaMemsetAsync(r.refs,0,sizeof(unsigned),r.stream));
     NCCL(ncclMemAlloc((void**)&r.full,N*Bytes));
@@ -287,7 +300,7 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
       r.flag=reinterpret_cast<uint32_t*>(r.bitmap+16);
       row.marker=r.flag;
     }
-    row.fastCycles=BitmapProbeMode;
+    row.fastCycles=sweepCtas?BitmapWarpMode:BitmapProbeMode;
     row.regions=reinterpret_cast<const SearchRegion*>(r.probe);
     row.shardBytes=Bytes;
     CUDA(cudaMemcpy(r.table,&row,sizeof(row),cudaMemcpyHostToDevice));
@@ -304,7 +317,7 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
   NCCL(ncclGroupEnd());
   ncclDevCommRequirements req= NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
   req.lsaMultimem=true;
-  req.lsaBarrierCount=1;
+  req.lsaBarrierCount=ctas;
   NCCL(ncclGroupStart());
   for(int i=0;i<N;i++) {
     CUDA(cudaSetDevice(i));
@@ -317,12 +330,12 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag) {
     if(streamFlag) NCCL(ncclGetMultimemDevicePointer(r.bitmapWindow,0,r.dev.lsaMultimem,(void**)&r.multicast));
     for(bool rs:{false,true}) for(bool trigger:{false,true}) {
       if(streamFlag && trigger) continue;
-      capture(r,i,rs,trigger,control,window);
+      capture(r,i,rs,trigger,control,window,ctas);
     }
   }
 }
 
-void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request=nullptr) {
+void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request=nullptr,int sweepWorkers=0) {
   for(int i=N-1;i>=0;--i) {
     CUDA(cudaSetDevice(i));
     auto& r=team[i];
@@ -333,7 +346,7 @@ void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request
   if(request) {
     auto& r=team[0];
     CUDA(cudaSetDevice(0));
-    waitWorkers<<<1,1,0,r.control>>>(request,1,true);
+    waitWorkers<<<1,sweepWorkers?32:1,0,r.control>>>(request,1,true,sweepWorkers?sweepWorkers:W);
     CUDA(cudaGetLastError());
     writeFlag(r,1);
     foreground<<<1,1,0,r.control>>>(request);
@@ -344,8 +357,13 @@ void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request
   sync(team);
 }
 
+struct SweepCase {
+  int ctas, warps;
+  BitmapRoute route;
+};
+
 void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,unsigned cycles,
-           Policy policy,unsigned jitter,unsigned seed,bool trigger,bool timed=false) {
+           Policy policy,unsigned jitter,unsigned seed,bool trigger,bool timed=false,const SweepCase* sweep=nullptr) {
   const bool suspend=policy.suspend;
   CHECK(trigger || !suspend);
   CHECK(!trigger || policy.readMode==BitmapRead::Full);
@@ -356,6 +374,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   CUDA(cudaSetDevice(0));
   CUDA(cudaMemcpy(device,&c,sizeof(c),cudaMemcpyHostToDevice));
   std::array<BitmapProbe,N> history{};
+  const int workers=sweep?sweep->ctas*sweep->warps:W;
   for(int i=0;i<N;++i) {
     auto& r=team[i];
     CUDA(cudaSetDevice(i));
@@ -375,7 +394,16 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
                                        policy.raw?nullptr:r.table,1,r.stream));
       CUDA(cudaMemsetAsync(r.table,0,2*sizeof(uint64_t),r.stream));
     }
-    probe.acknowledgements=device->ack+i*W;
+    probe.acknowledgements=device->ack+i*workers;
+    if(sweep) {
+      BitmapSweep cfg{};
+      cfg.route=sweep->route;
+      cfg.warps=sweep->warps;
+      cfg.trace=!timed;
+      cfg.tiles=Bytes/4096;
+      probe.sweep=r.sweep;
+      CUDA(cudaMemcpy(r.sweep,&cfg,sizeof(cfg),cudaMemcpyHostToDevice));
+    }
     CUDA(cudaMemcpy(r.probe,&probe,sizeof(probe),cudaMemcpyHostToDevice));
     CUDA(cudaMemsetAsync(r.errors,0,sizeof(unsigned),r.stream));
     NCCL(ncclMultimemPlanSetPauses(r.entries[rs],ncclMultimemPlanEntrySize(),&cycles,1,r.stream));
@@ -386,7 +414,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   sync(team);
   auto pre=clocks(team,clock);
   const bool publish=policy.streamFlag && !timed;
-  replay(team,rs,trigger,timed,publish?device:nullptr);
+  replay(team,rs,trigger,timed,publish?device:nullptr,sweep?workers:0);
   auto post=clocks(team,clock);
   CUDA(cudaSetDevice(0));
   CUDA(cudaMemcpy(&c,device,sizeof(c),cudaMemcpyDeviceToHost));
@@ -438,6 +466,46 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
+    if(sweep) {
+      BitmapSweep result{};
+      CUDA(cudaMemcpy(&result,r.sweep,sizeof(result),cudaMemcpyDeviceToHost));
+      CHECK(result.route==sweep->route && result.warps==sweep->warps && result.trace==!timed);
+      CHECK(result.tiles==Bytes/4096 && probe.readMode==policy.readMode && probe.sweep==r.sweep);
+      if(timed || i) CHECK(!probe.orStart && !probe.andStart);
+      unsigned polls=0,checks=0;
+      for(int b=0;b<4;++b) {
+        CHECK(bool(result.polls[b])==(b<sweep->ctas && sweep->route==BitmapRoute::Controller));
+        polls+=result.polls[b];
+      }
+      const auto& pub=history[0];
+      for(int w=0;w<64;++w) {
+        const auto& x=result.worker[w];
+        if(w>=workers || sweep->route==BitmapRoute::Raw) {
+          CHECK(!x.completed && !x.parked && !x.reads);
+          continue;
+        }
+        const unsigned tiles=1+(result.tiles-1-w)/workers;
+        CHECK(x.completed==tiles && !x.abortReads);
+        CHECK(sweep->route==BitmapRoute::Clock ? !x.reads : x.reads>=tiles-1);
+        checks+=x.reads;
+        if(timed) { CHECK(!x.first && !x.parked && !x.resumed); continue; }
+        CHECK(x.first);
+        if(x.parked) CHECK(x.first<=x.lastIssue && x.total==tiles && x.nextTile==x.resumedTile && x.nextTile<tiles);
+        if(repeat>=0) std::fprintf(out,
+          "%s,%d,%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u\n",
+          policy.name,sweep->ctas,rs?"rs":"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
+          c.set[0],c.set[1],c.clear[0],pub.orStart,pub.orEnd,pub.andStart,pub.andEnd,
+          x.lastIssue,x.parked,x.resumed,x.nextIssue,x.nextTile,x.resumedTile,x.completed,x.reads,x.abortReads);
+      }
+      if(timed) {
+        float ms=0;
+        CUDA(cudaEventElapsedTime(&ms,r.begin,r.end));
+        CHECK(ms>0);
+        if(repeat>=0) std::fprintf(out,"%s,%d,%s,%u,%d,%d,%.9g,%u,%u,%u\n",
+          policy.name,sweep->ctas,rs?"rs":"ag",cycles,repeat,i,ms,checks,polls,jitter);
+      }
+      continue;
+    }
     if(publish) {
       const auto& pub=history[0];
       CHECK(probe.readMode==policy.readMode && probe.multicast==r.multicast);
@@ -511,19 +579,66 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   }
   CHECK(!std::fflush(out));
 }
+
+void warpSweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas) {
+  struct Variant {const char* name; int warps; BitmapRoute route; BitmapRead read;};
+  using R=BitmapRoute;
+  using B=BitmapRead;
+  std::vector<Variant> variants{
+    {"raw16",16,R::Raw,B::Clock},{"raw15",15,R::Raw,B::Clock},
+    {"clock15",15,R::Clock,B::Clock},{"static15",15,R::StaticShared,B::Clock}
+  };
+  const char* names[][3]={{"direct16-v1","direct15-v1","shared15-v1"},
+                          {"direct16-v2","direct15-v2","shared15-v2"},
+                          {"direct16-v3","direct15-v3","shared15-v3"},
+                          {"direct16-v4","direct15-v4","shared15-v4"}};
+  const B reads[]={B::Full,B::Acquire,B::Volatile,B::VolatileNoFence};
+  for(int v=0;v<4;++v) {
+    variants.push_back({names[v][0],16,R::Direct,reads[v]});
+    variants.push_back({names[v][1],15,R::Direct,reads[v]});
+    variants.push_back({names[v][2],15,R::Controller,reads[v]});
+  }
+  std::mt19937 gen(20261228);
+  unsigned seed=0;
+  std::array<unsigned,2> delays{0,16384};
+  for(int rep=-1;rep<30;++rep) {
+    std::shuffle(delays.begin(),delays.end(),gen);
+    for(unsigned cycles:delays) {
+      const unsigned jitter=10000+gen()%40001;
+      const bool rsFirst=(rep+1)%2;
+      for(bool rs:{rsFirst,!rsFirst}) {
+        std::shuffle(variants.begin(),variants.end(),gen);
+        ++seed;
+        for(auto item:variants) {
+          SweepCase spec{ctas,item.warps,item.route};
+          const bool raw=item.route==R::Raw && item.warps==16;
+          const Policy policy{item.name,raw?BitmapBoundaryOnly:0u,false,item.read,false,raw,!raw};
+          std::printf("TRIAL ctas=%d repeat=%d mode=%s cycles=%u op=%s\n",ctas,rep,item.name,cycles,rs?"rs":"ag");
+          trial(team,control,clock,events,rep,rs,cycles,policy,jitter,seed,false,true,&spec);
+          if(item.route==R::Direct || item.route==R::Controller)
+            trial(team,control,clock,flags,rep,rs,cycles,policy,jitter,seed,false,false,&spec);
+        }
+      }
+    }
+    std::printf("VERIFIED repeat=%d ctas=%d\n",rep,ctas);
+  }
+}
 } // namespace
 
 int main(int argc,char** argv) {
-  CHECK(argc==2 || argc==3);
+  const bool sweep=argc==4 && !std::strcmp(argv[1],"--warp");
+  CHECK(argc==2 || argc==3 || sweep);
+  if(sweep) CHECK(std::strlen(argv[3])==1 && *argv[3]>='1' && *argv[3]<='4');
+  const int ctas=sweep?*argv[3]-'0':0;
   const bool fence=argc==3 && !std::strcmp(argv[1],"--fence");
-  const bool streamFlag=fence || (argc==3 && !std::strcmp(argv[1],"--flag"));
+  const bool streamFlag=sweep || fence || (argc==3 && !std::strcmp(argv[1],"--flag"));
   const bool timed=argc==3 && !std::strcmp(argv[1],"--baseline");
   const bool cost=timed || (argc==3 && !std::strcmp(argv[1],"--cost"));
   const bool smoke=argc==3 && !cost && !streamFlag;
   CHECK((cost || streamFlag) ? N==4 : (smoke || N==8));
   std::setvbuf(stdout,nullptr,_IOLBF,0);
-  const std::string root=fence?std::string(argv[2])+"/":"";
-  FILE* out=std::fopen(fence?(root+"events.csv").c_str():argv[(cost||streamFlag)?2:1],"wx");
+  const std::string root=(sweep||fence)?std::string(argv[2])+"/":"";
+  FILE* out=std::fopen((sweep||fence)?(root+"events.csv").c_str():argv[(cost||streamFlag)?2:1],"wx");
   CHECK(out);
   FILE* quiet=nullptr;
   if(smoke || cost) {
@@ -541,7 +656,13 @@ int main(int argc,char** argv) {
     {"v3",0,false,BitmapRead::Volatile,false,false,true},
     {"v4",0,false,BitmapRead::VolatileNoFence,false,false,true}
   }};
-  if(fence) {
+  if(sweep) {
+    std::fputs("mode,ctas,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
+    traces[0]=std::fopen((root+"flag.csv").c_str(),"wx");
+    CHECK(traces[0]);
+    std::fputs("mode,ctas,",traces[0]);
+    std::fputs(flagHeader,traces[0]);
+  } else if(fence) {
     std::fputs("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n",out);
     for(int v=1;v<=4;++v) {
       traces[v]=std::fopen((root+variants[v].name+"/flag.csv").c_str(),"wx");
@@ -553,7 +674,7 @@ int main(int argc,char** argv) {
   Team team{};
   Control* control;
   Ping* clock;
-  initialize(team,control,clock,streamFlag);
+  initialize(team,control,clock,streamFlag,ctas);
   std::printf("BITMAP_MEASURE_START epoch=%ld gpus=%d smoke=%d\n",long(std::time(nullptr)),N,int(smoke));
   std::mt19937 gen(20261228);
   unsigned seed=0;
@@ -561,7 +682,8 @@ int main(int argc,char** argv) {
   std::vector<Case> cases;
   if(!smoke && !cost && !streamFlag) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
-  for(int rep=-1;rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
+  if(sweep) warpSweep(team,control,clock,out,traces[0],ctas);
+  for(int rep=-1;!sweep && rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
     if(streamFlag) {
       std::shuffle(delays.begin(),delays.end(),gen);
       const Policy dual{"flag",0,false,BitmapRead::Full,false,false,true};
@@ -641,6 +763,7 @@ int main(int argc,char** argv) {
     NCCL(ncclMemFree(r.full));
     NCCL(ncclMemFree(r.bitmap));
     for(auto p:r.entries) CUDA(cudaFree(p));
+    if(r.sweep) CUDA(cudaFree(r.sweep));
     CUDA(cudaFree(r.probe)); CUDA(cudaFree(r.table)); CUDA(cudaFree(r.errors));
     CUDA(cudaFree(r.local)); CUDA(cudaFree(r.refs));
     CUDA(cudaStreamDestroy(r.stream)); CUDA(cudaStreamDestroy(r.control));

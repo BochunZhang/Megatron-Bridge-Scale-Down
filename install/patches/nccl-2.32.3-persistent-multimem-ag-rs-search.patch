@@ -213,12 +213,152 @@ index ba07bd91..fc085b6a 100644
 
  # GIN symbol flow (how ncclGin_BackendMask<...> reaches the test):
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
+diff --git a/src/device/bitmap_warp.cuh b/src/device/bitmap_warp.cuh
+new file mode 100644
+index 00000000..b3df3f07
+--- /dev/null
++++ b/src/device/bitmap_warp.cuh
+@@ -0,0 +1,134 @@
++// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// Included inside the probe-only BF16 Plan after the warp-local STMC/LDMC helpers.
++using BitmapWord = cuda::atomic_ref<unsigned, cuda::thread_scope_block>;
++
++struct BitmapWarpPace {
++  SearchPace reader;
++  BitmapCheckpoint* sample;
++  unsigned* sharedBusy;
++  BitmapRoute route;
++  unsigned id, tiles, issued = 0, checks = 0;
++  bool trace, resumed = false;
++
++  __device__ __forceinline__ void before() const {} // single request after every worker's first issue
++
++  __device__ __forceinline__ void after() {
++    __syncwarp();
++    if (!(threadIdx.x & 31)) {
++      const auto last = trace ? stamp() : 0;
++      ++issued;
++      if (trace && issued == 1) {
++        sample->first = last;
++        asm volatile("st.release.sys.global.u32 [%0],%1;" ::
++                     "l"(reader.probe->acknowledgements+id), "r"(1u) : "memory");
++      }
++      if (resumed) { sample->nextIssue = last; resumed = false; }
++      const unsigned long long start = clock64();
++      if (issued == tiles) {
++        while (clock64()-start < reader.cycles) {}
++        sample->completed = issued;
++        sample->reads = checks;
++      } else {
++        uint64_t blocked = 0;
++        for (;;) {
++          bool busy = false;
++          if (route == BitmapRoute::Direct) {
++            busy = reader.sampleRequest(id == 0);
++            ++checks;
++          } else if (route != BitmapRoute::Clock) {
++            busy = BitmapWord(*sharedBusy).load(cuda::memory_order_acquire) != 0;
++            ++checks;
++          }
++          if (busy) {
++            const auto t = stamp();
++            if (!blocked) {
++              if (!trace || sample->parked) asm volatile("trap;");
++              blocked = t;
++              sample->parked = t;
++              sample->lastIssue = last;
++              sample->nextTile = issued;
++              sample->total = tiles;
++            }
++            if (t-blocked >= 10000000000ull) asm volatile("trap;");
++            continue;
++          }
++          if (reader.cycles && clock64()-start < reader.cycles) continue;
++          if (blocked) {
++            sample->resumed = stamp();
++            sample->resumedTile = issued;
++            resumed = true;
++          }
++          break;
++        }
++      }
++    }
++    __syncwarp();
++  }
++};
++
++template<MultimemPlanKind Kind, class P>
++__device__ __forceinline__ void bitmapTransfer(Phase& phase, WarpSlice slice, P pace) {
++  if constexpr (Kind == MultimemPlanKind::AgBf16)
++    warpAllGather_STMC_impl<false, false>(&phase.args, blockIdx.x, pace, slice);
++  else if constexpr (Kind == MultimemPlanKind::RsSumBf16)
++    warpReduceScatter_LDMC_impl<false, FuncSum, __nv_bfloat16>(&phase.args, blockIdx.x, pace, slice);
++  else asm volatile("trap;");
++}
++
++template<MultimemPlanKind Kind>
++__device__ __forceinline__ void bitmapWarpWork(Phase& phase, const MultimemPlanEntry& entry,
++                                               const MultimemOptions& opts) {
++  __shared__ unsigned busy, done;
++  SearchPace reader = adaptive(entry, opts);
++  reader.probe = (BitmapProbe*)entry.control->regions;
++  reader.readMode = reader.probe->readMode;
++  auto* sweep = reader.probe->sweep;
++  const auto route = sweep->route;
++  const unsigned workers = sweep->warps;
++  if (gridDim.x > 4 || blockDim.x != 512 || (workers != 15 && workers != 16) ||
++      (route == BitmapRoute::Controller && workers != 15)) asm volatile("trap;");
++  if (!threadIdx.x) { busy = 0; done = 0; }
++  __syncthreads();
++  ncclLsaBarrierSession<ncclCoopCta> bar(ncclCoopCta(), phase.args.kcomm.devComm,
++                                         ncclTeamTagLsa(), blockIdx.x, true);
++  bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
++
++  const unsigned warp = threadIdx.x / 32;
++  if (warp < workers) {
++    const WarpSlice slice{int(threadIdx.x), int(workers*32)};
++    if (route == BitmapRoute::Raw) {
++      if (entry.pauseCycles) bitmapTransfer<Kind>(phase, slice, Pace<true,false>{nullptr,entry.pauseCycles,0});
++      else bitmapTransfer<Kind>(phase, slice, SymkUnpaced{});
++    } else {
++      // flattenIx orders the block index before the warp index.
++      const unsigned id = warp*gridDim.x + blockIdx.x;
++      const unsigned tiles = 1+(sweep->tiles-1-id)/(gridDim.x*workers);
++      BitmapWarpPace gate{reader, sweep->worker+id, &busy, route, id, tiles, 0, 0, bool(sweep->trace)};
++      bitmapTransfer<Kind>(phase, slice, gate);
++      __syncwarp();
++      if (route == BitmapRoute::Controller && !(threadIdx.x & 31))
++        BitmapWord(done).fetch_add(1, cuda::memory_order_release);
++    }
++  } else if (route == BitmapRoute::Controller && !(threadIdx.x & 31)) {
++    // Warp 15 has no payload. Only CTA 0 may modify this rank's multicast bit.
++    unsigned state = 0, polls = 0;
++    const auto start = stamp();
++    for (;;) {
++      const unsigned request = reader.sampleRequest(blockIdx.x == 0);
++      ++polls;
++      if (request != state) {
++        BitmapWord(busy).store(request, cuda::memory_order_release);
++        state = request;
++      }
++      if (!state && BitmapWord(done).load(cuda::memory_order_acquire) == workers) break;
++      if (!(polls & 255u) && stamp()-start >= 10000000000ull) asm volatile("trap;");
++    }
++    sweep->polls[blockIdx.x] = polls;
++  }
++  // All 16 warps rejoin before either the LSA close or the next Plan item.
++  __syncthreads();
++  bar.sync(ncclCoopCta(), Kind == MultimemPlanKind::AgBf16 ? cuda::memory_order_release : cuda::memory_order_relaxed);
++}
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..ac06135d
+index 00000000..27f56864
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
-@@ -0,0 +1,768 @@
+@@ -0,0 +1,787 @@
 +/*************************************************************************
 + * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 + * SPDX-License-Identifier: Apache-2.0
@@ -231,6 +371,9 @@ index 00000000..ac06135d
 +#include "symmetric/all_gather.cuh"
 +#include "symmetric/reduce_scatter.cuh"
 +#include <cooperative_groups.h>
++#ifdef NCCL_MULTIMEM_BITMAP_PROBE
++#include <cuda/atomic>
++#endif
 +#include <cstddef>
 +
 +namespace {
@@ -268,8 +411,15 @@ index 00000000..ac06135d
 +  return ncclSuccess;
 +}
 +
++bool ncclBitmapProbeEnabled() {
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 6; }
++  return true;
++#else
++  return false;
++#endif
++}
++#ifdef NCCL_MULTIMEM_BITMAP_PROBE
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 7; }
 +#endif
 +
 +namespace {
@@ -771,6 +921,9 @@ index 00000000..ac06135d
 +}
 +
 +#ifdef NCCL_MULTIMEM_BF16_PLAN
++#if defined(NCCL_MULTIMEM_BITMAP_PROBE) && __CUDA_ARCH__ >= 900
++#include "bitmap_warp.cuh"
++#endif
 +// Only real, homogeneous, serial batches. Preserve the HBM descriptor read,
 +// per-channel LSA barriers and the exact pause site selected by V4/V5.
 +template<MultimemPlanKind Kind, class Policy>
@@ -802,6 +955,12 @@ index 00000000..ac06135d
 +    if (threadIdx.x == 0) phase.work = entry.task.work;
 +    __syncthreads();
 +    const unsigned cycles = entry.pauseCycles;
++#ifdef NCCL_MULTIMEM_BITMAP_PROBE
++    if (entry.control && entry.control->fastCycles == BitmapWarpMode) {
++      bitmapWarpWork<Kind>(phase, entry, opts);
++      endSearch(entry);
++    } else
++#endif
 +    if (entry.control || opts.begin || opts.end != 65536) {
 +      bf16Work<Kind>(phase, adaptive(entry, opts));
 +      endSearch(entry);
@@ -1200,10 +1359,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..eba9789b
+index 00000000..dcfdd95b
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,282 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1237,42 +1396,46 @@ index 00000000..eba9789b
 +    asm volatile("st.release.sys.global.u32 [%0],%1;" ::
 +      "l"(probe->acknowledgements + threadIdx.x/32), "r"(value) : "memory");
 +  }
-+  // One CTA per rank. Only lane 0 of warp 0 may change its rank's bit.
-+  __device__ __forceinline__ void streamGate(unsigned long long start) {
-+    auto& cp = probe->worker[threadIdx.x/32];
++  __device__ __forceinline__ bool sampleRequest(bool publisher) {
 +    // Only the diagnostic stream gate varies alias ordering. The local
 +    // request and the multicast release semantics are held fixed.
 +    const bool writerFence = readMode != BitmapRead::VolatileNoFence;
 +    const bool volatileRead = readMode == BitmapRead::Volatile || readMode == BitmapRead::VolatileNoFence;
++    unsigned local;
++    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(local) : "l"(control->marker) : "memory");
++    if (publisher && bool(local) != published) {
++      const auto t = timestamp();
++      if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
++      if (local) {
++        asm volatile("multimem.red.release.sys.global.or.b64 [%0], %1;" ::
++                     "l"(probe->multicast), "l"(probe->bit) : "memory");
++      } else {
++        asm volatile("multimem.red.release.sys.global.and.b64 [%0], %1;" ::
++                     "l"(probe->multicast), "l"(~probe->bit) : "memory");
++      }
++      if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
++      const auto done = timestamp();
++      if (local) { probe->orStart = t; probe->orEnd = done; }
++      else { probe->andStart = t; probe->andEnd = done; }
++      published = bool(local);
++    }
++    uint64_t mask;
++    if (readMode == BitmapRead::Full) asm volatile("fence.proxy.alias;" ::: "memory");
++    if (volatileRead) {
++      asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++    } else {
++      asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
++    }
++    return local || mask;
++  }
++  // One CTA per rank. Only lane 0 of warp 0 may change its rank's bit.
++  __device__ __forceinline__ void streamGate(unsigned long long start) {
++    auto& cp = probe->worker[threadIdx.x/32];
 +    uint64_t blocked = 0;
 +    for (;;) {
-+      unsigned local;
-+      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(local) : "l"(control->marker) : "memory");
-+      if (threadIdx.x == 0 && bool(local) != published) {
-+        const auto t = timestamp();
-+        if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
-+        if (local) {
-+          asm volatile("multimem.red.release.sys.global.or.b64 [%0], %1;" ::
-+                       "l"(probe->multicast), "l"(probe->bit) : "memory");
-+        } else {
-+          asm volatile("multimem.red.release.sys.global.and.b64 [%0], %1;" ::
-+                       "l"(probe->multicast), "l"(~probe->bit) : "memory");
-+        }
-+        if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
-+        const auto done = timestamp();
-+        if (local) { probe->orStart = t; probe->orEnd = done; }
-+        else { probe->andStart = t; probe->andEnd = done; }
-+        published = bool(local);
-+      }
-+      uint64_t mask;
-+      if (readMode == BitmapRead::Full) asm volatile("fence.proxy.alias;" ::: "memory");
-+      if (volatileRead) {
-+        asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
-+      } else {
-+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(mask) : "l"(control->replica) : "memory");
-+      }
++      const bool busy = sampleRequest(threadIdx.x == 0);
 +      ++reads;
-+      if (local || mask) {
++      if (busy) {
 +        const auto t = timestamp();
 +        if (!blocked) {
 +          blocked = t;
@@ -1483,7 +1646,7 @@ index 00000000..eba9789b
 +}
 +__device__ __forceinline__ bool searchTail(const SearchPace& p) { return !searchStopped(p) && p.end == 65536; }
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index 1392971b..fda3e25f 100644
+index 1392971b..1ac342ef 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
 @@ -6,6 +6,7 @@
@@ -1545,7 +1708,7 @@ index 1392971b..fda3e25f 100644
            } else {
              maxDynamicSmem = std::min(maxDynamicSmem, dynSmem);
            }
-@@ -2635,6 +2643,462 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
+@@ -2635,6 +2643,464 @@ static ncclResult_t hostToDevRedOp(ncclDevRedOpFull* opFull, ncclRedOp_t op, ncc
    return ncclSuccess;
  }
 
@@ -1781,11 +1944,13 @@ index 1392971b..fda3e25f 100644
 +  return ncclSuccess;
 +}
 +
++extern bool ncclBitmapProbeEnabled();
 +static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
 +    uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
 +    void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps, cudaEvent_t started = nullptr) {
 +  if (!comm || !tasks || !count || count >= MultimemClosed || rsPrefix >= count ||
-+      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8) || (rsPrefix && ctas > 6) ||
++      (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8 &&
++       !(ctas == 3 && count == 1 && !warps.ag && ncclBitmapProbeEnabled())) || (rsPrefix && ctas > 6) ||
 +      !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||
 +      (uintptr_t)host % alignof(MultimemPlanEntry) || (uintptr_t)device % alignof(MultimemPlanEntry))
 +    return ncclInvalidArgument;
@@ -2008,7 +2173,7 @@ index 1392971b..fda3e25f 100644
  ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info) {
    struct ncclKernelPlanner* planner = &comm->planner;
    if (info->stream != planner->streamRecent || planner->streams == nullptr) {
-@@ -2938,6 +3402,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
+@@ -2938,6 +3404,7 @@ static ncclResult_t ceCollTaskAppend(struct ncclComm* comm, struct ncclInfo* inf
    t->sendWin = sendWin;
    t->recvWin = recvWin;
 
@@ -2016,7 +2181,7 @@ index 1392971b..fda3e25f 100644
    ncclIntruQueueEnqueue(&planner->collCeTaskQueue, t);
    ncclProfilerStopCollApiEvent();
 
-@@ -3395,6 +3860,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
+@@ -3395,6 +3862,11 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
        int perCall = info->collConfig.CTAPolicy;
        bool envOverridden = ncclGetEnvCtaPolicy() != NCCL_CONFIG_UNDEF_INT;
        info->collConfig.CTAPolicy = ncclCollConfigResolveCTAPolicy(perCall, comm->config.CTAPolicy, envOverridden);
@@ -2074,10 +2239,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..1a0cfc61
+index 00000000..041eee2f
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,50 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2117,6 +2282,16 @@ index 00000000..1a0cfc61
 +  BitmapCheckpoint worker[16];
 +  uint64_t* multicast;
 +  uint64_t bit, orStart, orEnd, andStart, andEnd;
++  struct BitmapSweep* sweep;
++};
++
++constexpr uint64_t BitmapWarpMode = uint64_t(1) << 35;
++enum class BitmapRoute : uint32_t { Raw, Clock, StaticShared, Direct, Controller };
++struct BitmapSweep {
++  BitmapRoute route;
++  uint32_t warps, trace, tiles;
++  uint32_t polls[4];
++  BitmapCheckpoint worker[64];
 +};
 diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h
 new file mode 100644

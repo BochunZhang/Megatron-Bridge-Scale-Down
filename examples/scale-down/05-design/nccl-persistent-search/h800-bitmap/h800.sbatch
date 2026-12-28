@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -126,7 +126,20 @@ elif [[ $profile == fence ]]; then
     done
 fi
 rc=0
-"$job/latency" "${latency_args[@]}" || rc=$?
+if [[ $profile == warp ]]; then
+    outputs=(trials.csv summary.csv)
+    analysis_args=("$job" --warp)
+    for ctas in 1 2 4 3; do
+        stage "warp-cta-$ctas"
+        mkdir "$job/cta$ctas"
+        "$job/latency" --warp "$job/cta$ctas" "$ctas" || rc=$?
+        verify
+        (( rc == 0 )) || exit "$rc"
+        outputs+=("cta$ctas/events.csv" "cta$ctas/flag.csv")
+    done
+else
+    "$job/latency" "${latency_args[@]}" || rc=$?
+fi
 verify
 (( rc == 0 )) || exit "$rc"
 stage analysis

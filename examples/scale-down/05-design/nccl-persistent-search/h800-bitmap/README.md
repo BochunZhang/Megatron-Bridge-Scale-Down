@@ -1,5 +1,23 @@
 # H800 persistent AG / RS 位图暂停与断点续传
 
+## 多 CTA 与控制 warp
+
+在七个参数后加 `--warp`。单机 4 张 H800，每卡 128 MiB 分片，BF16 AG 与 RS SUM 分开测。每卡依次启动 1、2、4、3 个 CTA，每 CTA 512 线程。3 CTA 只在探针构建的单任务 Plan 放行，核对实际图节点的 grid、block 和 cluster。每个 CTA 使用自己的 LSA 屏障槽，所有 warp 在分工前和结束后共同同步。数据按 warp 编号乘 CTA 数再加 CTA 编号交错分配，逐 warp 检查尾块和续传游标，逐元素验证输出。
+
+| 路径 | 数据 warp | 检查方式 |
+|---|---:|---|
+| raw16 / raw15 | 16 / 15 | 原始 Plan / 同样传输原语但空出最后一个 warp |
+| clock15 | 15 | 保留数据循环内的同步、计时和判断，跳过状态读取 |
+| static15 | 15 | 只读固定为零的 CTA 共享标志 |
+| direct16 / direct15 | 16 / 15 | 每个通信 warp 的 leader 读取本地 flag 和 bitmap |
+| shared15 | 15 | 最后一个 warp 的 lane 0 轮询全局状态，变化时以 block 作用域 release 写入共享标志，数据 warp 以 acquire 读取 |
+
+后三种布局各测下面的 V1–V4，只有 CTA 0 的指定 leader 发布本卡位。控制 warp 等本 CTA 数据 warp 全部结束且状态空闲后退出。业务流仍由 GPU 0 发出一对 Stream Write，中间是 500 µs 合成负载，不等暂停确认。连续阻塞 10 秒触发异常。保留 CUDA Graph、通信优先和 L2 优先窗口。无模型层或 RMSNorm，层间 strong sync 和 SM margin 不适用。V2–V4 为内存顺序诊断，不能据此批准生产使用。
+
+每个方向测 0 和 16,384 cycles，预热一次后做 30 轮。相同 CTA、方向和周期内输入及抖动配对，随机打乱布局。每轮各模式先做 CUDA Event 无置位计时，数据循环关闭逐块时间戳，保留检查计数。动态布局再做插桩的置位回放。共 7,680 次无置位和 5,760 次置位。每个 `ctaN` 目录保存 `events.csv` 和 `flag.csv`。在运行根目录用 `analyze.py DIR --warp` 汇总，时间差为本模式减对应 reference。重点比较 shared15 与 direct15、direct16 与 raw16、static15 与 clock15。前者还需要结合 raw15、raw16 评估少一个通信 warp 的代价。
+
+报告四卡 AlgBW（512 MiB / 时间）、BusBW（384 MiB / 时间）和分片吞吐（128 MiB / 时间）。BusBW 是等效带宽。暂停统计按每次回放的最晚通信 warp 计算，时钟与漏检限制同下。共享读取只代替控制状态读取，通信数据仍走原来的 STMC / LDMC。各 CTA 配置独立启动，不同时重叠。历史版本的插桩及布局不同，使用本次同一二进制内的配对结果做归因。
+
 ## 四卡 Alias Fence 对照
 
 在七个提交参数后追加 `--fence`。仅限独立探针，V2–V4 用于验证性能与发现异常。即使没有漏检，也不能证明省略别名栅栏符合 PTX 内存模型。训练路径保持原样。

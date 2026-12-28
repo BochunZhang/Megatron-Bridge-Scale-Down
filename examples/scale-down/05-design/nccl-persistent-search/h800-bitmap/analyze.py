@@ -34,11 +34,11 @@ WARPS = 16
 TILES = 2048
 
 
-def _check_coverage(rows: list[dict], gpus: int) -> None:
+def _check_coverage(rows: list[dict], gpus: int, workers: int = WARPS) -> None:
     if (
         gpus not in (4, 8)
-        or len(rows) != gpus * WARPS
-        or {(r["rank"], r["warp"]) for r in rows} != set(product(range(gpus), range(WARPS)))
+        or len(rows) != gpus * workers
+        or {(r["rank"], r["warp"]) for r in rows} != set(product(range(gpus), range(workers)))
     ):
         raise ValueError("Incomplete rank/warp coverage")
 
@@ -316,9 +316,9 @@ def analyze_baseline(directory: Path, *, fence: bool = False) -> None:
     _write(directory / "summary.csv", summary)
 
 
-def flag_trial(rows: list[dict], *, fence: bool = False) -> dict:
+def flag_trial(rows: list[dict], *, fence: bool = False, sweep_workers: int | None = None) -> dict:
     """Bound the group last issue and last observed pause relative to the GPU 0 write."""
-    _check_coverage(rows, 4)
+    _check_coverage(rows, 4, sweep_workers or WARPS)
     h = rows[0]
     common = ("pre_write", "work_begin", "work_end", "or_begin", "or_end", "and_begin", "and_end", "jitter")
     if not 0 < h["pre_write"] <= h["work_begin"] <= h["work_end"] - 500_000:
@@ -330,10 +330,11 @@ def flag_trial(rows: list[dict], *, fence: bool = False) -> dict:
         raise ValueError("Bad publication order")
     observed = []
     for r in rows:
+        tiles = 1 + (TILES * WARPS - 1 - r["warp"]) // sweep_workers if sweep_workers else TILES
         if (
             any(r[k] != h[k] for k in common)
-            or r["completed"] != TILES
-            or r["reads"] < TILES
+            or r["completed"] != tiles
+            or r["reads"] < tiles - int(sweep_workers is not None)
             or r["abort_reads"]
             or r["pre_lo"] > r["pre_hi"]
             or r["post_lo"] > r["post_hi"]
@@ -341,7 +342,7 @@ def flag_trial(rows: list[dict], *, fence: bool = False) -> dict:
             raise ValueError("Bad flag replay or calibration")
         if not r["seen"]:
             continue
-        if not (0 < r["last"] <= r["seen"] < r["resume"] <= r["next"] and 0 < r["tile"] == r["resumed_tile"] < TILES):
+        if not (0 < r["last"] <= r["seen"] < r["resume"] <= r["next"] and 0 < r["tile"] == r["resumed_tile"] < tiles):
             raise ValueError("Bad flag checkpoint")
         observed.append(r)
     result = dict(observed=len(observed), status="miss")
@@ -438,6 +439,144 @@ def analyze_fence(directory: Path) -> None:
     _write(directory / "summary.csv", summary)
 
 
+SWEEP_REPEATS = 30
+SWEEP_DELAYS = (0, 16384)
+SWEEP_GATES = tuple(f"{layout}-v{v}" for layout in ("direct16", "direct15", "shared15") for v in range(1, 5))
+SWEEP_MODES = ("raw16", "raw15", "clock15", "static15", *SWEEP_GATES)
+
+
+def _sweep_workers(mode: str, ctas: int) -> int:
+    return ctas * (16 if mode.split("-")[0].endswith("16") else 15)
+
+
+def _sweep_events(rows: list[dict], mode: str, ctas: int, cycles: int) -> dict:
+    if sorted(int(r["rank"]) for r in rows) != list(range(4)):
+        raise ValueError("Missing or duplicate rank")
+    workers = _sweep_workers(mode, ctas)
+    minimum = TILES * WARPS - workers
+    times = []
+    polls = []
+    checks = []
+    for row in rows:
+        ms = float(row["event_ms"])
+        reads, controller = int(row["checks"]), int(row["polls"])
+        if mode.startswith(("raw", "clock")):
+            counts_ok = reads == 0
+        else:
+            counts_ok = reads >= minimum if cycles else reads == minimum
+        if (
+            not math.isfinite(ms)
+            or ms <= 0
+            or not counts_ok
+            or (controller < ctas if mode.startswith("shared") else controller != 0)
+            or row["jitter"] != rows[0]["jitter"]
+        ):
+            raise ValueError("Invalid sweep timing, route or pairing")
+        times.append(ms)
+        polls.append(controller)
+        checks.append(reads)
+    return dict(event_ms=max(times), jitter=int(rows[0]["jitter"]), checks=sum(checks), controller_polls=sum(polls))
+
+
+def _sweep_groups(path: Path, ctas: int):
+    with path.open(newline="") as f:
+        for key, group in groupby(
+            csv.DictReader(f), lambda r: (r["mode"], r["op"], int(r["cycles"]), int(r["repeat"]))
+        ):
+            rows = list(group)
+            if any(int(r["ctas"]) != ctas for r in rows):
+                raise ValueError("Mismatch between CTA directory and data")
+            yield key, rows
+
+
+def analyze_warp(directory: Path) -> None:
+    """Compare matched four-rank timings and flag trials, retaining incomplete stops."""
+    records, summary = [], []
+    for ctas in (1, 2, 3, 4):
+        root = directory / f"cta{ctas}"
+        times = {}
+        for key, group in _sweep_groups(root / "events.csv", ctas):
+            if key in times:
+                raise ValueError("Duplicate quiet trial")
+            times[key] = _sweep_events(group, key[0], ctas, key[2])
+        if times.keys() != set(product(SWEEP_MODES, OPS, SWEEP_DELAYS, range(SWEEP_REPEATS))):
+            raise ValueError("Incomplete quiet sweep")
+        seen = set()
+        for key, group in _sweep_groups(root / "flag.csv", ctas):
+            if key in seen or key not in times or int(group[0]["jitter"]) != times[key]["jitter"]:
+                raise ValueError("Unmatched pause trial")
+            seen.add(key)
+            data = [{k: int(v) for k, v in r.items() if k not in ("mode", "op")} for r in group]
+            times[key].update(flag_trial(data, fence=True, sweep_workers=_sweep_workers(key[0], ctas)))
+        if seen != set(product(SWEEP_GATES, OPS, SWEEP_DELAYS, range(SWEEP_REPEATS))):
+            raise ValueError("Incomplete pause sweep")
+        for (mode, op, cycles, i), measurement in times.items():
+            if measurement["jitter"] != times["raw16", op, cycles, i]["jitter"]:
+                raise ValueError("Unpaired layout jitter")
+            records.append(dict(ctas=ctas, mode=mode, op=op, cycles=cycles, repeat=i, **measurement))
+        for mode, op, cycles in product(SWEEP_MODES, OPS, SWEEP_DELAYS):
+            obs = [times[mode, op, cycles, i] for i in range(SWEEP_REPEATS)]
+            ms = median(r["event_ms"] for r in obs)
+            shard = TILES * WARPS * 4096 / (1e6 * ms)
+            reference = (
+                mode.replace("shared15", "direct15")
+                if mode.startswith("shared")
+                else (
+                    "clock15"
+                    if mode == "static15" or mode.startswith("direct15")
+                    else "raw15"
+                    if mode == "clock15"
+                    else "raw16"
+                )
+            )
+            ref = [times[reference, op, cycles, i] for i in range(SWEEP_REPEATS)]
+            delta = [a["event_ms"] - b["event_ms"] for a, b in zip(obs, ref)]
+            row = dict(
+                ctas=ctas,
+                mode=mode,
+                op=op,
+                cycles=cycles,
+                n=len(obs),
+                event_ms=ms,
+                shard_GBps=shard,
+                algbw_GBps=4 * shard,
+                busbw_GBps=3 * shard,
+                reference=reference,
+                paired_delta_ms=median(delta),
+                faster_pairs=sum(v < 0 for v in delta),
+                checks_p50=median(r["checks"] for r in obs),
+                controller_polls_p50=median(r["controller_polls"] for r in obs),
+            )
+            if mode in SWEEP_GATES:
+                valid = [r for r in obs if r["status"] == "ok"]
+                for status in ("ok", "miss", "uncertain_or_late", "early_resume"):
+                    row[status] = sum(r["status"] == status for r in obs)
+                for metric in (
+                    "issue_tail_ns",
+                    "stop_ns",
+                    "and_to_next_ns",
+                    "write_span_ns",
+                    "issue_tail_lo_ns",
+                    "issue_tail_hi_ns",
+                    "stop_lo_ns",
+                    "stop_hi_ns",
+                ):
+                    values = [r[metric] for r in valid]
+                    if values:
+                        row[metric + "_p50"] = median(values)
+                    if len(values) > 1:
+                        row[metric + "_p95"] = quantiles(values, n=100, method="inclusive")[94]
+                if mode.startswith("shared"):
+                    paired = [(a, b) for a, b in zip(obs, ref) if a["status"] == b["status"] == "ok"]
+                    row["paired_valid"] = len(paired)
+                    if paired:
+                        for metric in ("issue_tail_ns", "stop_ns"):
+                            row["paired_delta_" + metric] = median(a[metric] - b[metric] for a, b in paired)
+            summary.append(row)
+    _write(directory / "trials.csv", records)
+    _write(directory / "summary.csv", summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
@@ -447,8 +586,11 @@ if __name__ == "__main__":
     profile.add_argument("--baseline", action="store_true")
     profile.add_argument("--flag", action="store_true")
     profile.add_argument("--fence", action="store_true")
+    profile.add_argument("--warp", action="store_true")
     args = parser.parse_args()
-    if args.fence:
+    if args.warp:
+        analyze_warp(args.directory)
+    elif args.fence:
         analyze_fence(args.directory)
     elif args.flag:
         analyze_flag(args.directory)

@@ -16,6 +16,63 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("ctas", [1, 2, 3, 4])
+@pytest.mark.parametrize("warps", [15, 16])
+def test_warp_sweep_coverage(ctas: int, warps: int) -> None:
+    workers = ctas * warps
+    rows = []
+    for rank in range(4):
+        for w in range(workers):
+            tiles = len(range(w, 32768, workers))
+            rows.append(
+                dict(
+                    rank=rank,
+                    warp=w,
+                    jitter=10000,
+                    pre_write=1000,
+                    work_begin=1200,
+                    work_end=501200,
+                    or_begin=1400,
+                    or_end=1600,
+                    and_begin=502000,
+                    and_end=502100,
+                    pre_lo=0,
+                    pre_hi=0,
+                    post_lo=0,
+                    post_hi=0,
+                    completed=tiles,
+                    reads=tiles - 1,
+                    abort_reads=0,
+                    last=2000 + w,
+                    seen=3000 + w,
+                    resume=502400,
+                    next=503000,
+                    tile=5,
+                    resumed_tile=5,
+                )
+            )
+    assert sum(r["completed"] for r in rows) == 4 * 32768
+    trial = ANALYSIS["flag_trial"]
+    result = trial(rows, fence=True, sweep_workers=workers)
+    assert result["observed"] == 4 * workers and result["stop_ns"] == 1900 + workers - 1
+    with pytest.raises(ValueError, match="coverage"):
+        trial(rows[:-1], fence=True, sweep_workers=workers)
+    rows[-1]["completed"] += 1
+    with pytest.raises(ValueError, match="Bad flag"):
+        trial(rows, fence=True, sweep_workers=workers)
+
+
+def test_warp_controller_counts() -> None:
+    check = ANALYSIS["_sweep_events"]
+    rows = [dict(rank=i, event_ms=1 + i, polls=3, checks=32768 - 45, jitter=1) for i in range(4)]
+    assert check(rows, "shared15-v1", 3, 0)["event_ms"] == 4
+    with pytest.raises(ValueError, match="route"):
+        check(rows, "direct15-v1", 3, 0)
+    rows[0]["polls"] = 0
+    with pytest.raises(ValueError, match="route"):
+        check(rows, "shared15-v1", 3, 0)
+
+
 def test_stream_flag_bounds_and_misses() -> None:
     """A rank offset and a bracketed stream write both contribute to the interval."""
     epoch = 1_800_000_000_000_000_000
