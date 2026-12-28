@@ -12,6 +12,13 @@ sha=${4:?Bridge commit}
 core_branch=${5:?MCore branch}
 core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
+gpus=8
+profile=full
+if (( $# != 7 )); then
+    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8]" >&2; exit 2; }
+    gpus=$9
+    profile=smoke
+fi
 suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 test ! -e sources.txt
 test ! -e build.id
@@ -46,13 +53,14 @@ test "$(grep -Fxc "$build" allocator-paths.txt)" = 1
 test -r "$stack/env.sh"
 export SCALE_DOWN_ENV_NAME="${SCALE_DOWN_ENV_NAME:?shared Python environment name}"
 test -x "$stack/megatron-bridge/.venv/$SCALE_DOWN_ENV_NAME/bin/python"
-sha256sum sources.txt repositories.txt bridge/"$suite"/h800.sbatch "$stack/env.sh" >sources.sha256
+echo "$profile $gpus" >experiment.txt
+sha256sum sources.txt repositories.txt experiment.txt bridge/"$suite"/h800.sbatch "$stack/env.sh" >sources.sha256
 args=(-A "$account" -N1 -n1 -c8 --chdir="$job" --output="$job/slurm-%j.out" --export=ALL)
-cpu=$(sbatch --parsable "${args[@]}" -J bitmap-build -p cpu -t 04:00:00 "bridge/$suite/h800.sbatch" "$stack/env.sh" build)
+cpu=$(sbatch --parsable "${args[@]}" -J "bitmap-build-$gpus" -p cpu -t 04:00:00 "bridge/$suite/h800.sbatch" "$stack/env.sh" build)
 cpu=${cpu%%;*}
 [[ $cpu =~ ^[0-9]+$ ]]
 echo "$cpu" >build.id
-gpu=$(sbatch --parsable "${args[@]}" -J bitmap-h800 -p normal --gpus-per-node=8 -t 00:45:00 \
+gpu=$(sbatch --parsable "${args[@]}" -J "bitmap-h800-$gpus" -p normal --gpus-per-node="$gpus" -t 00:45:00 \
     --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "bridge/$suite/h800.sbatch" "$stack/env.sh" gpu)
 gpu=${gpu%%;*}
 [[ $gpu =~ ^[0-9]+$ ]]

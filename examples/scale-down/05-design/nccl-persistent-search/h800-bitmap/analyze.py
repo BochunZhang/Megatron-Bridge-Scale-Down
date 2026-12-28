@@ -14,9 +14,9 @@
 
 """Summarize paired trials. The independent unit is a complete graph replay."""
 
+import argparse
 import csv
 import random
-import sys
 from itertools import groupby, product
 from pathlib import Path
 from statistics import median, quantiles
@@ -26,22 +26,35 @@ DELAYS = (0, 512, 1536, 2816, 5632, 8192, 16384)
 MODES = ("poll", "exit")
 OPS = ("ag", "rs")
 REPEATS = 60
+SMOKE_MODES = ("poll", "continuous", "periodic")
+SMOKE_DELAYS = (0, 2816, 8192, 16384)
+SMOKE_REPEATS = 12
+WARPS = 16
+TILES = 2048
 
 
-def trial(rows: list[dict]) -> dict:
+def _check_coverage(rows: list[dict], gpus: int) -> None:
+    if (
+        gpus not in (4, 8)
+        or len(rows) != gpus * WARPS
+        or {(r["rank"], r["warp"]) for r in rows} != set(product(range(gpus), range(WARPS)))
+    ):
+        raise ValueError("Incomplete rank/warp coverage")
+
+
+def trial(rows: list[dict], *, gpus: int = 8) -> dict:
     """Bracket timestamps on the requesting GPU. Never subtract raw clocks on two GPUs."""
     head = rows[0]
     t0 = head["set_ns"]
-    if len(rows) != 128 or {(r["rank"], r["warp"]) for r in rows} != set(product(range(8), range(16))):
-        raise ValueError("Incomplete rank/warp coverage")
+    _check_coverage(rows, gpus)
     common = ("set_ns", "all_ack_ns", "clear_ns", "jitter", "set_return_ns", "clear_return_ns")
     if not t0 <= head["set_return_ns"] <= head["all_ack_ns"] <= head["clear_ns"] - 25000:
         raise ValueError("Invalid request or release order")
     if any(
         any(r[k] != head[k] for k in common)
         or not (
-            r["total"] == r["completed"] == 2048
-            and 0 < r["checkpoint"] == r["resumed_tile"] < 2048
+            r["total"] == r["completed"] == TILES
+            and 0 < r["checkpoint"] == r["resumed_tile"] < TILES
             and 0 < r["first_ns"] <= r["last_ns"] <= r["seen_ns"] < r["resume_ns"] <= r["next_ns"]
         )
         for r in rows
@@ -91,10 +104,25 @@ def _interval(values):
     return median(values), dist[49], dist[1949]
 
 
-def analyze(directory: Path) -> None:
-    """Validate every row before publishing per-trial and paired quantiles."""
+def _quiet(rows: list[dict], *, gpus: int) -> dict:
+    _check_coverage(rows, gpus)
+    spans = {(r["rank"], r["start_ns"], r["end_ns"]) for r in rows}
+    if len(spans) != gpus or any(not 0 < start < end for _, start, end in spans):
+        raise ValueError("Inconsistent untriggered Plan duration")
+    for row in rows:
+        if row["reads"] < TILES or ((row["mode"] == "poll" or not row["cycles"]) and row["reads"] != TILES):
+            raise ValueError("Unexpected untriggered bitmap read count")
+    duration = max(end - start for _, start, end in spans)
+    return dict(
+        quiet_ns=duration,
+        shard_GBps=TILES * WARPS * 4096 / duration,
+        reads_per_tile=sum(r["reads"] for r in rows) / (len(rows) * TILES),
+    )
+
+
+def _load(path: Path, *, gpus: int, quiet: bool) -> dict:
     trials = {}
-    with (directory / "warps.csv").open(newline="") as f:
+    with path.open(newline="") as f:
 
         def convert(r):
             return {k: v if k in ("op", "mode") else int(v) for k, v in r.items()}
@@ -104,25 +132,59 @@ def analyze(directory: Path) -> None:
         ):
             if key in trials:
                 raise ValueError("Duplicate trial")
-            trials[key] = trial(list(group))
-    if trials.keys() != set(product(MODES, OPS, DELAYS, range(REPEATS))):
+            trials[key] = (_quiet if quiet else trial)(list(group), gpus=gpus)
+    return trials
+
+
+def analyze(directory: Path, *, smoke_gpus: int | None = None) -> None:
+    """Validate every row before publishing per-trial and paired quantiles."""
+    modes, delays, repeats = MODES, DELAYS, REPEATS
+    trials = _load(directory / "warps.csv", gpus=smoke_gpus or 8, quiet=False)
+    if smoke_gpus is not None:
+        modes, delays, repeats = SMOKE_MODES, SMOKE_DELAYS, SMOKE_REPEATS
+        quiet = _load(directory / "quiet.csv", gpus=smoke_gpus, quiet=True)
+        if quiet.keys() != trials.keys():
+            raise ValueError("Missing untriggered control")
+        for key, result in trials.items():
+            result.update(quiet[key])
+    if trials.keys() != set(product(modes, OPS, delays, range(repeats))):
         raise ValueError("Incomplete or unexpected matrix")
     records = [dict(mode=m, op=o, cycles=c, repeat=i, **r) for (m, o, c, i), r in trials.items()]
     summary = []
     effects = []
-    for mode, cycles in product(MODES, DELAYS):
+    for mode, cycles in product(modes, delays):
         for op in OPS:
-            obs = [trials[mode, op, cycles, i] for i in range(REPEATS)]
-            row = dict(mode=mode, op=op, cycles=cycles, n=REPEATS)
+            obs = [trials[mode, op, cycles, i] for i in range(repeats)]
+            row = dict(mode=mode, op=op, cycles=cycles, n=repeats)
             for k in obs[0]:
                 values = [r[k] for r in obs]
                 row[k + "_p50"] = median(values)
                 row[k + "_p95"] = quantiles(values, n=100, method="inclusive")[94]
             summary.append(row)
+            if smoke_gpus is not None and mode != "poll":
+                baseline = [trials["poll", op, cycles, i] for i in range(repeats)]
+                if any(x["jitter"] != y["jitter"] for x, y in zip(obs, baseline)):
+                    raise ValueError("Policy jitter mismatch")
+                for metric in ("stop_ns", "issue_tail_ns", "all_ack_ns", "resume_ns", "quiet_ns"):
+                    delta = [x[metric] - y[metric] for x, y in zip(obs, baseline)]
+                    effects.append(
+                        dict(
+                            mode=mode,
+                            op=op,
+                            cycles=cycles,
+                            metric=metric,
+                            contrast="minus_poll",
+                            median_ns=median(delta),
+                            faster_pairs=sum(d < 0 for d in delta),
+                            n=repeats,
+                        )
+                    )
         if any(
-            trials[mode, "ag", cycles, i]["jitter"] != trials[mode, "rs", cycles, i]["jitter"] for i in range(REPEATS)
+            trials[mode, "ag", cycles, i]["jitter"] != trials[mode, "rs", cycles, i]["jitter"] for i in range(repeats)
         ):
             raise ValueError("AG/RS jitter mismatch")
+        if smoke_gpus is not None:
+            continue
         for metric in ("stop_ns", "issue_tail_ns", "all_ack_ns"):
 
             def values(op, c):
@@ -154,4 +216,8 @@ def analyze(directory: Path) -> None:
 
 
 if __name__ == "__main__":
-    analyze(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--smoke-gpus", type=int, choices=(4, 8))
+    args = parser.parse_args()
+    analyze(args.directory, smoke_gpus=args.smoke_gpus)

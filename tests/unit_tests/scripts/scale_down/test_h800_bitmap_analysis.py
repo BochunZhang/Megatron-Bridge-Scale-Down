@@ -3,16 +3,22 @@
 
 """Regression tests for the H800 persistent bitmap probe's offline timing analysis."""
 
+import csv
 import runpy
+from itertools import product
 from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[4]
+ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/analyze.py"))
+pytestmark = pytest.mark.unit
 
 
 def test_resume_invariant_to_timer_origin() -> None:
     """Moving all device timers by a large common epoch must preserve sub-microsecond differences."""
-    root = Path(__file__).resolve().parents[4]
-    trial = runpy.run_path(str(root / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/analyze.py"))[
-        "trial"
-    ]
+    trial = ANALYSIS["trial"]
 
     def sample(origin: int) -> dict:
         return trial(
@@ -46,3 +52,46 @@ def test_resume_invariant_to_timer_origin() -> None:
         )
 
     assert sample(1024)["resume_ns"] == sample(1_800_000_000_000_000_000)["resume_ns"] == 288
+
+
+@pytest.mark.parametrize("gpus", [4, 8])
+def test_smoke_pairs_and_warp_coverage(tmp_path: Path, gpus: int) -> None:
+    """Pair by repeat even with shuffled rows and reject missing ranks."""
+    with (tmp_path / "warps.csv").open("w") as active, (tmp_path / "quiet.csv").open("w") as quiet:
+        active.write(
+            "mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,"
+            "all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,"
+            "checkpoint,resumed_tile,completed,total\n"
+        )
+        quiet.write("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n")
+        for mode, op, cycles, rep in product(
+            ("continuous", "poll", "periodic"), ("rs", "ag"), (0, 2816, 8192, 16384), range(12)
+        ):
+            faster = mode == "continuous" and cycles > 0
+            for rank, warp in product(range(gpus), range(16)):
+                key = f"{mode},{op},{cycles},{rep},{rank},{warp}"
+                seen = 1800 + rep - 100 * faster
+                active.write(
+                    f"{key},{10000 + rep},0,0,0,0,1000,1100,2400,28000,28100,500,900,{seen},29000,30000,"
+                    "40000,2,2,2048,2048\n"
+                )
+                quiet.write(f"{key},1000,{22000 + rank},{4096 if faster else 2048}\n")
+    analyze = ANALYSIS["analyze"]
+    analyze(tmp_path, smoke_gpus=gpus)
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 24
+    assert all(float(row["quiet_ns_p50"]) == 21000 + gpus - 1 for row in rows)
+    assert max(float(row["reads_per_tile_p50"]) for row in rows) == 2
+    with (tmp_path / "effects.csv").open() as f:
+        effects = list(csv.DictReader(f))
+    assert len(effects) == 80
+    for row in effects:
+        faster = row["mode"] == "continuous" and row["cycles"] != "0" and row["metric"] == "stop_ns"
+        assert float(row["median_ns"]) == (-100 if faster else 0)
+        assert int(row["faster_pairs"]) == (12 if faster else 0)
+    with pytest.raises(ValueError, match="coverage"):
+        analyze(tmp_path, smoke_gpus=12 - gpus)
+    (tmp_path / "quiet.csv").write_text("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n")
+    with pytest.raises(ValueError, match="Missing untriggered control"):
+        analyze(tmp_path, smoke_gpus=gpus)

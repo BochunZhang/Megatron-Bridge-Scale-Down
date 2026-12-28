@@ -8,6 +8,9 @@ phase=${2:?build or gpu}
 suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
+read -r profile gpus <experiment.txt
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 ]]
+echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
 stage() { echo "STAGE $1 $(date -Is)" | tee -a "$job/stages-$SLURM_JOB_ID.log"; }
@@ -42,7 +45,7 @@ if [[ $phase == build ]]; then
     bash bridge/install/install-nccl-2.32.3-persistent-multimem-ag-rs-search.sh \
         --arch sm_90 --jobs 8 --bitmap-probe --dest "$job/sdk" --host-test
     stage probe-build
-    nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -I"$prefix/include" -I"$job/sdk/src/include" \
+    nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -DBITMAP_GPUS="$gpus" -I"$prefix/include" -I"$job/sdk/src/include" \
         "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl -o "$job/latency"
     sha256sum "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2" "$job/latency" "$patch" >sdk.sha256
     export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$job/stubs"
@@ -93,13 +96,21 @@ if [[ $phase == build ]]; then stage build-complete; exit 0; fi
 ldd "$job/latency" | tee "$job/linked.txt"
 test "$(realpath "$(awk '/libnccl.so.2 =>/ {print $3}' "$job/linked.txt")")" = "$(realpath "$FSDP3_PERSISTENT_NCCL_LIB")"
 stage benchmark-initialization
+outputs=(warps.csv trials.csv summary.csv effects.csv)
+latency_args=("$job/warps.csv")
+analysis_args=("$job")
+if [[ $profile == smoke ]]; then
+    latency_args+=("$job/quiet.csv")
+    analysis_args+=(--smoke-gpus "$gpus")
+    outputs+=(quiet.csv)
+fi
 rc=0
-"$job/latency" "$job/warps.csv" || rc=$?
+"$job/latency" "${latency_args[@]}" || rc=$?
 verify
 (( rc == 0 )) || exit "$rc"
 stage analysis
-uv run --no-sync python "$suite/analyze.py" "$job"
+uv run --no-sync python "$suite/analyze.py" "${analysis_args[@]}"
 cd "$job"
-sha256sum warps.csv trials.csv summary.csv effects.csv >results.sha256
+sha256sum "${outputs[@]}" >results.sha256
 sha256sum -c results.sha256
 stage complete

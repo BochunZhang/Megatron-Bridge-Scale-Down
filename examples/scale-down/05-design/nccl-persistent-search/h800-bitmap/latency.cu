@@ -8,6 +8,7 @@
 #include "multimem_control.h"
 #include <algorithm>
 #include <array>
+#include <ctime>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,10 +22,22 @@ extern "C" int ncclMultimemProbeVersion();
 #define NCCL(x) do { auto err_=(x); if(err_!=ncclSuccess) { std::fprintf(stderr,"NCCL %d %s: %s\n",__LINE__,#x,ncclGetErrorString(err_)); std::exit(4); } } while(0)
 
 namespace {
-constexpr int N=8, W=16, Samples=60, Pings=32;
+#ifndef BITMAP_GPUS
+#define BITMAP_GPUS 8
+#endif
+constexpr int N=BITMAP_GPUS, W=16, Samples=60, Pings=32;
+static_assert(N==4 || N==8);
 constexpr size_t Bytes=128ull<<20, Elements=Bytes/2;
 constexpr uint64_t Timeout=1000000000ull;
 constexpr int Delays[]={0,512,1536,2816,5632,8192,16384};
+constexpr int SmokeSamples=12;
+struct Policy {
+  const char* name;
+  unsigned gap;
+  bool suspend;
+};
+constexpr Policy Boundary{"poll",BitmapBoundaryOnly,false}, Exit{"exit",BitmapBoundaryOnly,true};
+constexpr Policy Continuous{"continuous",0,false}, Periodic{"periodic",1024,false};
 using T=__nv_bfloat16;
 struct alignas(128) Ping {
   uint32_t seq, ack;
@@ -200,7 +213,7 @@ void capture(Rank& r,int rank,bool rs,bool trigger,Control* control) {
 void initialize(Team& team,Control*& control,Ping*& clock) {
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==1);
+  CHECK(devices==N && ncclMultimemProbeVersion()==2);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
@@ -281,7 +294,9 @@ void replay(Team& team, bool rs, bool trigger) {
 }
 
 void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,unsigned cycles,
-           bool suspend,unsigned jitter,unsigned seed) {
+           Policy policy,unsigned jitter,unsigned seed,bool trigger) {
+  const bool suspend=policy.suspend;
+  CHECK(trigger || !suspend);
   Control c{};
   c.jitter=jitter;
   CUDA(cudaSetDevice(0));
@@ -292,6 +307,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CUDA(cudaSetDevice(i));
     auto& probe=history[i];
     probe.suspend=suspend;
+    probe.pollGap=policy.gap;
     probe.acknowledgements=device->ack+i*W;
     CUDA(cudaMemcpy(r.probe,&probe,sizeof(probe),cudaMemcpyHostToDevice));
     CUDA(cudaMemsetAsync(r.errors,0,sizeof(unsigned),r.stream));
@@ -302,12 +318,16 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
   }
   sync(team);
   auto pre=clocks(team,clock);
-  replay(team,rs,true);
+  replay(team,rs,trigger);
   auto post=clocks(team,clock);
   CUDA(cudaSetDevice(0));
   CUDA(cudaMemcpy(&c,device,sizeof(c),cudaMemcpyDeviceToHost));
   if(c.error) std::fprintf(stderr,"Worker handshake timeout phase=%u op=%s cycles=%u repeat=%d\n",c.error,rs?"rs":"ag",cycles,repeat);
-  CHECK(c.error==0 && c.set[0]<=c.set[1] && c.set[1]<=c.allSeen && c.allSeen+25000<=c.clear[0]);
+  if(trigger) {
+    CHECK(c.error==0 && c.set[0]<=c.set[1] && c.set[1]<=c.allSeen && c.allSeen+25000<=c.clear[0]);
+  } else {
+    CHECK(!c.error && !c.set[0] && !c.allSeen && !c.clear[0]);
+  }
   SearchControl first[N]{};
   for(int i=0;i<N;++i) {
     auto& r=team[i];
@@ -343,14 +363,23 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
+    CHECK(probe.pollGap==policy.gap && first[i].endNs>first[i].startNs);
     for(int w=0;w<W;++w) {
       const auto& x=probe.worker[w];
+      if(!trigger) {
+        constexpr unsigned tiles=Bytes/(4096*W);
+        CHECK(x.first && x.completed==tiles && !x.parked && !x.resumed && x.reads>=tiles);
+        CHECK((cycles && policy.gap!=BitmapBoundaryOnly) || x.reads==tiles);
+        if(repeat>=0) std::fprintf(out,"%s,%s,%u,%d,%d,%d,%lu,%lu,%u\n",
+          policy.name,rs?"rs":"ag",cycles,repeat,i,w,first[i].startNs,first[i].endNs,x.reads);
+        continue;
+      }
       CHECK(x.total==Bytes/(4096*W) && x.completed==x.total && x.nextTile>0 && x.nextTile<x.total);
       CHECK(x.nextTile==x.resumedTile && x.first && x.first<=x.lastIssue && x.lastIssue<=x.parked);
       CHECK(x.parked<x.resumed && x.resumed<=x.nextIssue && x.parked<=first[i].endNs);
       if(repeat>=0) std::fprintf(out,
         "%s,%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u\n",
-        suspend?"exit":"poll",rs?"rs":"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
+        policy.name,rs?"rs":"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
         c.set[0],c.set[1],c.allSeen,c.clear[0],c.clear[1],x.first,x.lastIssue,x.parked,x.resumed,x.nextIssue,
         first[i].endNs,x.nextTile,x.resumedTile,x.completed,x.total);
     }
@@ -360,34 +389,61 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
 } // namespace
 
 int main(int argc,char** argv) {
-  CHECK(argc==2);
+  CHECK(argc==2 || argc==3);
+  const bool smoke=argc==3;
+  CHECK(smoke || N==8);
   std::setvbuf(stdout,nullptr,_IOLBF,0);
   FILE* out=std::fopen(argv[1],"wx");
   CHECK(out);
+  FILE* quiet=nullptr;
+  if(smoke) {
+    quiet=std::fopen(argv[2],"wx");
+    CHECK(quiet);
+    std::fputs("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n",quiet);
+  }
   std::fputs("mode,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,set_ns,set_return_ns,all_ack_ns,clear_ns,clear_return_ns,first_ns,last_ns,seen_ns,resume_ns,next_ns,end_ns,checkpoint,resumed_tile,completed,total\n",out);
   Team team{};
   Control* control;
   Ping* clock;
   initialize(team,control,clock);
-  std::puts("BITMAP_MEASURE_START");
+  std::printf("BITMAP_MEASURE_START epoch=%ld gpus=%d smoke=%d\n",long(std::time(nullptr)),N,int(smoke));
   std::mt19937 gen(20261228);
   unsigned seed=0;
-  struct Case {unsigned delay; bool suspend;};
+  struct Case {unsigned delay; Policy policy;};
   std::vector<Case> cases;
-  for(unsigned cycles:Delays) for(bool suspend:{false,true}) cases.push_back({cycles,suspend});
-  for(int rep=-1;rep<Samples;rep++) {
+  if(!smoke) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
+  std::array<unsigned,4> delays{0,2816,8192,16384};
+  for(int rep=-1;rep<(smoke?SmokeSamples:Samples);rep++) {
+    if(smoke) {
+      std::shuffle(delays.begin(),delays.end(),gen);
+      for(unsigned cycles:delays) {
+        const unsigned jitter=10000+gen()%40001;
+        std::array<Policy,3> policies{Boundary,Continuous,Periodic};
+        std::shuffle(policies.begin(),policies.end(),gen);
+        const bool rsFirst=(rep+1)%2;
+        for(bool rs:{rsFirst,!rsFirst}) {
+          ++seed;
+          for(auto policy:policies) {
+            std::printf("TRIAL repeat=%d mode=%s cycles=%u op=%s\n",rep,policy.name,cycles,rs?"rs":"ag");
+            trial(team,control,clock,quiet,rep,rs,cycles,policy,jitter,seed,false);
+            trial(team,control,clock,out,rep,rs,cycles,policy,jitter,seed,true);
+          }
+        }
+      }
+    }
     std::shuffle(cases.begin(),cases.end(),gen);
     for(const auto& item:cases) {
       unsigned jitter=10000+gen()%40001;
       const bool rsFirst=(rep+1)%2;
       for(bool rs:{rsFirst,!rsFirst}) {
-        std::printf("TRIAL repeat=%d mode=%s cycles=%u op=%s\n",rep,item.suspend?"exit":"poll",item.delay,rs?"rs":"ag");
-        trial(team,control,clock,out,rep,rs,item.delay,item.suspend,jitter,++seed);
+        std::printf("TRIAL repeat=%d mode=%s cycles=%u op=%s\n",rep,item.policy.name,item.delay,rs?"rs":"ag");
+        trial(team,control,clock,out,rep,rs,item.delay,item.policy,jitter,++seed,true);
       }
     }
     std::printf("VERIFIED repeat=%d\n",rep);
   }
   CHECK(!std::fclose(out));
+  if(quiet) CHECK(!std::fclose(quiet));
   NCCL(ncclGroupStart());
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
