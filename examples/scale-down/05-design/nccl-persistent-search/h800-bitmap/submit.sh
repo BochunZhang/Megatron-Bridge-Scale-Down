@@ -14,11 +14,11 @@ core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
 gpus=8
 profile=full
-if [[ $# == 8 && $8 == --cost ]]; then
+if [[ $# == 8 && ( $8 == --cost || $8 == --baseline ) ]]; then
     gpus=4
-    profile=cost
+    profile=${8#--}
 elif (( $# != 7 )); then
-    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost]" >&2; exit 2; }
+    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline]" >&2; exit 2; }
     gpus=$9
     profile=smoke
 fi

@@ -215,7 +215,7 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..3747ff57
+index 00000000..91a40dd8
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,768 @@
@@ -269,7 +269,7 @@ index 00000000..3747ff57
 +}
 +
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 3; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 4; }
 +#endif
 +
 +namespace {
@@ -1200,10 +1200,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..626f5272
+index 00000000..44541aee
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,212 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1226,6 +1226,7 @@ index 00000000..626f5272
 +  unsigned stop = 0;
 +  unsigned pollGap = BitmapBoundaryOnly, reads = 0;
 +  BitmapRead readMode = BitmapRead::Full;
++  unsigned sparseAbort = 0, abortReads = 0;
 +  __device__ __forceinline__ uint64_t timestamp() const {
 +    uint64_t t;
 +    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
@@ -1255,9 +1256,18 @@ index 00000000..626f5272
 +      // pacing timer on an ACK, or let its expiry override a live request.
 +      const bool pacing = probe && wait && pollGap != BitmapBoundaryOnly;
 +      const unsigned long long start = pacing ? clock64() : 0;
++      bool checkAbort = !sparseAbort || ((total-left) & 63u) == 0;
 +#endif
 +      for (;;) {
++#ifdef NCCL_MULTIMEM_BITMAP_PROBE
++        if (checkAbort && abortFlag) {
++          ++abortReads;
++          if (*reinterpret_cast<const volatile uint32_t*>(abortFlag)) asm volatile("trap;");
++        }
++        checkAbort = true;  // Always recheck on a stalled tile.
++#else
 +        if (abortFlag && *reinterpret_cast<const volatile uint32_t*>(abortFlag)) asm volatile("trap;");
++#endif
 +        unsigned long long busy = 0;
 +        if (control->replica) {
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
@@ -1345,7 +1355,7 @@ index 00000000..626f5272
 +      auto& cp = probe->worker[threadIdx.x/32];
 +      if (left == total) { cp.first = last; signal(1); }
 +      if (cp.resumed && !cp.nextIssue) cp.nextIssue = last;
-+      if (left == 1) { cp.completed = total; cp.reads = reads; }
++      if (left == 1) { cp.completed = total; cp.reads = reads; cp.abortReads = abortReads; }
 +    }
 +    // Account for the issued tile before saving any checkpoint. Keep the
 +    // original terminal wait, which has no following tile to gate.
@@ -1375,6 +1385,7 @@ index 00000000..626f5272
 +    p.probe = (BitmapProbe*)p.control->regions;
 +    p.pollGap = p.probe->pollGap;
 +    p.readMode = p.probe->readMode;
++    p.sparseAbort = p.probe->sparseAbort;
 +    if (gridDim.x != 1 || blockDim.x != 512 || !count || p.begin || p.end != 65536)
 +      asm volatile("trap;");
 +    if (p.probe->continuation) {
@@ -1997,10 +2008,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..51af0174
+index 00000000..80dd1f56
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,38 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2029,12 +2040,14 @@ index 00000000..51af0174
 +struct BitmapCheckpoint {
 +  uint64_t first, lastIssue, parked, resumed, nextIssue;
 +  uint32_t nextTile, resumedTile, completed, total, reads;
++  uint32_t abortReads;
 +};
 +struct BitmapProbe {
 +  uint32_t* acknowledgements;  // rank 0 memory, one release store per transition
 +  uint32_t suspend, continuation;
 +  uint32_t pollGap;  // BoundaryOnly, zero for continuous, or SM cycles between reads
 +  BitmapRead readMode;
++  uint32_t sparseAbort;  // Non-publishing diagnostic replays only.
 +  BitmapCheckpoint worker[16];
 +};
 diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h

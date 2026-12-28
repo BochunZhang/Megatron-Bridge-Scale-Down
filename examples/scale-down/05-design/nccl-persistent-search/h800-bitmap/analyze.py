@@ -16,6 +16,7 @@
 
 import argparse
 import csv
+import math
 import random
 from itertools import groupby, product
 from pathlib import Path
@@ -251,14 +252,73 @@ def analyze_cost(directory: Path) -> None:
     _write(directory / "summary.csv", summary)
 
 
+def analyze_baseline(directory: Path) -> None:
+    """Compare per-replay maximum rank-local CUDA Event spans."""
+    modes = ("raw", "clock", "clock64gap", "full", "full64gap")
+    observations = {}
+    with (directory / "events.csv").open(newline="") as f:
+        for row in csv.DictReader(f):
+            mode = row["mode"]
+            key = mode, row["op"], int(row["cycles"]), int(row["repeat"]), int(row["rank"])
+            ms = float(row["event_ms"])
+            abort = 0 if mode == "raw" else TILES // 64 if mode.endswith("64gap") else TILES
+            if (
+                key in observations
+                or not math.isfinite(ms)
+                or ms <= 0
+                or int(row["abort_reads"]) != abort
+                or int(row["bitmap_reads"]) != (TILES if mode.startswith("full") else 0)
+                or (int(row["plan_ns"]) != 0 if mode == "raw" else int(row["plan_ns"]) <= 0)
+            ):
+                raise ValueError("Invalid event or control path")
+            observations[key] = ms
+    if observations.keys() != set(product(modes, OPS, SMOKE_DELAYS, range(SMOKE_REPEATS), range(4))):
+        raise ValueError("Incomplete event matrix")
+    records, summary = [], []
+    for op, cycles in product(OPS, SMOKE_DELAYS):
+        times = {}
+        for mode in modes:
+            reference = mode.removesuffix("64gap") if mode.endswith("64gap") else "raw"
+            times[mode] = [
+                max(observations[mode, op, cycles, i, rank] for rank in range(4)) for i in range(SMOKE_REPEATS)
+            ]
+            delta = [a - b for a, b in zip(times[mode], times[reference])]
+            for i, ms in enumerate(times[mode]):
+                records.append(
+                    dict(
+                        mode=mode, op=op, cycles=cycles, repeat=i, event_ms=ms, reference=reference, delta_ms=delta[i]
+                    )
+                )
+            center = median(times[mode])
+            summary.append(
+                dict(
+                    mode=mode,
+                    op=op,
+                    cycles=cycles,
+                    n=SMOKE_REPEATS,
+                    event_ms=center,
+                    us_per_step=center * 1000 / TILES,
+                    shard_GBps=TILES * WARPS * 4096 / (center * 1e6),
+                    reference=reference,
+                    paired_delta_us_per_step=median(delta) * 1000 / TILES,
+                    faster_pairs=sum(x < 0 for x in delta),
+                )
+            )
+    _write(directory / "trials.csv", records)
+    _write(directory / "summary.csv", summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--smoke-gpus", type=int, choices=(4, 8))
     profile.add_argument("--cost", action="store_true")
+    profile.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
-    if args.cost:
+    if args.baseline:
+        analyze_baseline(args.directory)
+    elif args.cost:
         analyze_cost(args.directory)
     else:
         analyze(args.directory, smoke_gpus=args.smoke_gpus)

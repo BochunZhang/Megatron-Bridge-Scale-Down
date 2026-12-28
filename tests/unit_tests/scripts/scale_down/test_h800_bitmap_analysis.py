@@ -16,6 +16,27 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+def test_external_event_baseline(tmp_path: Path) -> None:
+    modes = ("raw", "clock", "clock64gap", "full", "full64gap")
+    with (tmp_path / "events.csv").open("w") as f:
+        f.write("mode,op,cycles,repeat,rank,event_ms,plan_ns,abort_reads,bitmap_reads\n")
+        for m, op, cycles, rep, rank in product(range(5), ("ag", "rs"), (0, 2816, 8192, 16384), range(12), range(4)):
+            ms = (1, 12, 2, 14, 3)[m] + rank
+            abort = (0, 2048, 32, 2048, 32)[m]
+            f.write(f"{modes[m]},{op},{cycles},{rep},{rank},{ms},{int(m > 0)},{abort},{2048 if m >= 3 else 0}\n")
+    ANALYSIS["analyze_baseline"](tmp_path)
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 40
+    assert float(rows[0]["event_ms"]) == 4
+    assert float(rows[2]["paired_delta_us_per_step"]) == -10000 / 2048
+    assert rows[4]["faster_pairs"] == "12"
+    with (tmp_path / "events.csv").open("a") as f:
+        f.write("raw,ag,0,0,0,1,0,0,0\n")
+    with pytest.raises(ValueError, match="Invalid event"):
+        ANALYSIS["analyze_baseline"](tmp_path)
+
+
 def test_cost_controls(tmp_path: Path) -> None:
     modes = ("clock", "local", "acquire", "full")
     with (tmp_path / "cost.csv").open("w") as f:
