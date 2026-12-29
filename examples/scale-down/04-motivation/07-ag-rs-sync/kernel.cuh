@@ -5,15 +5,13 @@
 #include <cuda_runtime.h>
 #include <nccl.h>
 #include <nccl_device.h>
+#include "sync_layout.h"
 
 namespace {
 using Bf = __nv_bfloat16;
 using Tick = unsigned long long;
-constexpr unsigned Pairs = 8, Threads = Pairs * 64, Tile = 4096, Bytes = 128u << 20;
-constexpr unsigned Elems = Bytes / sizeof(Bf), Steps = Bytes / (Tile * Pairs);
-constexpr unsigned Stride = 32, Points = Steps / Stride;
-static_assert(Steps == 4096 && Steps % Stride == 0);
-struct Samples { Tick t[2 * Pairs][Points]; };
+constexpr unsigned Elems = Bytes / sizeof(Bf);
+struct Samples { Tick t[Ctas][2 * Pairs][Points]; };
 enum Mode { Raw, Pause, Observe, Counter, Dual, Asym, End, Loads, Cross, Split };
 
 __device__ __forceinline__ unsigned smem(void* p) {
@@ -86,11 +84,10 @@ template<bool Ag, Mode M, bool Relaxed, bool Trace>
 __device__ __forceinline__ void transfer(const uint4* src, uint4* dst, unsigned rank, unsigned param,
                                          unsigned ready, unsigned ack, unsigned progress, Samples* log) {
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const unsigned shift = (rank ^ ((rank >> 1) & 1)) * ((32u << 20) / Tile);
     unsigned limit = param;
     #pragma unroll 1
     for (unsigned i = 0; i < Steps; ++i) {
-        const unsigned tile = (shift + i * Pairs + warp % Pairs) % (Bytes / Tile);
+        const unsigned tile = tileIndex(rank, blockIdx.x, warp % Pairs, i);
         const unsigned base = tile * (Tile / sizeof(uint4)) + lane;
         uint4 v[8];
         #pragma unroll
@@ -123,7 +120,7 @@ __device__ __forceinline__ void transfer(const uint4* src, uint4* dst, unsigned 
             if (!lane && (i + 1) % Stride == 0) {
                 Tick t;
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
-                log->t[warp][i / Stride] = t;
+                log->t[blockIdx.x][warp][i / Stride] = t;
             }
         }
         if constexpr (M == Pause && Ag) {
@@ -171,7 +168,7 @@ void syncPair(ncclDevComm_t dev, const uint4* agIn, uint4* agMc, const uint4* rs
         } else if constexpr (M == Counter || M == Observe) progress[tid] = 0;
     }
     __syncthreads();
-    ncclLsaBarrierSession<ncclCoopCta> group(ncclCoopCta(), dev, ncclTeamTagLsa(), 0, true);
+    ncclLsaBarrierSession<ncclCoopCta> group(ncclCoopCta(), dev, ncclTeamTagLsa(), blockIdx.x, true);
     group.sync(ncclCoopCta(), cuda::memory_order_acq_rel);
     const unsigned offset = dev.rank * (Bytes / sizeof(uint4));
     if (tid < 32 * Pairs)

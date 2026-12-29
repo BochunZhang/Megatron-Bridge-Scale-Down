@@ -4,13 +4,16 @@
 set -eo pipefail
 umask 077
 job=$(pwd -P)
+workdir=$job
 phase=${2:?build or gpu}
 suite=examples/scale-down/04-motivation/07-ag-rs-sync
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r gpus env_name mode <experiment.txt
 [[ $gpus =~ ^(4|8)$ && $env_name == "$SCALE_DOWN_ENV_NAME" ]]
-[[ $mode == sync || ( $mode == native4 && $gpus == 4 ) ]]
+[[ $mode == sync || $mode == sync4 || ( $mode =~ ^(native4|paired4)$ && $gpus == 4 ) ]]
+ctas=1
+if [[ $mode == sync4 || $mode == paired4 ]]; then ctas=4; fi
 if [[ $mode == native4 ]]; then
     export NCCL_PREFIX="$(dirname "$(realpath "$1")")/src/nccl-2.32.2/build-sm_90"
 fi
@@ -33,21 +36,32 @@ test -z "$(git -C "$prefix/.." status --porcelain)"
 sha256sum --quiet -c sdk.sha256
 if [[ $phase == post ]]; then
     [[ $SLURM_JOB_PARTITION == cpu ]]
-    sha256sum -c capture.sha256
-    if [[ $mode == native4 ]]; then sha256sum --quiet -c time.sha256 profile.sha256; fi
-    nsys export --type sqlite --output metrics.sqlite \
-        --tables='^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$,^GPU_METRICS$,^TARGET_INFO_GPU_METRICS$,^TARGET_INFO_GPU$' metrics.nsys-rep
-    cd bridge
-    if [[ $mode == native4 ]]; then
-        uv run --no-sync python "$suite/native4/report.py" "$job"
-        cd "$job"
-        sha256sum trials.csv summary.csv kernels.csv traffic.csv >analysis.sha256
-        stage complete
-        exit 0
+    export_profile() {
+        sha256sum -c capture.sha256
+        nsys export --type sqlite --output metrics.sqlite \
+            --tables='^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$,^GPU_METRICS$,^TARGET_INFO_GPU_METRICS$,^TARGET_INFO_GPU$' metrics.nsys-rep
+    }
+    if [[ $mode != native4 ]]; then
+        sha256sum --quiet -c results.sha256
+        export_profile
+        cd "$workdir/bridge"
+        uv run --no-sync python "$suite/traffic.py" "$workdir"
+        uv run --no-sync python "$suite/analyze.py" "$workdir"
+        cd "$workdir"
+        sha256sum traffic.csv >traffic.sha256
+        sha256sum summary.csv trials.csv >analysis.sha256
     fi
-    uv run --no-sync python "$suite/traffic.py" "$job"
-    cd "$job"
-    sha256sum traffic.csv >traffic.sha256
+    if [[ $mode == native4 || $mode == paired4 ]]; then
+        native=$workdir
+        if [[ $mode == paired4 ]]; then native=$workdir/native4; fi
+        cd "$native"
+        sha256sum --quiet -c time.sha256 profile.sha256
+        export_profile
+        cd "$workdir/bridge"
+        uv run --no-sync python "$suite/native4/report.py" "$native"
+        cd "$native"
+        sha256sum trials.csv summary.csv kernels.csv traffic.csv >analysis.sha256
+    fi
     stage complete
     exit 0
 fi
@@ -95,7 +109,7 @@ if [[ $phase == build ]]; then
     init_allocator build
     sha256sum "$allocator/nccl_allocator.so" "$allocator/.ninja_log" >"$job/extensions.sha256"
 fi
-verify() { (cd "$job" && sha256sum --quiet -c sources.sha256 sdk.sha256 extensions.sha256); }
+verify() { (cd "$workdir" && sha256sum --quiet -c sources.sha256 sdk.sha256 extensions.sha256); }
 stage allocator-reuse
 verify
 init_allocator reuse
@@ -105,10 +119,19 @@ if [[ $mode == native4 ]]; then
     source "$suite/native4/run.sh"
     exit 0
 fi
+paired_native() (
+    cd "$workdir/bridge"
+    job="$workdir/native4"
+    source "$suite/native4/run.sh"
+)
 if [[ $phase == build ]]; then
+    if [[ $mode == paired4 ]]; then
+        mkdir "$job/native4"
+        paired_native
+    fi
     stage compile
     nvcc -std=c++17 -O3 -arch=sm_90 -lineinfo -Xptxas=-v --cudart=shared -I"$prefix/include" \
-        "$suite/sync.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
+        -DAGRS_SYNC_CTAS="$ctas" "$suite/sync.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
         -L"$CUDA_HOME/lib64/stubs" -lcuda -o "$job/sync" 2>&1 | tee "$job/nvcc.log"
     cd "$job"
     cuobjdump --dump-sass sync >sass.txt
@@ -129,6 +152,7 @@ rc=0
 verify
 (( rc == 0 )) || exit "$rc"
 grep -Fx SYNC_OUTPUTS_VERIFIED time.log
+grep -Fx "SYNC_LAYOUT ctas=$ctas threads=512 steps=$((4096 / ctas))" time.log
 sha256sum events.csv progress.csv time.log >results.sha256
 stage profile
 metrics="$job/bridge/examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/t50.config"
@@ -141,7 +165,20 @@ nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-event-trace=false
 verify
 (( rc == 0 )) || exit "$rc"
 grep -Fx SYNC_OUTPUTS_VERIFIED profile.log
+grep -Fx "SYNC_LAYOUT ctas=$ctas threads=512 steps=$((4096 / ctas))" profile.log
 test -s metrics.nsys-rep
 sha256sum -c binary.sha256 results.sha256
 sha256sum metrics.nsys-rep profile.log profile.csv >capture.sha256
+if [[ $mode == paired4 ]]; then
+    paired_native
+    for run in time profile; do
+        awk '$1=="DEVICE_UUID" {print $2, $3}' "$run.log" | sort >"$run.devices"
+        awk '$1=="DEVICE" {print $2, $4}' "native4/$run.log" | sort >"native4/$run.devices"
+        test "$(cut -d ' ' -f2 "$run.devices" | sort -u | wc -l)" = 4
+        cmp time.devices "$run.devices"
+        cmp time.devices "native4/$run.devices"
+    done
+    sha256sum time.devices profile.devices native4/{time,profile}.devices >>capture.sha256
+    verify
+fi
 stage complete

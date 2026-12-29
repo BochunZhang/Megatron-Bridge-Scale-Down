@@ -80,8 +80,8 @@ __global__ void data(Bf* agIn, Bf* agOut, Bf* rsIn, Bf* rsOut, unsigned* errors,
 void capture(Rank& r, const Case& c, bool trace) {
     Kernel fn = trace ? c.traced : c.plain;
     CUDA(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
-    fn<<<1, Threads, 0, r.stream>>>(r.dev, reinterpret_cast<uint4*>(r.agIn), r.agMc, r.rsMc,
-                                   reinterpret_cast<uint4*>(r.rsOut), c.param, r.samples);
+    fn<<<Ctas, Threads, 0, r.stream>>>(r.dev, reinterpret_cast<uint4*>(r.agIn), r.agMc, r.rsMc,
+                                      reinterpret_cast<uint4*>(r.rsOut), c.param, r.samples);
     CUDA(cudaGetLastError());
     cudaGraph_t graph;
     CUDA(cudaStreamEndCapture(r.stream, &graph));
@@ -92,7 +92,9 @@ void capture(Rank& r, const Case& c, bool trace) {
     CUDA(cudaGraphGetNodes(graph, &node, &count));
     cudaKernelNodeParams p{};
     CUDA(cudaGraphKernelNodeGetParams(node, &p));
-    CHECK(p.func == reinterpret_cast<void*>(fn) && p.gridDim.x == 1 && p.blockDim.x == Threads);
+    CHECK(p.func == reinterpret_cast<void*>(fn));
+    CHECK(p.gridDim.x == Ctas && p.gridDim.y == 1 && p.gridDim.z == 1);
+    CHECK(p.blockDim.x == Threads && p.blockDim.y == 1 && p.blockDim.z == 1);
     cudaGraphExec_t exec;
     CUDA(cudaGraphInstantiate(&exec, graph, 0));
     CUDA(cudaGraphDestroy(graph));
@@ -104,7 +106,8 @@ void initialize(std::vector<Rank>& team, const std::vector<Case>& cases) {
     int devices, version;
     CUDA(cudaGetDeviceCount(&devices));
     NCCL(ncclGetVersion(&version));
-    CHECK(devices == n && version == 23203);
+    static_assert(NCCL_VERSION_CODE == 23203);
+    CHECK(devices >= n && version == NCCL_VERSION_CODE);
     std::vector<ncclComm_t> comms(n);
     NCCL(ncclCommInitAll(comms.data(), n, nullptr));
     for (int i = 0; i < n; ++i) {
@@ -113,7 +116,11 @@ void initialize(std::vector<Rank>& team, const std::vector<Case>& cases) {
         CUDA(cudaSetDevice(i));
         cudaDeviceProp prop;
         CUDA(cudaGetDeviceProperties(&prop, i));
-        CHECK(prop.major == 9 && std::strstr(prop.name, "H800"));
+#ifdef AGRS_GB200
+        CHECK(prop.major == 10 && prop.minor == 0);
+#else
+        CHECK(devices == n && prop.major == 9 && std::strstr(prop.name, "H800"));
+#endif
         std::printf("DEVICE_UUID %d ", i);
         for (unsigned char c : prop.uuid.bytes) std::printf("%02x", c);
         std::printf("\n");
@@ -137,7 +144,7 @@ void initialize(std::vector<Rank>& team, const std::vector<Case>& cases) {
     NCCL(ncclGroupEnd());
     ncclDevCommRequirements req = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     req.lsaMultimem = true;
-    req.lsaBarrierCount = 1;
+    req.lsaBarrierCount = Ctas;
     NCCL(ncclGroupStart());
     for (int i = 0; i < n; ++i) {
         CUDA(cudaSetDevice(i));
@@ -147,7 +154,8 @@ void initialize(std::vector<Rank>& team, const std::vector<Case>& cases) {
     for (int i = 0; i < n; ++i) {
         auto& r = team[i];
         CUDA(cudaSetDevice(i));
-        CHECK(r.dev.rank == i);
+        CHECK(r.dev.rank == i && r.dev.lsaSize == n);
+        CHECK(r.dev.lsaBarrier.nBarriers >= static_cast<int>(Ctas));
         NCCL(ncclGetMultimemDevicePointer(r.agWindow, 0, r.dev.lsaMultimem, (void**)&r.agMc));
         NCCL(ncclGetMultimemDevicePointer(r.rsWindow, 0, r.dev.lsaMultimem, (void**)&r.rsMc));
         CHECK(r.agMc && r.rsMc);
@@ -203,16 +211,21 @@ void replay(std::vector<Rank>& team, const Case& c, int idx, unsigned seed, int 
         float ms;
         CUDA(cudaEventElapsedTime(&ms, r.start, r.stop));
         CHECK(ms > 0);
-        std::fprintf(events, "%s,%d,%d,%u,%s,%s,%u,%d,%.9f\n", phase, rep, idx, seed, c.name, c.order, c.param, i, ms);
+        std::fprintf(events, "%s,%d,%d,%u,%s,%s,%u,%d,%.9f,%u\n",
+                     phase, rep, idx, seed, c.name, c.order, c.param, i, ms, Ctas);
         if (trace) {
             Samples samples;
             CUDA(cudaMemcpy(&samples, r.samples, sizeof(samples), cudaMemcpyDeviceToHost));
-            for (unsigned w = 0; w < Pairs; ++w) {
-                for (unsigned j = 0; j < Points; ++j) {
-                    Tick ag = samples.t[w][j], rs = samples.t[w + Pairs][j];
-                    CHECK(ag && rs);
-                    CHECK(!j || (ag > samples.t[w][j-1] && rs > samples.t[w+Pairs][j-1]));
-                    std::fprintf(progress, "%d,%d,%d,%u,%u,%llu,%llu\n", rep, idx, i, w, (j + 1) * Stride, ag, rs);
+            for (unsigned cta = 0; cta < Ctas; ++cta) {
+                const auto& t = samples.t[cta];
+                for (unsigned w = 0; w < Pairs; ++w) {
+                    for (unsigned j = 0; j < Points; ++j) {
+                        Tick ag = t[w][j], rs = t[w + Pairs][j];
+                        CHECK(ag && rs);
+                        CHECK(!j || (ag > t[w][j-1] && rs > t[w+Pairs][j-1]));
+                        std::fprintf(progress, "%d,%d,%d,%u,%u,%u,%llu,%llu\n",
+                                     rep, idx, i, cta, w, (j + 1) * Stride, ag, rs);
+                    }
                 }
             }
         }
@@ -262,14 +275,15 @@ int main(int argc, char** argv) {
     policies<true>(cases);
     std::vector<Rank> team(n);
     initialize(team, cases);
+    std::printf("SYNC_LAYOUT ctas=%u threads=%u steps=%u\n", Ctas, Threads, Steps);
     std::vector<int> order(cases.size());
     std::iota(order.begin(), order.end(), 0);
     std::mt19937 rng(20261229);
     FILE* events = std::fopen(profile ? "profile.csv" : "events.csv", "wx");
     FILE* progress = profile ? nullptr : std::fopen("progress.csv","wx");
     CHECK(events && (profile || progress));
-    std::fprintf(events, "phase,rep,case,seed,mode,order,param,rank,ms\n");
-    if (progress) std::fprintf(progress, "rep,case,rank,pair,tile,ag_ns,rs_ns\n");
+    std::fprintf(events, "phase,rep,case,seed,mode,order,param,rank,ms,ctas\n");
+    if (progress) std::fprintf(progress, "rep,case,rank,cta,pair,tile,ag_ns,rs_ns\n");
     auto run = [&](const char* phase, int count) {
         for (int rep = 0; rep < count; ++rep) {
             std::shuffle(order.begin(), order.end(), rng);

@@ -1,14 +1,17 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Sourced after the shared build and allocator gates in h800.sbatch.
-[[ $(basename "$(realpath "$prefix/lib/libnccl.so.2")") == libnccl.so.2.32.2 ]]
+version=2.32.2
+if [[ $mode == paired4 ]]; then version=2.32.3; fi
+[[ $(basename "$(realpath "$prefix/lib/libnccl.so.2")") == "libnccl.so.$version" ]]
 if [[ $phase == build ]]; then
     stage compile
     nvcc -std=c++17 -O3 -arch=sm_90 -lineinfo --cudart=shared -I"$prefix/include" \
         "$suite/native4/native.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
         -L"$CUDA_HOME/lib64/stubs" -lcuda -o "$job/native" 2>&1 | tee "$job/nvcc.log"
     cd "$job"
-    sha256sum native >binary.sha256
+    echo "$version" >native-version.txt
+    sha256sum native native-version.txt >binary.sha256
     verify
     stage build-complete
     return 0
@@ -23,8 +26,8 @@ export NCCL_SYM_KERNEL='allgather:AllGather_STMC;reducescatter:ReduceScatter_LDM
 export NCCL_SYM_CTAS=4 NCCL_SYM_CE_THRESHOLD=9223372036854775807 NCCL_SYM_TMA_ENABLE=0
 export NCCL_LAUNCH_ORDER_IMPLICIT=1 NCCL_GRAPH_MIXING_SUPPORT=1 NCCL_GRAPH_STREAM_ORDERING=1
 export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ENV,INIT,TUNING
-metrics="$job/bridge/examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/nvlink.config"
-runner=("$UV_PROJECT_ENVIRONMENT/bin/python" "$job/bridge/$suite/native4/ranks.py" "$job/native")
+metrics="$workdir/bridge/examples/scale-down/01-analyse/04-fsdp3-comm/07-fsdp3-multimem/nvlink.config"
+runner=("$UV_PROJECT_ENVIRONMENT/bin/python" "$workdir/bridge/$suite/native4/ranks.py" "$job/native")
 nsys --version
 for run in time profile; do
     stage "$run"

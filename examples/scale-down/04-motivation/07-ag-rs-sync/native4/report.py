@@ -35,35 +35,44 @@ def _write(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def _events(root: Path, phase: str, count: int) -> tuple[list, dict]:
+def read_events(root: Path, phase: str, count: int, *, ranks: range, warmup: int) -> tuple[list, list[dict]]:
+    """Validate order, seed, coverage and correctness markers for all local ranks."""
     log = (root / f"{phase}.log").read_text()
-    if sorted(re.findall(r"^VERIFIED rank=(\d+)$", log, re.M)) != ["0", "1", "2", "3"]:
+    if sorted(map(int, re.findall(r"^VERIFIED rank=(\d+)$", log, re.M))) != list(ranks):
         raise ValueError(f"{phase}: missing correctness marker")
-    times = defaultdict(list)
+    records = []
     reference = []
-    for rank in RANKS:
+    for rank in ranks:
         with (root / f"{phase}-{rank}.csv").open() as f:
             rows = list(csv.DictReader(f))
-        if len(rows) != (3 + count) * len(MODES):
+        if len(rows) != (warmup + count) * len(MODES):
             raise ValueError("Incomplete replay count")
         schedule = []
         for i, row in enumerate(rows):
             rep, pos = divmod(i, len(MODES))
-            rep -= 3
+            rep -= warmup
             mode, ms = row["mode"], float(row["ms"])
             if (int(row["rep"]), int(row["position"]), int(row["rank"])) != (rep, pos, rank) or not 0 < ms < math.inf:
                 raise ValueError(f"Event mismatch {row}")
             schedule.append((rep, mode, row["seed"]))
             if rep >= 0:
-                times[rep, mode].append(ms)
+                records.append(row)
         for i in range(0, len(rows), len(MODES)):
             group = schedule[i : i + len(MODES)]
             if {m for _, m, _ in group} != set(MODES) or len({s for _, _, s in group}) != 1:
                 raise ValueError("Missing mode, duplicate mode or unmatched data")
-        if rank and schedule != reference:
+        if reference and schedule != reference:
             raise ValueError("Ranks replayed different orders or data")
         reference = schedule
-    return [(r, m) for r, m, _ in reference if r >= 0], {key: max(v) for key, v in times.items()}
+    return [(r, m) for r, m, _ in reference if r >= 0], records
+
+
+def _events(root: Path, phase: str, count: int) -> tuple[list, dict]:
+    schedule, rows = read_events(root, phase, count, ranks=RANKS, warmup=3)
+    times = defaultdict(list)
+    for row in rows:
+        times[int(row["rep"]), row["mode"]].append(float(row["ms"]))
+    return schedule, {key: max(v) for key, v in times.items()}
 
 
 def _kernels(db: sqlite3.Connection, schedule: list, pids: dict) -> list[dict]:
@@ -78,7 +87,7 @@ def _kernels(db: sqlite3.Connection, schedule: list, pids: dict) -> list[dict]:
         op = next(op for label, op in OPS.items() if label in name)
         streams[pids[pid]].append((op, start, stop))
     data = []
-    for rank in RANKS:
+    for rank in sorted(pids.values()):
         k = 0
         previous = 0
         for rep, mode in schedule:
@@ -133,7 +142,7 @@ def _traffic(db: sqlite3.Connection, kernels: list, devices: dict) -> list[dict]
     for typ, mid, name in db.execute("SELECT DISTINCT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS"):
         if name in NAMES and (typ & 255) in devices:
             by_type[typ][mid] = NAMES[name]
-    if len(by_type) != 4 or {devices[t & 255] for t in by_type} != set(RANKS):
+    if len(by_type) != len(devices) or {devices[t & 255] for t in by_type} != set(devices.values()):
         raise ValueError("Missing GPU counters")
     result = []
     for typ, counters in by_type.items():
@@ -171,26 +180,35 @@ def _traffic(db: sqlite3.Connection, kernels: list, devices: dict) -> list[dict]
     return result
 
 
-def report(root: Path) -> None:
-    """Keep no-profiler event times separate from Nsys timing and link counters."""
-    _, times = _events(root, "time", 30)
-    schedule, _ = _events(root, "profile", 10)
+def profile_windows(root: Path, schedule: list, *, ranks: range, version: int) -> tuple[list, list]:
+    """Match one host's CUDA processes and GPU metrics to its global rank slice."""
     lines = re.findall(
-        r"^DEVICE (\d+) (\d+) ([0-9a-f]+) nccl=23202 driver=\d+$", (root / "profile.log").read_text(), re.M
+        rf"^DEVICE (\d+) (\d+) ([0-9a-f]+) nccl={version} driver=\d+$", (root / "profile.log").read_text(), re.M
     )
     pids = {int(p): int(r) for r, p, _ in lines}
     uuids = {u: int(r) for r, _, u in lines}
-    if len(pids) != 4 or len(uuids) != 4 or set(pids.values()) != set(RANKS):
-        raise ValueError("Expected four distinct H800 processes and devices")
+    if len(pids) != len(ranks) or len(uuids) != len(ranks) or set(pids.values()) != set(ranks):
+        raise ValueError("Missing or duplicate processes or devices")
     with closing(sqlite3.connect(f"file:{root}/metrics.sqlite?mode=ro", uri=True)) as db:
         devices = {}
         for uuid, gpu in db.execute("SELECT uuid,pwGpuId FROM TARGET_INFO_GPU WHERE uuid IS NOT NULL"):
             key = uuid.lower().removeprefix("gpu-").replace("-", "")
             if key in uuids:
                 devices[gpu] = uuids[key]
+        if set(devices.values()) != set(ranks):
+            raise ValueError("Missing GPUs in Nsight Systems device mapping")
         kernels = _kernels(db, schedule, pids)
-        _write(root / "kernels.csv", kernels)
-        links = _traffic(db, kernels, devices)
+        return kernels, _traffic(db, kernels, devices)
+
+
+def report(root: Path) -> None:
+    """Keep no-profiler event times separate from Nsys timing and link counters."""
+    _, times = _events(root, "time", 30)
+    schedule, _ = _events(root, "profile", 10)
+    pin = root / "native-version.txt"
+    version = {"2.32.2": 23202, "2.32.3": 23203}[pin.read_text().strip()] if pin.exists() else 23202
+    kernels, links = profile_windows(root, schedule, ranks=RANKS, version=version)
+    _write(root / "kernels.csv", kernels)
     _write(root / "traffic.csv", links)
     _write(root / "trials.csv", [dict(rep=r, mode=m, max_rank_ms=t) for (r, m), t in times.items()])
     summary = []

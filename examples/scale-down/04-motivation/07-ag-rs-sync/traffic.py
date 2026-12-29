@@ -12,6 +12,8 @@ from contextlib import closing
 from itertools import pairwise
 from pathlib import Path
 
+from analyze import read_layout
+
 
 METRICS = {"ag": "NVLink RX Requests User Data", "rs": "NVLink TX Responses User Data"}
 
@@ -38,23 +40,25 @@ def _integrate(points: list[tuple[int, float]], start: int, stop: int) -> tuple[
 
 
 def _summarize(db: sqlite3.Connection, root: Path) -> None:
-    n = int((root / "experiment.txt").read_text().split()[0])
+    n, ctas = read_layout(root)
     with (root / "profile.csv").open() as f:
         runs = [r for r in csv.DictReader(f) if r["phase"] == "profile" and r["rank"] == "0"]
     if len(runs) != 53 * 4 or len({(r["rep"], r["case"]) for r in runs}) != len(runs):
         raise ValueError("Incomplete profiling replay schedule")
+    if any(int(r.get("ctas", 1)) != ctas for r in runs):
+        raise ValueError("Unexpected CTA count in profile.csv")
     kernels = defaultdict(list)
     for device, start, end, grid, block in db.execute("""
         SELECT k.deviceId,k.start,k.end,k.gridX,k.blockX
         FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName=s.id
         WHERE s.value LIKE '%syncPair<%' ORDER BY k.start"""):
-        if (grid, block) != (1, 512):
+        if (grid, block) != (ctas, 512):
             raise ValueError("Unexpected kernel layout")
         kernels[device].append((start, end))
     if len(kernels) != n or any(len(v) != len(runs) for v in kernels.values()):
         raise ValueError(f"Unexpected kernel counts {[len(v) for v in kernels.values()]}")
     # Compare all cards over the same physical interval. Each graph has one kernel.
-    spans = []
+    spans: list[tuple[int, int]] = []
     for group in zip(*kernels.values(), strict=True):
         start, end = max(a for a, _ in group), min(b for _, b in group)
         if end <= start or (spans and spans[-1][1] >= start):
@@ -69,8 +73,8 @@ def _summarize(db: sqlite3.Connection, root: Path) -> None:
     devices = {}
     for line in (root / "profile.log").read_text().splitlines():
         if line.startswith("DEVICE_UUID "):
-            _, rank, u = line.split()
-            devices[by_uuid[u]] = int(rank)
+            _, rank_text, u = line.split()
+            devices[by_uuid[u]] = int(rank_text)
     if set(devices.values()) != set(range(n)):
         raise ValueError("Invalid UUID mapping")
     ids = {}
@@ -88,12 +92,14 @@ def _summarize(db: sqlite3.Connection, root: Path) -> None:
         points.sort()
     with (root / "traffic.csv").open("w") as f:
         out = csv.writer(f)
-        out.writerow(["case", "rep", "rank", "op", "start_ns", "end_ns", "bad_bins", *[f"b{i}" for i in range(10)]])
+        out.writerow(
+            ["case", "rep", "rank", "op", "start_ns", "end_ns", "bad_bins", *[f"b{i}" for i in range(10)], "ctas"]
+        )
         for r, (a, b) in zip(runs, spans, strict=True):
             for rank in range(n):
                 for op in METRICS:
                     bins, bad = _integrate(data[rank, op], a, b)
-                    out.writerow([r["case"], r["rep"], rank, op, a, b, bad, *bins])
+                    out.writerow([r["case"], r["rep"], rank, op, a, b, bad, *bins, ctas])
 
 
 if __name__ == "__main__":

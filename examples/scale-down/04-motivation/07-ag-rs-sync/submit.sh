@@ -13,7 +13,7 @@ core_branch=${5:?MCore branch}
 core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
 gpus=${8:?expected 4 or 8}
-[[ $# == 8 && $gpus =~ ^(4|8)$ || $# == 9 && $gpus == 4 && ${9:-} == --native4 ]]
+[[ $gpus =~ ^(4|8)$ && ( $# == 8 || $# == 9 ) ]]
 suite=examples/scale-down/04-motivation/07-ag-rs-sync
 sdk="$stack/src/nccl-2.32.3"
 pin_nccl=12df1a11afad322be5a204a2db890161cbf8131d
@@ -22,7 +22,13 @@ fetch_nccl="$ref_nccl:$ref_nccl"
 mode=sync
 cpu_limit=00:45:00
 gpu_limit=00:12:00
-if [[ ${9:-} == --native4 ]]; then
+if [[ ${9:-} == --sync4 ]]; then
+    mode=sync4
+elif [[ ${9:-} == --paired4 && $gpus == 4 ]]; then
+    mode=paired4
+    cpu_limit=01:30:00
+    gpu_limit=00:25:00
+elif [[ ${9:-} == --native4 && $gpus == 4 ]]; then
     mode=native4
     cpu_limit=01:30:00
     gpu_limit=00:25:00
@@ -31,6 +37,9 @@ if [[ ${9:-} == --native4 ]]; then
     # Fetch the release commit directly to match the prebuilt SDK.
     ref_nccl=FETCH_HEAD
     fetch_nccl="$pin_nccl"
+elif [[ $# == 9 ]]; then
+    echo "Expected --sync4 (4 or 8 GPUs), --paired4 or --native4 (4 GPUs only)" >&2
+    exit 2
 fi
 test ! -e mcore && test ! -e nccl || exit 2
 test ! -e sources.txt
