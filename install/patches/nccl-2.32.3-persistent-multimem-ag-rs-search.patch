@@ -215,10 +215,10 @@ index ba07bd91..fc085b6a 100644
  #   - common.cu uses ncclGin and is built with the default rule below (no -G).
 diff --git a/src/device/bitmap_warp.cuh b/src/device/bitmap_warp.cuh
 new file mode 100644
-index 00000000..b3df3f07
+index 00000000..1d11bad9
 --- /dev/null
 +++ b/src/device/bitmap_warp.cuh
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,142 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -336,18 +336,26 @@ index 00000000..b3df3f07
 +  } else if (route == BitmapRoute::Controller && !(threadIdx.x & 31)) {
 +    // Warp 15 has no payload. Only CTA 0 may modify this rank's multicast bit.
 +    unsigned state = 0, polls = 0;
++    uint64_t before = 0, after = 0;
++    const bool trace = sweep->trace == 2;
 +    const auto start = stamp();
 +    for (;;) {
 +      const unsigned request = reader.sampleRequest(blockIdx.x == 0);
 +      ++polls;
 +      if (request != state) {
++        if (trace && request) before = stamp();
 +        BitmapWord(busy).store(request, cuda::memory_order_release);
++        if (trace && request) after = stamp();
 +        state = request;
 +      }
 +      if (!state && BitmapWord(done).load(cuda::memory_order_acquire) == workers) break;
 +      if (!(polls & 255u) && stamp()-start >= 10000000000ull) asm volatile("trap;");
 +    }
 +    sweep->polls[blockIdx.x] = polls;
++    if (trace) {
++      sweep->publishBegin[blockIdx.x] = before;
++      sweep->publishEnd[blockIdx.x] = after;
++    }
 +  }
 +  // All 16 warps rejoin before either the LSA close or the next Plan item.
 +  __syncthreads();
@@ -355,7 +363,7 @@ index 00000000..b3df3f07
 +}
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..27f56864
+index 00000000..ae35f084
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,787 @@
@@ -419,7 +427,7 @@ index 00000000..27f56864
 +#endif
 +}
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 7; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 8; }
 +#endif
 +
 +namespace {
@@ -2239,10 +2247,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..041eee2f
+index 00000000..f52af1f0
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,51 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2292,6 +2300,7 @@ index 00000000..041eee2f
 +  uint32_t warps, trace, tiles;
 +  uint32_t polls[4];
 +  BitmapCheckpoint worker[64];
++  uint64_t publishBegin[4], publishEnd[4];
 +};
 diff --git a/src/include/multimem_launch.h b/src/include/multimem_launch.h
 new file mode 100644

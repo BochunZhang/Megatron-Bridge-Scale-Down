@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -24,6 +24,21 @@ while read -r dir ref pin; do
 done <sources.txt
 test "$(wc -l < sources.txt)" = 3
 test "$SLURM_JOB_NUM_NODES" = 1
+if [[ $phase == post ]]; then
+    [[ $profile == t50 && $SLURM_JOB_PARTITION == cpu ]]
+    sha256sum --quiet -c capture.sha256 sdk.sha256 extensions.sha256
+    cd "$job/bridge"
+    for report in "$job"/cta*/p*/metrics.nsys-rep; do
+        nsys export --type sqlite --output "${report%.nsys-rep}.sqlite" \
+          --tables='^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$,^GPU_METRICS$,^TARGET_INFO_GPU_METRICS$,^TARGET_INFO_GPU$' "$report"
+    done
+    uv run --no-sync python "$suite/t50.py" "$job"
+    cd "$job"
+    sha256sum *.csv >results.sha256
+    sha256sum -c results.sha256
+    stage complete
+    exit 0
+fi
 export MEGATRON_LM_DIR="$job/mcore" PYTHONPATH="$job/mcore:$job/bridge/src" PYTHONDONTWRITEBYTECODE=1
 export TORCH_CUDA_ARCH_LIST=9.0 TORCH_EXTENSIONS_DIR="$job/torch-extensions" MAX_JOBS=8
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=32
@@ -126,6 +141,38 @@ elif [[ $profile == fence ]]; then
     done
 fi
 rc=0
+if [[ $profile == t50 ]]; then
+    nsys --version
+    metrics="$job/bridge/$suite/t50.config"
+    for ctas in 1 2 3 4; do
+        dir="$job/cta$ctas"
+        mkdir "$dir"
+        stage "quiet-$ctas"
+        "$job/latency" --t50 "$dir" "$ctas" -1 || rc=$?
+        verify
+        (( rc == 0 )) || exit "$rc"
+    done
+    for ctas in 1 2 3 4; do
+        for rep in {0..7}; do
+            dir="$job/cta$ctas/p$rep"
+            mkdir "$dir"
+            stage "nsys-$ctas-$rep"
+            nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-event-trace=false \
+              --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=node \
+              --gpu-metrics-devices=cuda-visible --gpu-metrics-set="file:$metrics" --gpu-metrics-frequency=200000 \
+              --output="$dir/metrics" --export=none --stats=false \
+              "$job/latency" --t50 "$dir" "$ctas" "$rep" 2>&1 | tee "$dir/profile.log" || rc=$?
+            verify
+            (( rc == 0 )) || exit "$rc"
+            test -s "$dir/metrics.nsys-rep"
+            grep -Fx BITMAP_OUTPUTS_VERIFIED "$dir/profile.log" >/dev/null
+        done
+    done
+    cd "$job"
+    sha256sum cta*/*.csv cta*/p*/{*.csv,*.nsys-rep,profile.log} >capture.sha256
+    stage capture-complete
+    exit 0
+fi
 if [[ $profile == warp ]]; then
     outputs=(trials.csv summary.csv)
     analysis_args=("$job" --warp)

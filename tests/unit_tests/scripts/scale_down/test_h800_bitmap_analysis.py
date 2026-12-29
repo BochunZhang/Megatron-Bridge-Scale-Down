@@ -5,6 +5,7 @@
 
 import csv
 import runpy
+import sqlite3
 from itertools import product
 from pathlib import Path
 
@@ -14,6 +15,40 @@ import pytest
 ROOT = Path(__file__).resolve().parents[4]
 ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/analyze.py"))
 pytestmark = pytest.mark.unit
+
+
+def test_nvlink_half_rate(monkeypatch, tmp_path: Path) -> None:
+    """Reject isolated dips, gaps and missing recovery and align all four clocks."""
+    suite = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap"
+    monkeypatch.syspath_prepend(str(suite))
+    app = runpy.run_path(str(suite / "t50.py"))
+    points = [(t, 5000 * (30 if t == 0 or 15000 <= t < 500000 else 100)) for t in range(-120000, 700000, 5000)]
+    window = app["_window"](points, 0, 500000)
+    summed = app["_sum_links"]([window] * 4)
+    result = app["half_rate"](summed, 0, 1000, 500000)
+    assert result["base_GBps"] == 400
+    assert (result["t50_lo_ns"], result["t50_ns"], result["t50_hi_ns"]) == (14000, 17000, 20000)
+    assert app["half_rate"]([b for b in window if b[0] != 5000], 0, 1000, 500000)["link_status"] == "gap"
+    assert app["half_rate"](window[:60], 0, 1000, 500000)["link_status"] == "no_recovery"
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+    create table TARGET_INFO_GPU(uuid,pwGpuId);
+    create table TARGET_INFO_GPU_METRICS(typeId,metricId,metricName);
+    create table GPU_METRICS(timestamp,typeId,metricId,value);
+    create table CUPTI_ACTIVITY_KIND_KERNEL(start,end,demangledName,streamId,deviceId);
+    create table StringIds(id,value);
+    insert into StringIds values(1,'waitWorkers()'),(2,'foreground()');
+    insert into TARGET_INFO_GPU_METRICS values(259,5,'NVLink RX Requests User Data [Bytes]');
+    insert into GPU_METRICS values(42,259,5,500);
+    """)
+    db.executemany("insert into TARGET_INFO_GPU values (?,?)", [(f"GPU-0{i}", 3 - i) for i in range(4)])
+    (tmp_path / "profile.log").write_text("".join(f"DEVICE_UUID {i} 0{i}\n" for i in range(4)))
+    for t in range(0, 20_000_000, 1_000_000):
+        db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values(?,?,1,1,0)", (t, t + 100))
+        db.execute("insert into CUPTI_ACTIVITY_KIND_KERNEL values(?,?,2,1,0)", (t + 500, t + 500500))
+    data, spans = app["_traffic"](db, tmp_path)
+    assert data[0, "ag"] == [(42, 500)] and spans[0] == (100, 500, 500500)
+    db.close()
 
 
 @pytest.mark.parametrize("ctas", [1, 2, 3, 4])

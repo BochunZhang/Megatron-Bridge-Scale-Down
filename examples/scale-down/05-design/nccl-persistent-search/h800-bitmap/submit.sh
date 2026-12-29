@@ -14,11 +14,11 @@ core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
 gpus=8
 profile=full
-if [[ $# == 8 && ( $8 == --cost || $8 == --baseline || $8 == --flag || $8 == --fence || $8 == --warp ) ]]; then
+if [[ $# == 8 && $8 =~ ^--(cost|baseline|flag|fence|warp|t50)$ ]]; then
     gpus=4
     profile=${8#--}
 elif (( $# != 7 )); then
-    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline | --flag | --fence | --warp]" >&2; exit 2; }
+    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline | --flag | --fence | --warp | --t50]" >&2; exit 2; }
     gpus=$9
     profile=smoke
 fi
@@ -68,5 +68,10 @@ gpu=$(sbatch --parsable "${args[@]}" -J "bitmap-h800-$gpus" -p normal --gpus-per
 gpu=${gpu%%;*}
 [[ $gpu =~ ^[0-9]+$ ]]
 echo "$gpu" >gpu.id
+if [[ $profile == t50 ]]; then
+    post=$(sbatch --parsable "${args[@]}" -J bitmap-analysis -p cpu -t 01:00:00 \
+      --dependency="afterok:$gpu" --kill-on-invalid-dep=yes "bridge/$suite/h800.sbatch" "$stack/env.sh" post)
+    echo "${post%%;*}" | tee post.id
+fi
 echo "JOB=$job CPU=$cpu GPU=$gpu"
 squeue -j "$cpu,$gpu" -o "%.12i %.14P %.25j %.8T %.10M %.12l %R"

@@ -3,6 +3,7 @@
 // Single-process, peer-clock calibrated test of the actual persistent Plan.
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cuda_profiler_api.h>
 #include <cuda_bf16.h>
 #include <nccl.h>
 #include <nccl_device.h>
@@ -252,11 +253,16 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag,int sw
   const size_t window=streamFlag?256:128;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==7);
+  CHECK(devices==N && ncclMultimemProbeVersion()==8);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
     CUDA(cudaGetDeviceProperties(&props,i));
+    if(sweepCtas) {
+      std::printf("DEVICE_UUID %d ",i);
+      for(auto x:props.uuid.bytes) std::printf("%02x",unsigned(uint8_t(x)));
+      std::puts("");
+    }
     CHECK(std::strstr(props.name,"H800") && props.persistingL2CacheMaxSize>0 && props.accessPolicyMaxWindowSize>=window);
     const size_t request=std::min<size_t>(props.persistingL2CacheMaxSize,1u<<20);
     CUDA(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,request));
@@ -360,6 +366,7 @@ void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request
 struct SweepCase {
   int ctas, warps;
   BitmapRoute route;
+  bool t50=false;
 };
 
 void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,unsigned cycles,
@@ -399,7 +406,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
       BitmapSweep cfg{};
       cfg.route=sweep->route;
       cfg.warps=sweep->warps;
-      cfg.trace=!timed;
+      cfg.trace=timed?0u:(sweep->t50?2u:1u);
       cfg.tiles=Bytes/4096;
       probe.sweep=r.sweep;
       CUDA(cudaMemcpy(r.sweep,&cfg,sizeof(cfg),cudaMemcpyHostToDevice));
@@ -469,7 +476,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     if(sweep) {
       BitmapSweep result{};
       CUDA(cudaMemcpy(&result,r.sweep,sizeof(result),cudaMemcpyDeviceToHost));
-      CHECK(result.route==sweep->route && result.warps==sweep->warps && result.trace==!timed);
+      CHECK(result.route==sweep->route && result.warps==sweep->warps && result.trace==(timed?0u:(sweep->t50?2u:1u)));
       CHECK(result.tiles==Bytes/4096 && probe.readMode==policy.readMode && probe.sweep==r.sweep);
       if(timed || i) CHECK(!probe.orStart && !probe.andStart);
       unsigned polls=0,checks=0;
@@ -491,6 +498,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
         if(timed) { CHECK(!x.first && !x.parked && !x.resumed); continue; }
         CHECK(x.first);
         if(x.parked) CHECK(x.first<=x.lastIssue && x.total==tiles && x.nextTile==x.resumedTile && x.nextTile<tiles);
+        if(repeat>=0 && sweep->t50) std::fprintf(out,"%lu,%lu,",result.publishBegin[w%sweep->ctas],result.publishEnd[w%sweep->ctas]);
         if(repeat>=0) std::fprintf(out,
           "%s,%d,%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u\n",
           policy.name,sweep->ctas,rs?"rs":"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
@@ -623,10 +631,38 @@ void warpSweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,
     std::printf("VERIFIED repeat=%d ctas=%d\n",rep,ctas);
   }
 }
+void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas,int capture) {
+  const Policy v4{"shared15-v4",0,false,BitmapRead::VolatileNoFence,false,false,true};
+  const Policy raw{"raw16",BitmapBoundaryOnly,false,BitmapRead::Clock,false,true};
+  const SweepCase shared{ctas,15,BitmapRoute::Controller,true}, baseline{ctas,16,BitmapRoute::Raw,true};
+  for(int rep=-1;rep<(capture<0?30:1);++rep) {
+    const int id=rep<0?-1:(capture<0?rep:capture);
+    std::mt19937 gen(20261229+id);
+    std::array<unsigned,10> delays{0,256,512,1024,1536,2048,2816,4096,8192,16384};
+    std::shuffle(delays.begin(),delays.end(),gen);
+    const unsigned jitter=250000+gen()%50001;
+    if(capture>=0 && rep>=0) { CUDA(cudaSetDevice(0)); CUDA(cudaProfilerStart()); }
+    for(unsigned cycles:delays) {
+      const bool rsFirst=(id+1)%2;
+      for(bool rs:{rsFirst,!rsFirst}) {
+        const auto seed=unsigned(gen());
+        std::printf("TRIAL ctas=%d repeat=%d capture=%d cycles=%u op=%s\n",ctas,id,capture,cycles,rs?"rs":"ag");
+        if(capture<0) {
+          if(!cycles) trial(team,control,clock,events,id,rs,0,raw,jitter,seed,false,true,&baseline);
+          trial(team,control,clock,events,id,rs,cycles,v4,jitter,seed,false,true,&shared);
+        }
+        trial(team,control,clock,flags,id,rs,cycles,v4,jitter,seed,false,false,&shared);
+      }
+    }
+    if(capture>=0 && rep>=0) { CUDA(cudaSetDevice(0)); CUDA(cudaProfilerStop()); }
+    std::printf("VERIFIED repeat=%d ctas=%d capture=%d\n",id,ctas,capture);
+  }
+}
 } // namespace
 
 int main(int argc,char** argv) {
-  const bool sweep=argc==4 && !std::strcmp(argv[1],"--warp");
+  const bool t50=argc==5 && !std::strcmp(argv[1],"--t50");
+  const bool sweep=t50 || (argc==4 && !std::strcmp(argv[1],"--warp"));
   CHECK(argc==2 || argc==3 || sweep);
   if(sweep) CHECK(std::strlen(argv[3])==1 && *argv[3]>='1' && *argv[3]<='4');
   const int ctas=sweep?*argv[3]-'0':0;
@@ -660,6 +696,7 @@ int main(int argc,char** argv) {
     std::fputs("mode,ctas,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
     traces[0]=std::fopen((root+"flag.csv").c_str(),"wx");
     CHECK(traces[0]);
+    if(t50) std::fputs("shared_begin,shared_end,",traces[0]);
     std::fputs("mode,ctas,",traces[0]);
     std::fputs(flagHeader,traces[0]);
   } else if(fence) {
@@ -682,7 +719,8 @@ int main(int argc,char** argv) {
   std::vector<Case> cases;
   if(!smoke && !cost && !streamFlag) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
-  if(sweep) warpSweep(team,control,clock,out,traces[0],ctas);
+  if(t50) t50Sweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]));
+  else if(sweep) warpSweep(team,control,clock,out,traces[0],ctas);
   for(int rep=-1;!sweep && rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
     if(streamFlag) {
       std::shuffle(delays.begin(),delays.end(),gen);
