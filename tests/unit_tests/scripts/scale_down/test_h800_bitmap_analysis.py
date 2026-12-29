@@ -62,9 +62,16 @@ def test_red_matched_points(monkeypatch, tmp_path: Path) -> None:
         app["_red_summary"](tmp_path, trials, links, quiet)
 
 
-def test_t50_metric_alias() -> None:
+@pytest.mark.parametrize(
+    "config",
+    [
+        ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/t50.config",
+        ROOT / "examples/scale-down/04-motivation/06-ag-rs-pause/gb200.config",
+    ],
+    ids=["h800", "gb200"],
+)
+def test_t50_metric_alias(config: Path) -> None:
     """Nsight Systems requires a file-based metric set alias to match the file stem."""
-    config = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/t50.config"
     assert [s.split(":", 1)[1].strip() for s in config.read_text().splitlines() if s.startswith("- alias:")] == [
         config.stem
     ]
