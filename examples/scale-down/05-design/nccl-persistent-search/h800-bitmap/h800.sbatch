@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll|flag-kernel)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -24,11 +24,15 @@ while read -r dir ref pin; do
 done <sources.txt
 test "$(wc -l < sources.txt)" = 3
 test "$SLURM_JOB_NUM_NODES" = 1
-unroll="$job/bridge/examples/scale-down/04-motivation/06-ag-rs-pause/unroll/common.sh"
-if [[ $profile == unroll && $phase == post ]]; then
+pause="$job/bridge/examples/scale-down/04-motivation/06-ag-rs-pause"
+if [[ $profile == flag-kernel ]]; then
+    EXPECTED_BRIDGE_SHA=$(git -C "$job/bridge" rev-parse HEAD)
+    export EXPECTED_BRIDGE_SHA
+fi
+if [[ ( $profile == unroll || $profile == flag-kernel ) && $phase == post ]]; then
     [[ $SLURM_JOB_PARTITION == cpu ]]
     sha256sum --quiet -c sdk.sha256 extensions.sha256
-    bash "$unroll" h800 post "$job" "$job/unroll"
+    bash "$pause/$profile/common.sh" h800 post "$job" "$job/$profile"
     sha256sum --quiet -c sources.sha256 sdk.sha256 extensions.sha256
     stage complete
     exit 0
@@ -117,9 +121,9 @@ verify
 init_allocator reuse
 grep -Fx 'ninja: no work to do.' "$job/$SLURM_JOB_ID-reuse.log"
 verify
-if [[ $profile == unroll ]]; then
-    stage "unroll-$phase"
-    bash "$unroll" h800 "$phase" "$job" "$job/unroll"
+if [[ $profile == unroll || $profile == flag-kernel ]]; then
+    stage "$profile-$phase"
+    bash "$pause/$profile/common.sh" h800 "$phase" "$job" "$job/$profile"
     verify
     stage "$phase-complete"
     exit 0
