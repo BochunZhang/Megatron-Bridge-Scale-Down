@@ -170,7 +170,9 @@ def _links(folder, rows):
         windows = [t50._window(data[r, row["op"]], a, end) for r in range(4)]
         info = [t50.half_rate(w, a, b, end) for w in [*windows, t50._sum_links(windows)]]
         errors = [f"{i}={x['link_status']}" for i, x in enumerate(info) if x["link_status"] != "ok"]
-        zero = response._zero({str(i): window for i, window in enumerate(windows)}, b - a)
+        # _zero measures its 450 us window from the end of waitWorkers, not trace start.
+        relative = {str(i): [(x - a, y - a, v) for x, y, v in window] for i, window in enumerate(windows)}
+        zero = response._zero(relative, b - a)
         if zero is None:
             errors.append("no_silence")
         row.update(

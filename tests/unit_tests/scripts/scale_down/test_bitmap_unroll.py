@@ -4,9 +4,11 @@
 
 import csv
 import importlib.util
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -122,6 +124,32 @@ def test_selection_and_holdout(sweep, tmp_path):
     assert len(matched) == 4
     assert [r["unroll"] for r in matched if r["qualified"] == "False"] == ["4"]
     assert all(r["all_widths_qualified"] == "False" for r in matched)
+
+
+def test_link_silence_uses_request_origin(sweep: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep T50 on the trace clock and measure silence from the request on every GPU."""
+    data = {}
+    spans = []
+    for index, op in enumerate(("ag", "rs")):
+        a = 10**18 + index * 1000000
+        spans.append((a, a + 6000, a + 506000))
+        for rank in range(4):
+            # The last GPU stops at 25 us for AG and keeps a trickle of traffic for RS.
+            quiet = 1 if op == "rs" and rank == 3 else 0
+            data[rank, op] = [
+                (a + t, quiet if 10000 + rank * 5000 <= t < 505000 else 500) for t in range(-120000, 690000, 5000)
+            ]
+    sqlite3.connect(tmp_path / "metrics.sqlite").close()
+    monkeypatch.setattr(sweep.t50, "_traffic", lambda *args, **kwargs: (data, spans + spans))
+    ag: dict[str, object] = {"op": "ag"}
+    rs: dict[str, object] = {"op": "rs"}
+    sweep._links(tmp_path, [ag, rs])
+    assert ag["t50_us"] == rs["t50_us"] == 14.5
+    assert ag["link_status"] == "ok"
+    assert ag["zero_us"] == 22
+    assert ag["zero_from_request_us"] == 25
+    assert rs["link_status"] == "no_silence"
+    assert rs["zero_us"] is rs["zero_from_request_us"] is None
 
 
 @pytest.mark.parametrize("device", ["gb200", "h800"])
