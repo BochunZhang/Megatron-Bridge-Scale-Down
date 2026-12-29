@@ -357,3 +357,19 @@ def test_smoke_pairs_and_warp_coverage(tmp_path: Path, gpus: int) -> None:
     (tmp_path / "quiet.csv").write_text("mode,op,cycles,repeat,rank,warp,start_ns,end_ns,reads\n")
     with pytest.raises(ValueError, match="Missing untriggered control"):
         analyze(tmp_path, smoke_gpus=gpus)
+
+
+def test_bitmap_response_intervals(monkeypatch) -> None:
+    """Keep timestamp precision and require overlapping zero payload on all four ranks."""
+    suite = ROOT / "examples/scale-down/04-motivation/06-ag-rs-pause"
+    monkeypatch.syspath_prepend(str(suite))
+    app = runpy.run_path(str(suite / "response.py"))
+    base = 1_798_531_323_000_000_000
+    h = dict(work_end=base, and_begin=base + 2880, and_end=base + 3200)
+    assert app["_recovery"](h, 4128.5) == 7008.5
+    series = {str(rank): [(i, i + 5000, float(i < rank * 5000)) for i in range(0, 450000, 5000)] for rank in range(4)}
+    assert app["_zero"](series, 6000) == 12000
+    series["0"].pop(5)
+    assert app["_zero"](series, 6000) is None
+    del series["0"]
+    assert app["_zero"](series, 6000) is None

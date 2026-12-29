@@ -264,7 +264,12 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag,int sw
       for(auto x:props.uuid.bytes) std::printf("%02x",unsigned(uint8_t(x)));
       std::puts("");
     }
-    CHECK(std::strstr(props.name,"H800") && props.persistingL2CacheMaxSize>0 && props.accessPolicyMaxWindowSize>=window);
+#ifdef BITMAP_GB200
+    CHECK(props.major==10 && props.minor==0 && std::strstr(props.name,"GB200"));
+#else
+    CHECK(std::strstr(props.name,"H800"));
+#endif
+    CHECK(props.persistingL2CacheMaxSize>0 && props.accessPolicyMaxWindowSize>=window);
     const size_t request=std::min<size_t>(props.persistingL2CacheMaxSize,1u<<20);
     CUDA(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,request));
     size_t actual;
