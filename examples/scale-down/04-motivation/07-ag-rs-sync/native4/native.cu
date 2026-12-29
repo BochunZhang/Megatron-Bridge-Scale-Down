@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // One process per GPU. Keep the two communicators, addresses and data identical across graphs.
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
@@ -131,10 +132,12 @@ struct Worker {
             cudaGraphNodeType type;
             CUDA(cudaGraphNodeGetType(node, &type));
             if (type != cudaGraphNodeTypeKernel) continue;
-            cudaKernelNodeParams p{};
-            CUDA(cudaGraphKernelNodeGetParams(node, &p));
-            CHECK(p.gridDim.x == Ctas && p.gridDim.y == 1 && p.gridDim.z == 1);
-            CHECK(p.blockDim.x == Threads && p.blockDim.y == 1 && p.blockDim.z == 1);
+            // NCCL launches via cuLaunchKernelEx. Inspect the driver node directly
+            // without resolving its CUfunction to a runtime host stub.
+            CUDA_KERNEL_NODE_PARAMS p{};
+            CHECK(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &p) == CUDA_SUCCESS);
+            CHECK(p.gridDimX == Ctas && p.gridDimY == 1 && p.gridDimZ == 1);
+            CHECK(p.blockDimX == Threads && p.blockDimY == 1 && p.blockDimZ == 1);
             ++kernels;
         }
         CHECK(kernels == (mode.pair ? 2u : 1u));
