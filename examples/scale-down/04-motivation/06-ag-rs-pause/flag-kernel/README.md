@@ -11,6 +11,8 @@ suite=examples/scale-down/04-motivation/06-ag-rs-pause/flag-kernel
 bash "$suite/gb200.sh" "$BRIDGE_SHA"
 ```
 
+若 DSW 无法访问官方发布站，可将未改动的 aarch64 官方压缩包放入 `results/nvbit-182-c8d2459f-aarch64.tar.bz2`。GB200 入口优先使用显式 NVBIT_ARCHIVE，其次检查该缓存，二者都未设置时在线下载。所有来源均执行相同的完整 SHA256 校验。
+
 H800 在 SuperPOD 登录节点新建的共享 jobs 子目录执行，bridge 为与 origin 同步的干净 checkout。参见 [H800 指南](../../../../../h800.md)。沿用 h800-bitmap 的 SHA 核验、独立 MCore 和 allocator 构建检查。CPU 构建、normal 四卡采集、CPU 复算打包以 afterok 连接，输出在 flag-kernel 下。使用此前已配置的 SCALE_DOWN_ENV_NAME。
 
 ```bash
