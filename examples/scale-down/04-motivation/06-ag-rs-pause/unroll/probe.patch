@@ -1,0 +1,58 @@
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -353 +353 @@
+-template <typename T, bool EnableTma = false, typename Pace = SymkUnpaced>
++template <typename T, bool EnableTma = false, typename Pace = SymkUnpaced, int Packs = ncclSymkDeepUnrollPacks>
+@@ -377,2 +377,2 @@
+-    constexpr int BytePerPack = ncclSymkBytePerPack, UnrollPacks = ncclSymkDeepUnrollPacks;
+-    constexpr int BytePerChunk = ncclSymkMultimemDeepBytePerChunk;
++    constexpr int BytePerPack = ncclSymkBytePerPack, UnrollPacks = Packs;
++    constexpr int BytePerChunk = UnrollPacks * WARP_SIZE * BytePerPack;
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -401 +401 @@
+-template <typename Red, typename T, typename Pace = SymkUnpaced>
++template <typename Red, typename T, typename Pace = SymkUnpaced, int Packs = 8>
+@@ -414 +414 @@
+-    constexpr int UnrollPacks = 8 * (16 / BytePerPack);
++    constexpr int UnrollPacks = Packs * (16 / BytePerPack);
+@@ -441 +441 @@
+-        if ((u & 7) == 7) pace.after();
++        if ((u + 1) % Packs == 0) pace.after();
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -61,0 +62 @@
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeUnroll() { return BITMAP_UNROLL; }
+@@ -416 +417 @@
+-template <bool EnableProfiler, bool EnableTma, typename Pace>
++template <bool EnableProfiler, bool EnableTma, typename Pace, int Packs = 8>
+@@ -427 +428 @@
+-    bcastMultimem<char, EnableTma>(handler, tn, t, input, output + rank * nAllElts, nElts, rank, pace);
++    bcastMultimem<char, EnableTma, Pace, Packs>(handler, tn, t, input, output + rank * nAllElts, nElts, rank, pace);
+@@ -431 +432 @@
+-template <bool EnableProfiler, template<typename> class Red, typename T, typename Pace>
++template <bool EnableProfiler, template<typename> class Red, typename T, typename Pace, int Packs = 8>
+@@ -446 +447 @@
+-    reduceMultimem(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank, pace);
++    reduceMultimem<decltype(red), T, Pace, Packs>(tn, t, red, input.multimemPtr(multimem) + rank * nAllElts, output.localPtr(), nElts, rank, pace);
+--- a/src/device/bitmap_warp.cuh
++++ b/src/device/bitmap_warp.cuh
+@@ -75 +75 @@
+-    warpAllGather_STMC_impl<false, false>(&phase.args, blockIdx.x, pace, slice);
++    warpAllGather_STMC_impl<false, false, P, BITMAP_UNROLL>(&phase.args, blockIdx.x, pace, slice);
+@@ -77 +77 @@
+-    warpReduceScatter_LDMC_impl<false, FuncSum, __nv_bfloat16>(&phase.args, blockIdx.x, pace, slice);
++    warpReduceScatter_LDMC_impl<false, FuncSum, __nv_bfloat16, P, BITMAP_UNROLL>(&phase.args, blockIdx.x, pace, slice);
+--- a/latency.cu
++++ b/latency.cu
+@@ -418 +418 @@
+-      cfg.tiles=Bytes/4096;
++      cfg.tiles=Bytes/(512*BITMAP_UNROLL);
+@@ -489 +489 @@
+-      CHECK(result.tiles==Bytes/4096 && probe.readMode==policy.readMode && probe.sweep==r.sweep);
++      CHECK(result.tiles==Bytes/(512*BITMAP_UNROLL) && probe.readMode==policy.readMode && probe.sweep==r.sweep);
+@@ -703,0 +704 @@
++#include "unroll.cuh"
+@@ -765 +766 @@
+-  if(red) redSweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]));
++  if(red) unrollSweep(team,control,clock,out,traces[0],ctas,root,std::stoi(argv[4]));

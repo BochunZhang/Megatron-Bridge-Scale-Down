@@ -14,11 +14,11 @@ core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
 gpus=8
 profile=full
-if [[ $# == 8 && $8 =~ ^--(cost|baseline|flag|fence|warp|t50|t50-wide|red)$ ]]; then
+if [[ $# == 8 && $8 =~ ^--(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll)$ ]]; then
     gpus=4
     profile=${8#--}
 elif (( $# != 7 )); then
-    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline | --flag | --fence | --warp | --t50 | --t50-wide | --red]" >&2; exit 2; }
+    [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline | --flag | --fence | --warp | --t50 | --t50-wide | --red | --unroll]" >&2; exit 2; }
     gpus=$9
     profile=smoke
 fi
@@ -63,12 +63,14 @@ cpu=$(sbatch --parsable "${args[@]}" -J "bitmap-build-$gpus" -p cpu -t 04:00:00 
 cpu=${cpu%%;*}
 [[ $cpu =~ ^[0-9]+$ ]]
 echo "$cpu" >build.id
-gpu=$(sbatch --parsable "${args[@]}" -J "bitmap-h800-$gpus" -p normal --gpus-per-node="$gpus" -t 00:45:00 \
+gpu_time=00:45:00
+if [[ $profile == unroll ]]; then gpu_time=02:00:00; fi
+gpu=$(sbatch --parsable "${args[@]}" -J "bitmap-h800-$gpus" -p normal --gpus-per-node="$gpus" -t "$gpu_time" \
     --dependency="afterok:$cpu" --kill-on-invalid-dep=yes "bridge/$suite/h800.sbatch" "$stack/env.sh" gpu)
 gpu=${gpu%%;*}
 [[ $gpu =~ ^[0-9]+$ ]]
 echo "$gpu" >gpu.id
-if [[ $profile == t50 || $profile == t50-wide || $profile == red ]]; then
+if [[ $profile == t50 || $profile == t50-wide || $profile == red || $profile == unroll ]]; then
     post=$(sbatch --parsable "${args[@]}" -J bitmap-analysis -p cpu -t 01:00:00 \
       --dependency="afterok:$gpu" --kill-on-invalid-dep=yes "bridge/$suite/h800.sbatch" "$stack/env.sh" post)
     echo "${post%%;*}" | tee post.id
