@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure V4 controller handoff, group stop and sustained NVLink half-rate timing."""
 
+import csv
 import math
 import sqlite3
 import sys
@@ -16,6 +17,27 @@ from analyze import OPS, _sweep_events, _sweep_groups, _write, flag_trial
 
 
 DELAYS = (0, 256, 512, 1024, 1536, 2048, 2816, 4096, 8192, 16384)
+WIDE = (
+    0,
+    768,
+    1024,
+    3584,
+    4096,
+    4608,
+    5120,
+    6144,
+    7168,
+    8192,
+    9216,
+    10240,
+    11264,
+    12288,
+    14336,
+    16384,
+    20480,
+    24576,
+    32768,
+)
 METRICS = {"ag": "NVLink RX Requests User Data", "rs": "NVLink TX Responses User Data"}
 MODE = "shared15-v4"
 
@@ -55,7 +77,7 @@ def _latency(rows, ctas):
     return result
 
 
-def _traffic(db, folder):
+def _traffic(db, folder, delays=DELAYS):
     def uuid(s):
         return s.lower().removeprefix("gpu-").replace("-", "")
 
@@ -84,7 +106,7 @@ def _traffic(db, folder):
          FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName=s.id
          WHERE s.value LIKE '%waitWorkers(%' OR s.value LIKE '%foreground(%' ORDER BY k.start""")
     )
-    if len(kernels) != 4 * len(DELAYS):
+    if len(kernels) != 4 * len(delays):
         raise ValueError(f"{folder}: unexpected number of control kernels {len(kernels)}")
     spans = []
     for wait, work in zip(kernels[::2], kernels[1::2]):
@@ -172,7 +194,7 @@ def half_rate(bins: list, a: int, b: int, end: int) -> dict:
     return dict(result, link_status="no_crossing")
 
 
-def analyze(directory: Path) -> None:
+def _collect(directory, delays, samples):
     """Validate sweep, link and calibration records separately before combining them."""
     trials = []
     links = []
@@ -186,14 +208,14 @@ def analyze(directory: Path) -> None:
                 raise ValueError("Duplicate event")
             keys.add(key)
             quiet[ctas, o, c, i, m] = _sweep_events(rows, m, ctas, c)["event_ms"]
-        if keys != set(product([MODE], OPS, DELAYS, range(30))) | set(product(["raw16"], OPS, [0], range(30))):
+        if keys != set(product([MODE], OPS, delays, range(30))) | set(product(["raw16"], OPS, [0], range(30))):
             raise ValueError("Incomplete quiet matrix")
         for run in range(-1, 8):
             folder = root if run < 0 else root / f"p{run}"
             seen = set()
             if run >= 0:
                 with closing(sqlite3.connect(f"file:{folder}/metrics.sqlite?mode=ro", uri=True)) as db:
-                    data, spans = _traffic(db, folder)
+                    data, spans = _traffic(db, folder, delays)
             previous = 0
             for index, (key, rows) in enumerate(_sweep_groups(folder / "flag.csv", ctas)):
                 mode, op, cycles, i = key
@@ -210,6 +232,9 @@ def analyze(directory: Path) -> None:
                 a, b, end = spans[index]
                 windows = [_window(data[rank, op], a, end) for rank in range(4)]
                 for rank, bins in enumerate([*windows, _sum_links(windows)]):
+                    samples.writerows(
+                        (ctas, op, cycles, i, rank if rank < 4 else "sum", x - a, y - a, b - a, v) for x, y, v in bins
+                    )
                     links.append(
                         dict(
                             **meta,
@@ -218,12 +243,23 @@ def analyze(directory: Path) -> None:
                             **half_rate(bins, a, b, end),
                         )
                     )
-            if seen != set(product([MODE], OPS, DELAYS, range(30) if run < 0 else [run])):
+            if seen != set(product([MODE], OPS, delays, range(30) if run < 0 else [run])):
                 raise ValueError("Incomplete flag matrix")
     _write(directory / "trials.csv", trials)
     _write(directory / "links.csv", links)
+    return trials, links, quiet
+
+
+def analyze(directory: Path) -> None:
+    """Report CTA-local, cross-rank and sampled link latencies independently."""
+    profile = (directory / "experiment.txt").read_text().strip()
+    delays = {"t50 4": DELAYS, "t50-wide 4": WIDE}[profile]
+    with (directory / "samples.csv").open("w", newline="") as f:
+        samples = csv.writer(f)
+        samples.writerow(["ctas", "op", "cycles", "repeat", "rank", "begin_ns", "end_ns", "write_gap_ns", "GBps"])
+        trials, links, quiet = _collect(directory, delays, samples)
     summary = []
-    for c, o, cy in product(range(1, 5), OPS, DELAYS):
+    for c, o, cy in product(range(1, 5), OPS, delays):
 
         def matches(r):
             return (r["ctas"], r["op"], r["cycles"]) == (c, o, cy)
@@ -254,6 +290,8 @@ def analyze(directory: Path) -> None:
                 "local_store_last_lo_ns",
                 "local_seen_ns",
                 "local_issue_ns",
+                "publish_ns",
+                "and_to_next_ns",
                 "or_path_ns",
                 "or_end_to_store_ns",
                 "issue_tail_ns",

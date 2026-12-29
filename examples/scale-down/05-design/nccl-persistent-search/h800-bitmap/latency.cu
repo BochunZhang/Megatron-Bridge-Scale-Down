@@ -631,14 +631,15 @@ void warpSweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,
     std::printf("VERIFIED repeat=%d ctas=%d\n",rep,ctas);
   }
 }
-void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas,int capture) {
+void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas,int capture,bool wide) {
   const Policy v4{"shared15-v4",0,false,BitmapRead::VolatileNoFence,false,false,true};
   const Policy raw{"raw16",BitmapBoundaryOnly,false,BitmapRead::Clock,false,true};
   const SweepCase shared{ctas,15,BitmapRoute::Controller,true}, baseline{ctas,16,BitmapRoute::Raw,true};
   for(int rep=-1;rep<(capture<0?30:1);++rep) {
     const int id=rep<0?-1:(capture<0?rep:capture);
     std::mt19937 gen(20261229+id);
-    std::array<unsigned,10> delays{0,256,512,1024,1536,2048,2816,4096,8192,16384};
+    std::vector<unsigned> delays{0,256,512,1024,1536,2048,2816,4096,8192,16384};
+    if(wide) delays={0,768,1024,3584,4096,4608,5120,6144,7168,8192,9216,10240,11264,12288,14336,16384,20480,24576,32768};
     std::shuffle(delays.begin(),delays.end(),gen);
     const unsigned jitter=250000+gen()%50001;
     if(capture>=0 && rep>=0) { CUDA(cudaSetDevice(0)); CUDA(cudaProfilerStart()); }
@@ -661,7 +662,8 @@ void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,i
 } // namespace
 
 int main(int argc,char** argv) {
-  const bool t50=argc==5 && !std::strcmp(argv[1],"--t50");
+  const bool wide=argc==5 && !std::strcmp(argv[1],"--t50-wide");
+  const bool t50=wide || (argc==5 && !std::strcmp(argv[1],"--t50"));
   const bool sweep=t50 || (argc==4 && !std::strcmp(argv[1],"--warp"));
   CHECK(argc==2 || argc==3 || sweep);
   if(sweep) CHECK(std::strlen(argv[3])==1 && *argv[3]>='1' && *argv[3]<='4');
@@ -719,7 +721,7 @@ int main(int argc,char** argv) {
   std::vector<Case> cases;
   if(!smoke && !cost && !streamFlag) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
-  if(t50) t50Sweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]));
+  if(t50) t50Sweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]),wide);
   else if(sweep) warpSweep(team,control,clock,out,traces[0],ctas);
   for(int rep=-1;!sweep && rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
     if(streamFlag) {

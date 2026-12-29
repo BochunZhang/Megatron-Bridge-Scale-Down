@@ -4,6 +4,7 @@
 """Regression tests for the H800 persistent bitmap probe's offline timing analysis."""
 
 import csv
+import re
 import runpy
 import sqlite3
 from itertools import product
@@ -23,6 +24,16 @@ def test_t50_metric_alias() -> None:
     assert [s.split(":", 1)[1].strip() for s in config.read_text().splitlines() if s.startswith("- alias:")] == [
         config.stem
     ]
+
+
+def test_t50_wide_matrix(monkeypatch) -> None:
+    """The capture binary and analysis must agree on the expanded sweep."""
+    suite = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap"
+    monkeypatch.syspath_prepend(str(suite))
+    app = runpy.run_path(str(suite / "t50.py"))
+    delays = re.search(r"if\(wide\) delays=\{([0-9,]+)\}", (suite / "latency.cu").read_text())
+    assert delays and tuple(map(int, delays[1].split(","))) == app["WIDE"]
+    assert len(set(app["WIDE"])) == 19 and max(app["WIDE"]) == 32768
 
 
 def test_nvlink_half_rate(monkeypatch, tmp_path: Path) -> None:
