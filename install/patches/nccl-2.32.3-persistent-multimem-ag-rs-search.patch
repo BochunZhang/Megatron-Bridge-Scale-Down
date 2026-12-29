@@ -363,7 +363,7 @@ index 00000000..1d11bad9
 +}
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
 new file mode 100644
-index 00000000..ae35f084
+index 00000000..57cf9492
 --- /dev/null
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -0,0 +1,787 @@
@@ -427,7 +427,7 @@ index 00000000..ae35f084
 +#endif
 +}
 +#ifdef NCCL_MULTIMEM_BITMAP_PROBE
-+extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 8; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 9; }
 +#endif
 +
 +namespace {
@@ -1367,10 +1367,10 @@ index 091805e4..4c8cf16f 100644
  __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LL_body(
 diff --git a/src/device/symmetric/search_control.cuh b/src/device/symmetric/search_control.cuh
 new file mode 100644
-index 00000000..dcfdd95b
+index 00000000..bbae5760
 --- /dev/null
 +++ b/src/device/symmetric/search_control.cuh
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,289 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1412,9 +1412,16 @@ index 00000000..dcfdd95b
 +    unsigned local;
 +    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(local) : "l"(control->marker) : "memory");
 +    if (publisher && bool(local) != published) {
++      const bool relaxed = probe->relaxedRed != 0;
 +      const auto t = timestamp();
 +      if (writerFence) asm volatile("fence.proxy.alias;" ::: "memory");
-+      if (local) {
++      if (relaxed && local) {
++        asm volatile("multimem.red.relaxed.sys.global.or.b64 [%0], %1;" ::
++                     "l"(probe->multicast), "l"(probe->bit) : "memory");
++      } else if (relaxed) {
++        asm volatile("multimem.red.relaxed.sys.global.and.b64 [%0], %1;" ::
++                     "l"(probe->multicast), "l"(~probe->bit) : "memory");
++      } else if (local) {
 +        asm volatile("multimem.red.release.sys.global.or.b64 [%0], %1;" ::
 +                     "l"(probe->multicast), "l"(probe->bit) : "memory");
 +      } else {
@@ -2247,10 +2254,10 @@ index 559e8173..76a2bc01 100644
  #endif
 diff --git a/src/include/multimem_control.h b/src/include/multimem_control.h
 new file mode 100644
-index 00000000..f52af1f0
+index 00000000..3cf0a1c4
 --- /dev/null
 +++ b/src/include/multimem_control.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +// Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -2291,6 +2298,7 @@ index 00000000..f52af1f0
 +  uint64_t* multicast;
 +  uint64_t bit, orStart, orEnd, andStart, andEnd;
 +  struct BitmapSweep* sweep;
++  uint32_t relaxedRed;  // Probe-only V5, keep the same read mode as V4.
 +};
 +
 +constexpr uint64_t BitmapWarpMode = uint64_t(1) << 35;

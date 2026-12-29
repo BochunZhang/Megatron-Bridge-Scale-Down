@@ -18,6 +18,50 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+def test_red_matched_points(monkeypatch, tmp_path: Path) -> None:
+    """One historical operating point per direction and CTA, with matched V4/V5 samples."""
+    suite = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap"
+    monkeypatch.syspath_prepend(str(suite))
+    app = runpy.run_path(str(suite / "t50.py"))
+    source = (suite / "latency.cu").read_text()
+    for op, name in (("ag", "ag"), ("rs", "rsPause")):
+        expected = ",".join(map(str, app["BEST"][op]))
+        assert f"{name}[]={{" + expected + "};" in source
+    quiet, trials, links = {}, [], []
+    for c in range(1, 5):
+        for run in range(-1, 4):
+            keys = app["_red_keys"](c, run)
+            assert len(keys) == (240 if run < 0 else 32)
+            for mode, op, cycles, i in keys:
+                v5 = int(mode.endswith("v5"))
+                r = dict(
+                    ctas=c,
+                    op=op,
+                    cycles=cycles,
+                    repeat=i,
+                    profiled=int(run >= 0),
+                    mode=mode,
+                    jitter=i,
+                    order=(i + v5) % 2,
+                    status="miss" if v5 and i == 0 else "ok",
+                    or_path_ns=100 - v5,
+                )
+                trials.append(r)
+                if run < 0:
+                    quiet[c, op, cycles, i, mode] = 10 - v5
+                else:
+                    links.append(dict(**r, rank="sum", link_status="ok", t50_ns=50 - v5, t50_lo_ns=10, t50_hi_ns=90))
+    app["_red_summary"](tmp_path, trials, links, quiet)
+    with (tmp_path / "summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 8
+    assert all(r["or_path_ns_n"] == "59" and r["profile_gpu_sum_t50_ns_n"] == "31" for r in rows)
+    assert float(rows[0]["or_path_ns_delta"]) == -1 and rows[0]["v5_miss"] == "1"
+    trials[0]["jitter"] = -1
+    with pytest.raises(ValueError, match="Mismatched"):
+        app["_red_summary"](tmp_path, trials, links, quiet)
+
+
 def test_t50_metric_alias() -> None:
     """Nsight Systems requires a file-based metric set alias to match the file stem."""
     config = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/t50.config"

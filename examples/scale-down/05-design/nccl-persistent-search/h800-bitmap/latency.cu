@@ -41,6 +41,7 @@ struct Policy {
   BitmapRead readMode=BitmapRead::Full;
   bool sparseAbort=false, raw=false;
   bool streamFlag=false;
+  bool relaxedRed=false;
 };
 constexpr Policy Boundary{"poll",BitmapBoundaryOnly,false}, Exit{"exit",BitmapBoundaryOnly,true};
 constexpr Policy Continuous{"continuous",0,false}, Periodic{"periodic",1024,false};
@@ -253,7 +254,7 @@ void initialize(Team& team,Control*& control,Ping*& clock,bool streamFlag,int sw
   const size_t window=streamFlag?256:128;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==N && ncclMultimemProbeVersion()==8);
+  CHECK(devices==N && ncclMultimemProbeVersion()==9);
   for(int i=0;i<N;++i) {
     CUDA(cudaSetDevice(i));
     cudaDeviceProp props{};
@@ -389,6 +390,8 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     probe.suspend=suspend;
     probe.pollGap=policy.gap;
     probe.readMode=policy.readMode;
+    probe.relaxedRed=policy.relaxedRed;
+    CHECK(!policy.relaxedRed || (sweep && sweep->t50 && policy.readMode==BitmapRead::VolatileNoFence));
     probe.sparseAbort=policy.sparseAbort;
     if(policy.streamFlag) {
       CHECK(!trigger && !suspend && r.multicast && policy.gap==0 && !policy.raw && !policy.sparseAbort);
@@ -473,6 +476,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,bool rs,u
     CHECK(errors==0);
     auto& probe=history[i];
     CUDA(cudaMemcpy(&probe,r.probe,sizeof(probe),cudaMemcpyDeviceToHost));
+    CHECK(probe.relaxedRed==policy.relaxedRed);
     if(sweep) {
       BitmapSweep result{};
       CUDA(cudaMemcpy(&result,r.sweep,sizeof(result),cudaMemcpyDeviceToHost));
@@ -631,6 +635,37 @@ void warpSweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,
     std::printf("VERIFIED repeat=%d ctas=%d\n",rep,ctas);
   }
 }
+void redSweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas,int capture) {
+  // Selected from job 969896, same pause and jitter for both sides of each pair.
+  constexpr unsigned ag[]={1024,4096,7168,10240};
+  constexpr unsigned rsPause[]={1024,768,8192,3584};
+  const SweepCase shared{ctas,15,BitmapRoute::Controller,true};
+  const Policy modes[]={{"shared15-v4",0,false,BitmapRead::VolatileNoFence,false,false,true,false},
+                        {"shared15-v5",0,false,BitmapRead::VolatileNoFence,false,false,true,true}};
+  CHECK(ctas>=1 && ctas<=4 && capture>=-1 && capture<4);
+  for(int rep=-1;rep<(capture<0?60:8);++rep) {
+    const int id=rep<0?-1:(capture<0?rep:8*capture+rep);
+    std::mt19937 gen(20261229+id);
+    const unsigned jitter=250000+gen()%50001;
+    if(capture>=0 && rep==0) { CUDA(cudaSetDevice(0)); CUDA(cudaProfilerStart()); }
+    const bool rsFirst=(id+1)%2;
+    for(bool rs:{rsFirst,!rsFirst}) {
+      const unsigned cycles=rs?rsPause[ctas-1]:ag[ctas-1];
+      const unsigned seed=gen();
+      const int first=((id+1)/2+int(rs))%2;
+      for(int index:{first,1-first}) {
+        const auto& policy=modes[index];
+        std::printf("TRIAL ctas=%d repeat=%d capture=%d cycles=%u op=%s mode=%s\n",
+                    ctas,id,capture,cycles,rs?"rs":"ag",policy.name);
+        if(capture<0) trial(team,control,clock,events,id,rs,cycles,policy,jitter,seed,false,true,&shared);
+        trial(team,control,clock,flags,id,rs,cycles,policy,jitter,seed,false,false,&shared);
+      }
+    }
+    std::printf("VERIFIED repeat=%d ctas=%d capture=%d\n",id,ctas,capture);
+  }
+  if(capture>=0) { CUDA(cudaSetDevice(0)); CUDA(cudaProfilerStop()); }
+}
+
 void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,int ctas,int capture,bool wide) {
   const Policy v4{"shared15-v4",0,false,BitmapRead::VolatileNoFence,false,false,true};
   const Policy raw{"raw16",BitmapBoundaryOnly,false,BitmapRead::Clock,false,true};
@@ -663,7 +698,8 @@ void t50Sweep(Team& team,Control* control,Ping* clock,FILE* events,FILE* flags,i
 
 int main(int argc,char** argv) {
   const bool wide=argc==5 && !std::strcmp(argv[1],"--t50-wide");
-  const bool t50=wide || (argc==5 && !std::strcmp(argv[1],"--t50"));
+  const bool red=argc==5 && !std::strcmp(argv[1],"--red");
+  const bool t50=red || wide || (argc==5 && !std::strcmp(argv[1],"--t50"));
   const bool sweep=t50 || (argc==4 && !std::strcmp(argv[1],"--warp"));
   CHECK(argc==2 || argc==3 || sweep);
   if(sweep) CHECK(std::strlen(argv[3])==1 && *argv[3]>='1' && *argv[3]<='4');
@@ -721,7 +757,8 @@ int main(int argc,char** argv) {
   std::vector<Case> cases;
   if(!smoke && !cost && !streamFlag) for(unsigned cycles:Delays) for(auto policy:{Boundary,Exit}) cases.push_back({cycles,policy});
   std::array<unsigned,4> delays{0,2816,8192,16384};
-  if(t50) t50Sweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]),wide);
+  if(red) redSweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]));
+  else if(t50) t50Sweep(team,control,clock,out,traces[0],ctas,std::stoi(argv[4]),wide);
   else if(sweep) warpSweep(team,control,clock,out,traces[0],ctas);
   for(int rep=-1;!sweep && rep<((smoke||cost)?SmokeSamples:Samples);rep++) {
     if(streamFlag) {

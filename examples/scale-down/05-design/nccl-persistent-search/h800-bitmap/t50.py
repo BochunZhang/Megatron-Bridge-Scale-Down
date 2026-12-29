@@ -40,6 +40,8 @@ WIDE = (
 )
 METRICS = {"ag": "NVLink RX Requests User Data", "rs": "NVLink TX Responses User Data"}
 MODE = "shared15-v4"
+RED_MODES = (MODE, "shared15-v5")
+BEST = {"ag": (1024, 4096, 7168, 10240), "rs": (1024, 768, 8192, 3584)}
 
 
 def _latency(rows, ctas):
@@ -77,7 +79,7 @@ def _latency(rows, ctas):
     return result
 
 
-def _traffic(db, folder, delays=DELAYS):
+def _traffic(db, folder, delays=DELAYS, *, requests=None):
     def uuid(s):
         return s.lower().removeprefix("gpu-").replace("-", "")
 
@@ -106,7 +108,7 @@ def _traffic(db, folder, delays=DELAYS):
          FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName=s.id
          WHERE s.value LIKE '%waitWorkers(%' OR s.value LIKE '%foreground(%' ORDER BY k.start""")
     )
-    if len(kernels) != 4 * len(delays):
+    if len(kernels) != 2 * (requests if requests is not None else 2 * len(delays)):
         raise ValueError(f"{folder}: unexpected number of control kernels {len(kernels)}")
     spans = []
     for wait, work in zip(kernels[::2], kernels[1::2]):
@@ -194,7 +196,12 @@ def half_rate(bins: list, a: int, b: int, end: int) -> dict:
     return dict(result, link_status="no_crossing")
 
 
-def _collect(directory, delays, samples):
+def _red_keys(ctas, run):
+    repeats = range(60) if run < 0 else range(run * 8, run * 8 + 8)
+    return {(m, o, BEST[o][ctas - 1], i) for m, o, i in product(RED_MODES, OPS, repeats)}
+
+
+def _collect(directory, delays, samples, *, red=False):
     """Validate sweep, link and calibration records separately before combining them."""
     trials = []
     links = []
@@ -208,14 +215,22 @@ def _collect(directory, delays, samples):
                 raise ValueError("Duplicate event")
             keys.add(key)
             quiet[ctas, o, c, i, m] = _sweep_events(rows, m, ctas, c)["event_ms"]
-        if keys != set(product([MODE], OPS, delays, range(30))) | set(product(["raw16"], OPS, [0], range(30))):
+        expected = (
+            _red_keys(ctas, -1)
+            if red
+            else set(product([MODE], OPS, delays, range(30))) | set(product(["raw16"], OPS, [0], range(30)))
+        )
+        if keys != expected:
             raise ValueError("Incomplete quiet matrix")
-        for run in range(-1, 8):
+        for run in range(-1, 4 if red else 8):
             folder = root if run < 0 else root / f"p{run}"
             seen = set()
+            expected = (
+                _red_keys(ctas, run) if red else set(product([MODE], OPS, delays, range(30) if run < 0 else [run]))
+            )
             if run >= 0:
                 with closing(sqlite3.connect(f"file:{folder}/metrics.sqlite?mode=ro", uri=True)) as db:
-                    data, spans = _traffic(db, folder, delays)
+                    data, spans = _traffic(db, folder, requests=len(expected))
             previous = 0
             for index, (key, rows) in enumerate(_sweep_groups(folder / "flag.csv", ctas)):
                 mode, op, cycles, i = key
@@ -225,7 +240,11 @@ def _collect(directory, delays, samples):
                 seen.add(key)
                 previous = values[0]["pre_write"]
                 meta = dict(ctas=ctas, op=op, cycles=cycles, repeat=i, profiled=int(run >= 0))
+                if red:
+                    meta.update(mode=mode, jitter=values[0]["jitter"], order=index % 2)
                 result = _latency(values, ctas)
+                if red and values[0]["and_begin"]:
+                    result["and_path_ns"] = values[0]["and_end"] - values[0]["and_begin"]
                 trials.append(dict(**meta, **result))
                 if run < 0:
                     continue
@@ -233,7 +252,19 @@ def _collect(directory, delays, samples):
                 windows = [_window(data[rank, op], a, end) for rank in range(4)]
                 for rank, bins in enumerate([*windows, _sum_links(windows)]):
                     samples.writerows(
-                        (ctas, op, cycles, i, rank if rank < 4 else "sum", x - a, y - a, b - a, v) for x, y, v in bins
+                        (
+                            ctas,
+                            op,
+                            cycles,
+                            i,
+                            rank if rank < 4 else "sum",
+                            x - a,
+                            y - a,
+                            b - a,
+                            v,
+                            *([mode] if red else []),
+                        )
+                        for x, y, v in bins
                     )
                     links.append(
                         dict(
@@ -243,21 +274,89 @@ def _collect(directory, delays, samples):
                             **half_rate(bins, a, b, end),
                         )
                     )
-            if seen != set(product([MODE], OPS, delays, range(30) if run < 0 else [run])):
+            if seen != expected:
                 raise ValueError("Incomplete flag matrix")
     _write(directory / "trials.csv", trials)
     _write(directory / "links.csv", links)
     return trials, links, quiet
 
 
+def _red_summary(directory, trials, links, quiet):
+    index = {(r["ctas"], r["op"], r["profiled"], r["repeat"], r["mode"]): r for r in trials}
+    for link in links:
+        if link["link_status"] == "ok":
+            r = index[link["ctas"], link["op"], 1, link["repeat"], link["mode"]]
+            prefix = "gpu_" + link["rank"] + "_"
+            for k in ("t50_ns", "t50_lo_ns", "t50_hi_ns"):
+                r[prefix + k] = link[k]
+    summary = []
+    for c, o in product(range(1, 5), OPS):
+        cy = BEST[o][c - 1]
+        row = dict(ctas=c, op=o, cycles=cy)
+        for profile, n in ((0, 60), (1, 32)):
+            prefix = "profile_" if profile else ""
+            a, b = ([index[c, o, profile, i, m] for i in range(n)] for m in RED_MODES)
+            if any(x["jitter"] != y["jitter"] or x["order"] == y["order"] for x, y in zip(a, b)):
+                raise ValueError("Mismatched V4/V5 pair")
+            for tag, obs in (("v4", a), ("v5", b)):
+                if sum(r["order"] for r in obs) != n // 2:
+                    raise ValueError("Unbalanced order")
+                for status in ("ok", "miss", "uncertain_or_late", "early_resume"):
+                    row[prefix + tag + "_" + status] = sum(r["status"] == status for r in obs)
+                for r in obs:
+                    if not profile:
+                        r["quiet_ms"] = quiet[c, o, cy, r["repeat"], r["mode"]]
+                    elif all(f"gpu_{rank}_t50_ns" in r for rank in range(4)):
+                        r["max_t50_ns"] = max(r[f"gpu_{rank}_t50_ns"] for rank in range(4))
+                if not profile:
+                    row[tag + "_busbw"] = 402.653184 / median(r["quiet_ms"] for r in obs)
+            metrics = [
+                "or_path_ns",
+                "and_path_ns",
+                "issue_tail_ns",
+                "stop_ns",
+                "and_to_next_ns",
+                "local_store_last_ns",
+            ]
+            metrics += (
+                ["gpu_0_t50_ns", "gpu_sum_t50_ns", "gpu_sum_t50_lo_ns", "gpu_sum_t50_hi_ns", "max_t50_ns"]
+                if profile
+                else ["quiet_ms"]
+            )
+            for metric in metrics:
+                pairs = [
+                    (x[metric], y[metric])
+                    for x, y in zip(a, b)
+                    if metric in x and metric in y and (metric == "quiet_ms" or x["status"] == y["status"] == "ok")
+                ]
+                name = prefix + metric
+                row[name + "_n"] = len(pairs)
+                if pairs:
+                    _stats(row, name + "_v4", [x for x, y in pairs])
+                    _stats(row, name + "_v5", [y for x, y in pairs])
+                    row[name + "_delta"] = median(y - x for x, y in pairs)
+                    row[name + "_faster"] = sum(y < x for x, y in pairs)
+        summary.append(row)
+    _write(directory / "summary.csv", summary)
+    if not all(r["profile_gpu_sum_t50_ns_n"] for r in summary):
+        raise ValueError("Missing T50 pairs, inspect links.csv and trials.csv")
+
+
 def analyze(directory: Path) -> None:
     """Report CTA-local, cross-rank and sampled link latencies independently."""
     profile = (directory / "experiment.txt").read_text().strip()
-    delays = {"t50 4": DELAYS, "t50-wide 4": WIDE}[profile]
+    red = profile == "red 4"
+    delays = {"t50 4": DELAYS, "t50-wide 4": WIDE, "red 4": ()}[profile]
     with (directory / "samples.csv").open("w", newline="") as f:
         samples = csv.writer(f)
-        samples.writerow(["ctas", "op", "cycles", "repeat", "rank", "begin_ns", "end_ns", "write_gap_ns", "GBps"])
-        trials, links, quiet = _collect(directory, delays, samples)
+        samples.writerow(
+            ["ctas", "op", "cycles", "repeat", "rank", "begin_ns", "end_ns", "write_gap_ns", "GBps"]
+            + (["mode"] if red else [])
+        )
+        trials, links, quiet = _collect(directory, delays, samples, red=red)
+    if red:
+        _red_summary(directory, trials, links, quiet)
+        return
     summary = []
     for c, o, cy in product(range(1, 5), OPS, delays):
 

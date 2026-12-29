@@ -9,7 +9,7 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide|red)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -25,7 +25,7 @@ done <sources.txt
 test "$(wc -l < sources.txt)" = 3
 test "$SLURM_JOB_NUM_NODES" = 1
 if [[ $phase == post ]]; then
-    [[ ( $profile == t50 || $profile == t50-wide ) && $SLURM_JOB_PARTITION == cpu ]]
+    [[ ( $profile == t50 || $profile == t50-wide || $profile == red ) && $SLURM_JOB_PARTITION == cpu ]]
     sha256sum --quiet -c capture.sha256 sdk.sha256 extensions.sha256
     cd "$job/bridge"
     for report in "$job"/cta*/p*/metrics.nsys-rep; do
@@ -141,7 +141,7 @@ elif [[ $profile == fence ]]; then
     done
 fi
 rc=0
-if [[ $profile == t50 || $profile == t50-wide ]]; then
+if [[ $profile == t50 || $profile == t50-wide || $profile == red ]]; then
     nsys --version
     metrics="$job/bridge/$suite/t50.config"
     for ctas in 1 2 3 4; do
@@ -152,8 +152,10 @@ if [[ $profile == t50 || $profile == t50-wide ]]; then
         verify
         (( rc == 0 )) || exit "$rc"
     done
+    captures=8
+    if [[ $profile == red ]]; then captures=4; fi
     for ctas in 1 2 3 4; do
-        for rep in {0..7}; do
+        for ((rep=0; rep<captures; ++rep)); do
             dir="$job/cta$ctas/p$rep"
             mkdir "$dir"
             stage "nsys-$ctas-$rep"
