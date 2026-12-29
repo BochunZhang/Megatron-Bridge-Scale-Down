@@ -17,6 +17,14 @@ ANALYSIS = runpy.run_path(str(ROOT / "examples/scale-down/05-design/nccl-persist
 pytestmark = pytest.mark.unit
 
 
+def test_t50_metric_alias() -> None:
+    """Nsight Systems requires a file-based metric set alias to match the file stem."""
+    config = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap/t50.config"
+    assert [s.split(":", 1)[1].strip() for s in config.read_text().splitlines() if s.startswith("- alias:")] == [
+        config.stem
+    ]
+
+
 def test_nvlink_half_rate(monkeypatch, tmp_path: Path) -> None:
     """Reject isolated dips, gaps and missing recovery and align all four clocks."""
     suite = ROOT / "examples/scale-down/05-design/nccl-persistent-search/h800-bitmap"
