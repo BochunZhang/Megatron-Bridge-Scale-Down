@@ -8,8 +8,12 @@ phase=${2:?build or gpu}
 suite=examples/scale-down/04-motivation/07-ag-rs-sync
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
-read -r gpus env_name <experiment.txt
+read -r gpus env_name mode <experiment.txt
 [[ $gpus =~ ^(4|8)$ && $env_name == "$SCALE_DOWN_ENV_NAME" ]]
+[[ $mode == sync || ( $mode == native4 && $gpus == 4 ) ]]
+if [[ $mode == native4 ]]; then
+    export NCCL_PREFIX="$(dirname "$(realpath "$1")")/src/nccl-2.32.2/build-sm_90"
+fi
 source "${1:?Hopper env}"
 set -u
 stage() { echo "STAGE $1 $(date -Is)" | tee -a "$job/stages-$SLURM_JOB_ID.log"; }
@@ -23,16 +27,24 @@ while read -r dir ref pin; do
 done <sources.txt
 test "$(wc -l < sources.txt)" = 3
 test "$SLURM_JOB_NUM_NODES" = 1
-prefix=$(realpath "$STOCK_NCCL")
+prefix=$(realpath "$NCCL_HOME")
 test "$(git -C "$prefix/.." rev-parse HEAD)" = "$(git -C nccl rev-parse HEAD)"
 test -z "$(git -C "$prefix/.." status --porcelain)"
 sha256sum --quiet -c sdk.sha256
 if [[ $phase == post ]]; then
     [[ $SLURM_JOB_PARTITION == cpu ]]
     sha256sum -c capture.sha256
+    if [[ $mode == native4 ]]; then sha256sum --quiet -c time.sha256 profile.sha256; fi
     nsys export --type sqlite --output metrics.sqlite \
         --tables='^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$,^GPU_METRICS$,^TARGET_INFO_GPU_METRICS$,^TARGET_INFO_GPU$' metrics.nsys-rep
     cd bridge
+    if [[ $mode == native4 ]]; then
+        uv run --no-sync python "$suite/native4/report.py" "$job"
+        cd "$job"
+        sha256sum trials.csv summary.csv kernels.csv traffic.csv >analysis.sha256
+        stage complete
+        exit 0
+    fi
     uv run --no-sync python "$suite/traffic.py" "$job"
     cd "$job"
     sha256sum traffic.csv >traffic.sha256
@@ -89,6 +101,10 @@ verify
 init_allocator reuse
 grep -Fx 'ninja: no work to do.' "$job/$SLURM_JOB_ID-reuse.log"
 verify
+if [[ $mode == native4 ]]; then
+    source "$suite/native4/run.sh"
+    exit 0
+fi
 if [[ $phase == build ]]; then
     stage compile
     nvcc -std=c++17 -O3 -arch=sm_90 -lineinfo -Xptxas=-v --cudart=shared -I"$prefix/include" \

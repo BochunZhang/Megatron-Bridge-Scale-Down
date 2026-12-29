@@ -13,8 +13,25 @@ core_branch=${5:?MCore branch}
 core_sha=${6:?MCore commit}
 core_url=${7:?MCore origin}
 gpus=${8:?expected 4 or 8}
-[[ $# == 8 && $gpus =~ ^(4|8)$ ]]
+[[ $# == 8 && $gpus =~ ^(4|8)$ || $# == 9 && $gpus == 4 && ${9:-} == --native4 ]]
 suite=examples/scale-down/04-motivation/07-ag-rs-sync
+sdk="$stack/src/nccl-2.32.3"
+pin_nccl=12df1a11afad322be5a204a2db890161cbf8131d
+ref_nccl=refs/tags/v2.32.3-1
+fetch_nccl="$ref_nccl:$ref_nccl"
+mode=sync
+cpu_limit=00:45:00
+gpu_limit=00:12:00
+if [[ ${9:-} == --native4 ]]; then
+    mode=native4
+    cpu_limit=01:30:00
+    gpu_limit=00:25:00
+    sdk="$stack/src/nccl-2.32.2"
+    pin_nccl=198400a5411c41a91f36a3be48553057bac7a97f
+    # Fetch the release commit directly to match the prebuilt SDK.
+    ref_nccl=FETCH_HEAD
+    fetch_nccl="$pin_nccl"
+fi
 test ! -e mcore && test ! -e nccl || exit 2
 test ! -e sources.txt
 test ! -e build.id
@@ -24,11 +41,11 @@ git -C mcore fetch -q --depth=1 origin "refs/heads/$core_branch:refs/remotes/ori
 git -C mcore -c advice.detachedHead=false checkout -q --detach "$core_sha"
 git init -q nccl
 git -C nccl remote add origin https://github.com/NVIDIA/nccl.git
-git -C nccl fetch -q --depth=1 origin refs/tags/v2.32.3-1:refs/tags/v2.32.3-1
-git -C nccl checkout -q --detach 12df1a11afad322be5a204a2db890161cbf8131d
+git -C nccl fetch -q --depth=1 origin "$fetch_nccl"
+git -C nccl checkout -q --detach "$pin_nccl"
 printf '%s %s %s\n' "$job/bridge" "refs/remotes/origin/$branch" "$sha" \
     "$job/mcore" "refs/remotes/origin/$core_branch" "$core_sha" \
-    "$job/nccl" refs/tags/v2.32.3-1 12df1a11afad322be5a204a2db890161cbf8131d >sources.txt
+    "$job/nccl" "$ref_nccl" "$pin_nccl" >sources.txt
 while read -r dir ref pin; do
     test "$(realpath "$dir")" = "$dir"
     test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
@@ -49,8 +66,7 @@ test "$(grep -Fxc "$build" allocator-paths.txt)" = 1
 test -r "$stack/env.sh"
 export SCALE_DOWN_ENV_NAME="${SCALE_DOWN_ENV_NAME:?shared Python environment name}"
 test -x "$stack/megatron-bridge/.venv/$SCALE_DOWN_ENV_NAME/bin/python"
-echo "$gpus $SCALE_DOWN_ENV_NAME" >experiment.txt
-sdk="$stack/src/nccl-2.32.3"
+echo "$gpus $SCALE_DOWN_ENV_NAME $mode" >experiment.txt
 test "$(git -C "$sdk" rev-parse HEAD)" = "$(git -C nccl rev-parse HEAD)"
 test -z "$(git -C "$sdk" status --porcelain)"
 prefix="$sdk/build-sm_90"
@@ -66,9 +82,9 @@ submit() {
     [[ $id =~ ^[0-9]+$ ]]
     echo "$id" | tee "$1.id"
 }
-cpu=$(submit build -J sync-build -p cpu -t 00:45:00)
-gpu=$(submit gpu -J sync-h800 -p normal --gpus-per-node="$gpus" -t 00:12:00 \
+cpu=$(submit build -J "$mode-build" -p cpu -t "$cpu_limit")
+gpu=$(submit gpu -J "$mode-h800" -p normal --gpus-per-node="$gpus" -t "$gpu_limit" \
       --dependency="afterok:$cpu" --kill-on-invalid-dep=yes)
-post=$(submit post -J sync-export -p cpu -t 00:25:00 --dependency="afterok:$gpu" --kill-on-invalid-dep=yes)
+post=$(submit post -J "$mode-export" -p cpu -t 00:25:00 --dependency="afterok:$gpu" --kill-on-invalid-dep=yes)
 echo "JOB=$job CPU=$cpu GPU=$gpu POST=$post"
 squeue -j "$cpu,$gpu,$post" -o "%.12i %.14P %.25j %.8T %.10M %.12l %R"
