@@ -1,0 +1,109 @@
+--- a/latency.cu
++++ b/latency.cu
+@@ -56 +56 @@
+-  uint64_t set[2],allSeen,clear[2];
++  uint64_t set[2],allSeen,clear[2],postWrite;
+@@ -115 +115,5 @@
+-__global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false,int workers=W) {
++enum class SetPath : unsigned { Stream, Release, Relaxed };
++enum class Bracket { None, Empty, Write };
++
++__global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false,int workers=W,
++                            unsigned* flag=nullptr,SetPath path=SetPath::Stream) {
+@@ -132 +136,14 @@
+-  if(stamp) c->set[0]=now();
++  if(stamp) {
++    // Only this aligned word is communicated. Defer trace stores until after publication.
++    const auto pre=now();
++    uint64_t post=0;
++    if(path==SetPath::Release) {
++      asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(flag), "r"(1u) : "memory");
++      post=now();
++    } else if(path==SetPath::Relaxed) {
++      asm volatile("st.relaxed.sys.global.u32 [%0],%1;" :: "l"(flag), "r"(1u) : "memory");
++      post=now();
++    }
++    c->set[0]=pre;
++    if(path!=SetPath::Stream) c->postWrite=post;
++  }
+@@ -350 +367,19 @@
+-void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request=nullptr,int sweepWorkers=0) {
++// Only the separate diagnostic run records events on the control stream.
++// In the empty control the real write follows both events so the AG still pauses.
++void requestPause(Rank& r,Control* request,int workers,SetPath path,Bracket bracket) {
++  CHECK(request && r.flag && !(uintptr_t(r.flag)%4));
++  CHECK(bracket==Bracket::None || path==SetPath::Stream);
++  waitWorkers<<<1,workers?32:1,0,r.control>>>(request,1,true,workers?workers:W,r.flag,path);
++  CUDA(cudaGetLastError());
++  if(bracket!=Bracket::None) CUDA(cudaEventRecord(r.begin,r.control));
++  if(bracket==Bracket::Empty) CUDA(cudaEventRecord(r.end,r.control));
++  if(path==SetPath::Stream) writeFlag(r,1);
++  if(bracket==Bracket::Write) CUDA(cudaEventRecord(r.end,r.control));
++  foreground<<<1,1,0,r.control>>>(request);
++  CUDA(cudaGetLastError());
++  writeFlag(r,0);
++  CUDA(cudaStreamSynchronize(r.control));
++}
++
++void replay(Team& team, bool rs, bool trigger, bool timed=false,Control* request=nullptr,int sweepWorkers=0,
++            SetPath path=SetPath::Stream,Bracket bracket=Bracket::None) {
+@@ -361,7 +396,2 @@
+-    waitWorkers<<<1,sweepWorkers?32:1,0,r.control>>>(request,1,true,sweepWorkers?sweepWorkers:W);
+-    CUDA(cudaGetLastError());
+-    writeFlag(r,1);
+-    foreground<<<1,1,0,r.control>>>(request);
+-    CUDA(cudaGetLastError());
+-    writeFlag(r,0);
+-    CUDA(cudaStreamSynchronize(r.control));
++    CHECK(!timed && !trigger);
++    requestPause(r,request,sweepWorkers,path,bracket);
+@@ -379 +409,2 @@
+-           Policy policy,unsigned jitter,unsigned seed,bool trigger,bool timed=false,const SweepCase* sweep=nullptr) {
++           Policy policy,unsigned jitter,unsigned seed,bool trigger,bool timed=false,const SweepCase* sweep=nullptr,
++           SetPath path=SetPath::Stream,Bracket bracket=Bracket::None) {
+@@ -432 +463 @@
+-  replay(team,rs,trigger,timed,publish?device:nullptr,sweep?workers:0);
++  replay(team,rs,trigger,timed,publish?device:nullptr,sweep?workers:0,path,bracket);
+@@ -437,0 +469,2 @@
++    if(path==SetPath::Stream) CHECK(!c.postWrite);
++    else CHECK(c.postWrite>=c.set[0] && c.postWrite<=c.set[1]);
+@@ -442 +475 @@
+-    CHECK(!c.error && !c.set[0] && !c.allSeen && !c.clear[0]);
++    CHECK(!c.error && !c.set[0] && !c.postWrite && !c.allSeen && !c.clear[0]);
+@@ -496,0 +530,3 @@
++      if(publish && !i) CHECK(c.set[0]<=pub.worker[0].first && pub.worker[0].first<=pub.orStart &&
++                              pub.orStart<=pub.orEnd && pub.orEnd<c.clear[0] &&
++                              c.clear[0]<=pub.andStart && pub.andStart<=pub.andEnd);
+@@ -510 +546,3 @@
+-        if(repeat>=0 && sweep->t50) std::fprintf(out,"%lu,%lu,",result.publishBegin[w%sweep->ctas],result.publishEnd[w%sweep->ctas]);
++        CHECK(x.parked && x.nextTile && x.lastIssue<=x.parked && x.parked<x.resumed && x.resumed<=x.nextIssue);
++        if(repeat>=0 && sweep->t50) std::fprintf(out,"%u,%lu,%lu,%lu,%lu,",unsigned(path),c.postWrite,
++          pub.worker[0].first,result.publishBegin[w%sweep->ctas],result.publishEnd[w%sweep->ctas]);
+@@ -520,0 +559 @@
++        if(repeat>=0) std::fprintf(out,"%u,",unsigned(path));
+@@ -704 +743 @@
+-#include "unroll.cuh"
++#include "experiment.cuh"
+@@ -707,0 +747 @@
++  CHECK(red);
+@@ -740 +780 @@
+-    std::fputs("mode,ctas,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
++    std::fputs("path,mode,ctas,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
+@@ -743 +783 @@
+-    if(t50) std::fputs("shared_begin,shared_end,",traces[0]);
++    if(t50) std::fputs("path,post_write,observed,shared_begin,shared_end,",traces[0]);
+@@ -766 +806 @@
+-  if(red) unrollSweep(team,control,clock,out,traces[0],ctas,root,std::stoi(argv[4]));
++  if(red) fenceSweep(team,control,clock,out,traces[0],ctas,root,std::stoi(argv[4]));
+--- a/src/device/symmetric/search_control.cuh
++++ b/src/device/symmetric/search_control.cuh
+@@ -41,0 +42 @@
++      const auto observed = timestamp();  // CTA 0 transition only, no per-poll timer.
+@@ -60 +61,6 @@
+-      if (local) { probe->orStart = t; probe->orEnd = done; }
++      if (local) {
++        probe->orStart = t;
++        probe->orEnd = done;
++        // Warp mode stores worker checkpoints in BitmapSweep, leaving this slot unused.
++        if (probe->sweep) probe->worker[0].first = observed;
++      }
