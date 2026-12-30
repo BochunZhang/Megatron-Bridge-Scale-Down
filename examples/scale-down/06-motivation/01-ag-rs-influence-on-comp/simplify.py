@@ -67,12 +67,16 @@ def _stamp(path: Path) -> tuple[int, int, int]:
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _check(batches: dict[int, Path], variants: list[str]) -> dict[Path, tuple[int, int, int]]:
+def _check(batches: dict[int, Path], variants: list[str] | None) -> dict[Path, tuple[int, int, int]]:
     files = {}
     errors = []
     for world, batch in batches.items():
         controls = None
-        for variant in variants:
+        legacy = False
+        for variant in variants or SHAPES:
+            if legacy and variant == "gemm_sensitive_recv_only" and not (batch / variant).exists():
+                _LOG.info("%s predates the sixth variant, checking its five original operators", batch.name)
+                continue
             node = batch / variant / "node0"
             report = node / f"{variant}-dp{world}.nsys-rep"
             try:
@@ -88,6 +92,8 @@ def _check(batches: dict[int, Path], variants: list[str]) -> dict[Path, tuple[in
                 for path in ranks:
                     files[path] = _stamp(path)
                 cfg = _metadata(node)[0]
+                if not variants and variant == "gemm":
+                    legacy = "compute_sync" not in json.loads((node / "rank0.json").read_text())
                 if (cfg["world"], cfg["variant"]) != (world, variant):
                     raise ValueError("GPU count or variant disagrees with the directory")
                 control = sweep_controls(cfg)
@@ -111,8 +117,7 @@ def _check(batches: dict[int, Path], variants: list[str]) -> dict[Path, tuple[in
 def _collect(args: argparse.Namespace) -> None:
     root = args.results_root.expanduser().resolve(strict=True)
     batches = _select(root, args)
-    variants = args.variant or list(SHAPES)
-    files = _check(batches, variants)
+    files = _check(batches, args.variant)
     reports = [p for p in files if p.suffix == ".nsys-rep"]
     _LOG.info("Checked %d reports, %.1f MiB of source files", len(reports), sum(v[1] for v in files.values()) / 2**20)
     if args.check_only:
@@ -127,7 +132,8 @@ def _collect(args: argparse.Namespace) -> None:
     manifest = dict(
         mode=mode,
         batches=[b.name for b in batches.values()],
-        variants=variants,
+        variants=sorted({p.parent.parent.name for p in reports}),
+        min_gbps=args.min_gbps if args.summary_only else None,
         source_reports=[p.relative_to(root).as_posix() for p in reports],
     )
     with TemporaryDirectory(dir=output.parent, prefix=".ag-rs-") as temp:
@@ -136,9 +142,9 @@ def _collect(args: argparse.Namespace) -> None:
         if args.summary_only:
             render = find_spec("matplotlib") is not None
             if not render:
-                _LOG.info("Matplotlib unavailable. Including both CSVs without figures.")
+                _LOG.info("Matplotlib unavailable. Including CSVs without figures.")
             try:
-                analyse_reports(reports, out=analysis, nsys_bin=args.nsys_bin, render=render)
+                analyse_reports(reports, out=analysis, nsys_bin=args.nsys_bin, render=render, min_gbps=args.min_gbps)
             except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError, ImportError) as exc:
                 raise ValueError(f"Analysis failed, omit --summary-only to collect raw traces. {exc}") from exc
         with ZipFile(staging, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
@@ -165,15 +171,20 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--gpu", type=int, nargs="+", choices=MODEL, help="Require the listed GPU counts")
     source.add_argument("--run", nargs="+", help="Explicit dpN-<RUN_TIME> directory names under the root")
-    parser.add_argument("--variant", nargs="+", choices=SHAPES, help="Default: all five operators")
+    parser.add_argument(
+        "--variant", nargs="+", choices=SHAPES, help="Default: all six operators, five for legacy runs"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", "--dry-run", action="store_true", help="Inspect inputs without writing a ZIP")
     mode.add_argument(
         "--summary-only", action="store_true", help="Run nsys export and package analysis without traces"
     )
     parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
+    parser.add_argument("--min-gbps", type=float, default=0, help="Minimum directional rate for --summary-only")
     parser.add_argument("-o", "--output", type=Path, help="New ZIP file, defaults to the results root")
     args = parser.parse_args()
+    if args.min_gbps and not args.summary_only:
+        parser.error("--min-gbps requires --summary-only")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         _collect(args)

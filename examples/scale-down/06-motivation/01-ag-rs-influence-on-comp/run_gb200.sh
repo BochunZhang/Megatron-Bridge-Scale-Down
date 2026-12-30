@@ -27,7 +27,7 @@ while (( $# )); do
         --variant) variant=$2; shift 2 ;;
         --results-root) results=$2; shift 2 ;;
         --metric) freq=$2; shift 2 ;;
-        --no-model) options+=("$1"); shift ;;
+        --no-model|--one-by-one) options+=("$1"); shift ;;
         --cta|--ag-cta|--rs-cta|--warps|--size-mib|--groups|--warmup|--kernels|--gemm-margin|--op|--replay-timeout)
             options+=("$1" "$2"); shift 2 ;;
         *) die "Unknown option $1" ;;
@@ -43,7 +43,9 @@ if (( nodes > 1 )) && ! $dry; then
 fi
 export MASTER_ADDR=${MASTER_ADDR:-localhost} MASTER_PORT=${MASTER_PORT:-29500}
 variants=("$variant")
-if [[ $variant == all ]]; then variants=(gemm gemm_sensitive rmsnorm gemm_sensitive_margin gemm_recv_only); fi
+if [[ $variant == all ]]; then
+    variants=(gemm gemm_sensitive rmsnorm gemm_sensitive_margin gemm_recv_only gemm_sensitive_recv_only)
+fi
 args=(--gpu "$gpu" --metric "$freq" ${options[@]+"${options[@]}"})
 for v in "${variants[@]}"; do
     uv run --no-sync python "$dir/sweep.py" --variant "$v" "${args[@]}" 2>&1

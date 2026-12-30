@@ -11,6 +11,8 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
@@ -44,13 +46,15 @@ def _launch(gpus, *args):
 def test_matrix(world, ag, rs):
     result = _launch(world)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.count("AG CTA x warps/CTA = total (* model)  " + f"{ag}x16={ag * 16}*") == 5
-    assert result.stdout.count("RS CTA x warps/CTA = total (* model)  " + f"{rs}x16={rs * 16}*") == 5
-    assert result.stdout.count("1x32=32 1x30=30") == 10
-    assert result.stdout.count("1x2=2\n") == 10
-    assert result.stdout.count("--nproc_per_node=4") == 5
-    assert result.stdout.count("rank0 passive=True") == 1
-    assert result.stdout.count("--cuda-graph-trace=node") == 5
+    for op, count in (("AG", ag), ("RS", rs)):
+        sweep = " ".join(f"{count}x{w}={count * w}{'*' if w == 16 else ''}" for w in range(16, 0, -1))
+        assert result.stdout.count(f"{op} CTA x warps/CTA = total (* model)  {sweep}\n") == 6
+    assert result.stdout.count("solo + 32 graphs") == 6
+    assert result.stdout.count("--nproc_per_node=4") == 6
+    assert result.stdout.count("rank0 passive=True") == 2
+    assert result.stdout.count("compute_sync=back_to_back") == 6
+    assert result.stdout.count("--cuda-graph-trace=node") == 6
+    assert "gemm_sensitive_recv_only (4096, 6144, 5120)" in result.stdout
     assert f"GEMM margin={rs}  RMSNorm margin={rs}" in result.stdout
 
 
@@ -63,6 +67,34 @@ def test_exact_total_warps_and_odd_ctas():
     assert result.returncode == 0
     assert "3x31=93 3x1=3 7x31=217 7x1=7" in result.stdout
     assert "64x31=1984 64x1=64" in result.stdout
+
+
+def test_one_by_one_and_small_message_controls():
+    result = _launch(8, "--variant", "gemm_sensitive_recv_only", "--one-by-one", "--size-mib", "1")
+    assert result.returncode == 0, result.stderr
+    assert "rank0 passive=True  compute_sync=external_event" in result.stdout
+    assert "RS CTA x warps/CTA = total (* model)  2x16=32*" in result.stdout
+    assert "--one-by-one" in result.stdout
+    result = _launch(4, "--variant", "gemm", "--cta", "1", "--warps", "32,2", "--no-model")
+    assert result.returncode == 0 and result.stdout.count("1x32=32 1x2=2") == 2
+
+
+def test_compute_dependencies(modules, monkeypatch):
+    _, bench, _ = modules
+    stream = Mock()
+    events = Mock(side_effect=lambda **kwargs: Mock())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(Event=events)))
+    calls = [Mock() for _ in range(3)]
+    assert bench._compute_steps(calls, stream, one_by_one=False) == calls
+    events.assert_not_called()
+    steps = bench._compute_steps(calls, stream, one_by_one=True)
+    assert steps[::3] == calls
+    for step in steps:
+        step()
+    assert events.call_count == stream.wait_event.call_count == 2
+    assert all(c.kwargs == {"external": True} for c in events.call_args_list)
+    for call in stream.wait_event.call_args_list:
+        call.args[0].record.assert_called_once_with(stream)
 
 
 @pytest.mark.parametrize(
@@ -135,9 +167,9 @@ def _fixture(db, cfg):
         db.execute(peer, (i, i, 1, base + 10000, base + 10000 + duration, 2, 2176, 256))
         if op == "solo":
             continue
-        db.execute(peer, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, 1, 64))
+        db.execute(peer, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, key // 100, (key % 100) * 32))
         if not cfg["recv_only"]:
-            db.execute(insert, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, 1, 64))
+            db.execute(insert, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, key // 100, (key % 100) * 32))
         for t in range(base, base + 90001, 10000):
             for j in range(len(names)):
                 value = {5: 4500000 if op == "ag" else 0, 8: 3300000 if op == "rs" else 0}.get(j, 0)
@@ -178,7 +210,7 @@ def _rank_metadata(sweep, monkeypatch, tmp_path, variant, world=4):
         launches=[],
     )
     for op, key in cfg["cases"]:
-        ids = [9] if op != "solo" else []
+        ids = list(range(key // 100))
         cfg["launches"].append(
             dict(op=op, key=key, repeat=0, sm_ids=[] if passive else ids, rank1_notifications=ids if passive else [])
         )
@@ -188,15 +220,14 @@ def _rank_metadata(sweep, monkeypatch, tmp_path, variant, world=4):
         rank=1,
         uuid="peer",
         launches=[
-            dict(event, sm_ids=[9] if event["op"] != "solo" else [], rank1_notifications=[])
-            for event in cfg["launches"]
+            dict(event, sm_ids=list(range(event["key"] // 100)), rank1_notifications=[]) for event in cfg["launches"]
         ],
     )
     (tmp_path / "rank1.json").write_text(json.dumps(peer))
     return cfg, peer
 
 
-@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only"])
+@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only", "gemm_sensitive_recv_only"])
 def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
     sweep, _, plot = modules
     cfg, peer = _rank_metadata(sweep, monkeypatch, tmp_path, variant)
@@ -212,7 +243,7 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
     assert float(summary["rs"]["slowdown_pct"]) == 50
     assert float(summary["ag"]["gbps"]) == 450
     assert float(summary["rs"]["gbps"]) == 330
-    assert int(summary["ag"]["sm_max"]) == int(not passive)
+    assert int(summary["ag"]["sm_max"]) == (0 if passive else 4)
     assert (tmp_path / "warps-bandwidth.svg").stat().st_size > 1000
     assert (tmp_path / "bandwidth-slowdown.png").stat().st_size > 1000
     with closing(sqlite3.connect(path)) as db:
@@ -221,7 +252,7 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
         if passive:
             rows = plot._rows(db, configs)
             assert next(r for r in rows if r["op"] == "ag")["coverage_rank"] == 1
-            peer["launches"][1]["sm_ids"] = [17]
+            peer["launches"][1]["sm_ids"][0] = 17
             (tmp_path / "rank1.json").write_text(json.dumps(peer))
             with pytest.raises(ValueError, match="notifications"):
                 plot._metadata(tmp_path)
@@ -261,16 +292,16 @@ def test_download_latest_raw_and_detect_incomplete(modules, monkeypatch, tmp_pat
             (node.parent / "node1/rank2.json").write_text("{}")
     result = _collect(tmp_path, "--gpu", "4", "8", "--check-only")
     assert result.returncode == 0, result.stderr
-    assert "Checked 10 reports" in result.stderr
+    assert "Checked 12 reports" in result.stderr
     assert not list(tmp_path.glob("*.zip"))
     result = _collect(tmp_path)
     assert result.returncode == 0, result.stderr
     (output,) = tmp_path.glob("ag-rs-dp4-dp8-raw-*.zip")
     with ZipFile(output) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert len(manifest["source_reports"]) == 10
+        assert len(manifest["source_reports"]) == 12
         assert all(archive.read(p) == b"test trace" for p in manifest["source_reports"])
-        assert len(archive.namelist()) == 51
+        assert len(archive.namelist()) == 61
         assert all(
             "010000" not in name and "/node1/" not in name and "nccl-" not in name for name in archive.namelist()
         )
@@ -306,9 +337,87 @@ def test_summary_only_export_and_failure(modules, monkeypatch, tmp_path):
     with ZipFile(output) as archive:
         assert not any(name.endswith((".nsys-rep", ".sqlite")) for name in archive.namelist())
         assert "analysis/kernels.csv" in archive.namelist()
+        assert "analysis/replays.csv" in archive.namelist()
         rows = list(csv.DictReader(archive.read("analysis/summary.csv").decode().splitlines()))
         assert {r["op"]: float(r["gbps"]) for r in rows} == {"solo": 0, "ag": 450, "rs": 330}
     cli.write_text("#!/bin/sh\nexit 1\n")
     failed = tmp_path / "failed.zip"
     assert _collect(tmp_path, *args, "-o", failed).returncode != 0
     assert report.is_file() and not failed.exists()
+
+
+def test_tail_overlap_and_traffic_windows(modules, monkeypatch, tmp_path):
+    sweep, _, plot = modules
+    cfg, _ = _rank_metadata(sweep, monkeypatch, tmp_path, "gemm_sensitive_recv_only")
+    configs = plot._metadata(tmp_path)
+    for conf in configs.values():
+        conf["kernels"] = 3
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        _fixture(db, cfg)
+        # Each graph starts at correlationId * 200 us. Solo starts 10 us
+        # apart, AG and RS start 20 us apart. The last kernel drains for 40 us.
+        db.execute("DELETE FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE demangledName=2")
+        for i in range(1, 4):
+            base = i * 200000 + 10000
+            step = 10000 if i == 1 else 20000
+            for pid, device in [(16777216, 2), (33554432, 3)]:
+                for index in range(3):
+                    start = base + index * step
+                    db.execute(
+                        "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,?,?,?,?,4,?,?,2,2176,1,1,256,1,1,1,1,1,76,0)",
+                        (pid, i, device, i, 3 + index, start, start + (40000 if index == 2 else step + 10000)),
+                    )
+        db.execute("UPDATE GPU_METRICS SET value=1500000 WHERE metricId=5 AND timestamp>=430000 AND timestamp<450000")
+        rows = plot._rows(db, configs)
+        ag = [r for r in rows if r["op"] == "ag"]
+        assert [r["compute_us"] for r in ag] == [30, 30, 40]
+        assert [r["timing_us"] for r in ag] == [20, 20, None]
+        assert [r["timing_gbps"] for r in ag] == [450, 150, None]
+        assert [r["timing_samples"] for r in ag] == [2, 2, 0]
+        assert [r["reason"] for r in ag] == ["kept"] * 3
+        assert ag[-1]["timing_reason"] == "last_kernel"
+        replays, summary = plot._summarize(rows)
+        replay = next(r for r in replays if r["op"] == "ag")
+        assert (replay["span_us"], replay["overlap_us"], replay["gap_us"]) == (80, 20, 0)
+        point = next(r for r in summary if r["op"] == "ag")
+        assert (point["timing_kept"], point["kept"]) == (2, 3)
+        assert (point["compute_us"], point["kernel_median_us"], point["kernel_max_us"]) == (20, 30, 40)
+        assert point["span_per_kernel_us"] == pytest.approx(80 / 3)
+        assert point["slowdown_pct"] == 100
+        assert point["span_slowdown_pct"] == pytest.approx(100 / 3)
+        # A low-traffic sample in the long tail still fails the raw coverage gate.
+        gated = plot._rows(db, configs, min_gbps=150)
+        assert [r["timing_reason"] for r in gated if r["op"] == "ag"] == ["inactive", "inactive", "last_kernel"]
+        db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=start+55000 WHERE demangledName=3")
+        partial = plot._rows(db, configs)
+        assert [r["reason"] for r in partial if r["op"] == "ag"] == ["kept", "uncovered", "uncovered"]
+        _, summary = plot._summarize(partial)
+        assert next(r for r in summary if r["op"] == "ag")["span_slowdown_pct"] is None
+        for conf in configs.values():
+            conf["compute_sync"] = "external_event"
+        with pytest.raises(ValueError, match="one-by-one"):
+            plot._rows(db, configs)
+
+
+def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_path):
+    sweep, _, plot = modules
+    batch = tmp_path / "dp4-20261230-223300"
+    for variant in sweep.SHAPES:
+        if variant == "gemm_sensitive_recv_only":
+            continue
+        node = batch / variant / "node0"
+        _rank_metadata(sweep, monkeypatch, node, variant)
+        (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode != 0 and "gemm_sensitive_recv_only" in result.stderr
+    current = plot._metadata(node)[0]
+    for path in batch.glob("*/node0/rank*.json"):
+        cfg = json.loads(path.read_text())
+        del cfg["compute_sync"]
+        path.write_text(json.dumps(cfg))
+    legacy = plot._metadata(node)[0]
+    assert legacy["compute_sync"] == "external_event"
+    assert plot.sweep_controls(current) != plot.sweep_controls(legacy)
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode == 0 and "Checked 5 reports" in result.stderr

@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -17,10 +18,10 @@ from collections import defaultdict
 from contextlib import closing
 from itertools import pairwise
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 
-from sweep import MODEL, OLD, ROOT, SHAPES, Point
+from sweep import MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
 
 
 # Share the exact NVTX correlation, UUID mapping convention and interval
@@ -35,6 +36,7 @@ _STYLES = {
     "rmsnorm": ("Q RMSNorm", "#008472", "^"),
     "gemm_sensitive_margin": ("SM-sensitive + margin", "#8051a6", "D"),
     "gemm_recv_only": ("GEMM, passive rank 0", "#876422", "v"),
+    "gemm_sensitive_recv_only": ("SM-sensitive, passive rank 0", "#b33870", "P"),
 }
 
 
@@ -58,6 +60,9 @@ def _metadata(directory: Path) -> dict:
     if any({k: v for k, v in cfg.items() if k not in local} != common for cfg in configs):
         raise ValueError("Different configurations on the traced ranks")
     cfg = cfgs[0]
+    # Reports predating --one-by-one always used external event edges.
+    for conf in configs:
+        conf.setdefault("compute_sync", "external_event")
     points = [Point(**p) for p in cfg["points"]]
     reserve = max(p.ctas for p in points)
     if (
@@ -70,7 +75,10 @@ def _metadata(directory: Path) -> dict:
         or cfg["sm_mhz_before"] != 1800
         or cfg["sm_mhz_after"] != 1800
         or tuple(cfg["shape"]) != SHAPES[cfg["variant"]]
-        or cfg["recv_only"] != (cfg["variant"] == "gemm_recv_only")
+        or cfg["recv_only"] != (cfg["variant"] in PASSIVE_VARIANTS)
+        or cfg["compute_sync"] not in ("back_to_back", "external_event")
+        or cfg["kernels"] < 1
+        or cfg["groups"] < 1
         or bool(cfg["gemm_margin"]) != (cfg["variant"] == "gemm_sensitive_margin")
         or cfg["gemm_sm_target"] != (152 - cfg["gemm_margin"] if cfg["gemm_margin"] else None)
         or cfg["rmsnorm_fwd_margin"] != reserve
@@ -83,7 +91,7 @@ def _metadata(directory: Path) -> dict:
     for p in points[1:]:
         if p.op not in ("ag", "rs") or not (1 <= p.ctas <= 64 and 1 <= p.warps <= 32):
             raise ValueError(f"Invalid point {p}")
-        if p.model and (p.ctas, p.warps) != (MODEL[cfg["world"]][int(p.op == "rs")], 16):
+        if p.model and (p.ctas, p.warps) != (model_ctas(cfg["world"], cfg["full_bytes"])[int(p.op == "rs")], 16):
             raise ValueError(f"Incorrect model anchor {p}")
     expected = [(p.op, p.key, i) for p in points for i in range(cfg["groups"])]
     for rank, conf in cfgs.items():
@@ -118,16 +126,18 @@ def _split(nodes: list, *, point: Point, passive: bool, cfg: dict) -> tuple[list
         or len({n["graphId"] for n in nodes}) != 1
         or len({n["graphNodeId"] for n in ops}) != len(ops)
         or any(n["end"] <= n["start"] for n in nodes)
-        or any(a["end"] > b["start"] for a, b in pairwise(ops))
+        or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
         or any(("rmsnorm_fwd" in n["name"].lower()) != (cfg["variant"] == "rmsnorm") for n in ops)
     ):
-        raise ValueError(f"Unexpected or overlapping compute kernels for {point}")
+        raise ValueError(f"Unexpected or unordered compute kernels for {point}")
+    if cfg["compute_sync"] == "external_event" and any(a["end"] > b["start"] for a, b in pairwise(ops)):
+        raise ValueError(f"Overlapping compute kernels in --one-by-one replay for {point}")
     if bg and bg["start"] > ops[0]["start"]:
         raise ValueError(f"Compute started before the communication kernel for {point}")
     return ops, bg
 
 
-def _traffic(samples: list, *, op: str, passive: bool) -> tuple[float | None, str]:
+def _traffic(samples: list, *, op: str, passive: bool, min_gbps: float) -> tuple[float | None, str]:
     if op == "solo":
         return 0.0, "kept"
     if not samples:
@@ -144,10 +154,10 @@ def _traffic(samples: list, *, op: str, passive: bool) -> tuple[float | None, st
         if passive and initiated / dt > 10:
             raise ValueError(f"Unexpected rank 0 {op} payload in passive mode")
         rates.append(main / dt)
-    return median(rates), "kept" if min(rates) > 0 else "inactive"
+    return median(rates), "kept" if min(rates) > min_gbps else "inactive"
 
 
-def _rows(db: sqlite3.Connection, cfgs: dict) -> list[dict]:
+def _rows(db: sqlite3.Connection, cfgs: dict, *, min_gbps: float = 0.0) -> list[dict]:
     cfg = cfgs[0]
     points = {(p.op, p.key): p for p in (Point(**data) for data in cfg["points"])}
     devices = {
@@ -177,23 +187,46 @@ def _rows(db: sqlite3.Connection, cfgs: dict) -> list[dict]:
     rows = []
     for key, (point, ops, bg) in runs.items():
         _, op, identifier, repeat = key
-        by_kernel = defaultdict(list)
+        # _metrics also returns boundary and multi-hit samples with index=None.
+        # Reassign by time so a long overlapping tail cannot delete its successor's samples.
+        samples_in_run = []
         if op != "solo":
-            for sample in _metrics(samples[key], ops, 1e9 / cfg["metric_hz"]):
-                by_kernel[sample["index"]].append(sample)
+            samples_in_run = _metrics(samples[key], ops, 1e9 / cfg["metric_hz"])
         event = launches[op, identifier, repeat]
         # Only compare timestamps in the same node 0 report. Rank 1's
         # collective brackets the passive run when this GPU is traced.
         reference = bg or peer.get((op, identifier, repeat))
+        cadence = cfg["compute_sync"] == "back_to_back" and len(ops) > 1
         for index, kernel in enumerate(ops, 1):
-            intervals = by_kernel[index]
-            gbps, reason = _traffic(intervals, op=op, passive=cfg["recv_only"])
-            if reference and not (reference["start"] <= kernel["start"] and kernel["end"] <= reference["end"]):
+            start, end = kernel["start"], kernel["end"]
+            following = ops[index]["start"] if index < len(ops) else None
+            intervals = [s for s in samples_in_run if start <= s["start_ns"] and s["end_ns"] <= end]
+            gbps, reason = _traffic(intervals, op=op, passive=cfg["recv_only"], min_gbps=min_gbps)
+            if reference and not (reference["start"] <= start and end <= reference["end"]):
                 reason = "uncovered"
+
+            # Keep the full-kernel checks above, even when the tail is hidden
+            # by the next launch. Count each counter interval at most once
+            # in the plotted statistic, and never attribute an idle gap.
+            timing_end = following if cadence else end
+            timing_reason, timing_gbps, timing_samples = reason, gbps, len(intervals)
+            if timing_end is None:
+                timing_reason, timing_gbps, timing_samples = "last_kernel", None, 0
+            elif cadence:
+                window = [s for s in intervals if s["end_ns"] <= timing_end]
+                timing_samples = len(window)
+                timing_gbps, window_reason = _traffic(window, op=op, passive=cfg["recv_only"], min_gbps=min_gbps)
+                if reference and timing_end > reference["end"]:
+                    timing_reason = "uncovered"
+                elif reason == "kept":
+                    timing_reason = window_reason
             rows.append(
                 dict(
                     world=cfg["world"],
                     variant=cfg["variant"],
+                    compute_sync=cfg["compute_sync"],
+                    timing="start_interval" if cadence else "kernel_duration",
+                    min_gbps=min_gbps,
                     op=op,
                     ctas=point.ctas,
                     warps=point.warps,
@@ -218,21 +251,28 @@ def _rows(db: sqlite3.Connection, cfgs: dict) -> list[dict]:
                     samples=len(intervals),
                     reason=reason,
                     gbps=gbps,
-                    compute_us=(kernel["end"] - kernel["start"]) / 1000,
+                    compute_us=(end - start) / 1000,
+                    next_start_us=(following - start) / 1000 if following is not None else None,
+                    overlap_next_us=max(0, end - following) / 1000 if following is not None else None,
+                    gap_next_us=max(0, following - end) / 1000 if following is not None else None,
+                    timing_us=(timing_end - start) / 1000 if timing_end is not None else None,
+                    timing_samples=timing_samples,
+                    timing_gbps=timing_gbps,
+                    timing_reason=timing_reason,
                 )
             )
     return rows
 
 
-def _summarize(rows: list[dict]) -> list[dict]:
-    solo = median(r["compute_us"] for r in rows if r["op"] == "solo")
+def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    # A partially covered replay must not change which solo positions we
+    # compare against. Keep the last kernel as a duration and drain diagnostic.
+    solo = {(r["repeat"], r["index"]): r for r in rows if r["op"] == "solo"}
     cases = defaultdict(list)
     for r in rows:
         cases[r["op"], r["ctas"], r["warps"]].append(r)
-    result = []
+    replays, summary = [], []
     for group in cases.values():
-        kept = [r for r in group if r["reason"] == "kept"]
-        latency = median(r["compute_us"] for r in kept) if kept else None
         base = {
             k: group[0][k]
             for k in (
@@ -247,22 +287,75 @@ def _summarize(rows: list[dict]) -> list[dict]:
                 "gemm_margin",
                 "rmsnorm_margin",
                 "full_bytes",
+                "compute_sync",
+                "timing",
+                "min_gbps",
             )
         }
-        result.append(
+        by_repeat = defaultdict(list)
+        for r in group:
+            by_repeat[r["repeat"]].append(r)
+        runs = []
+        for repeat, items in sorted(by_repeat.items()):
+            items.sort(key=lambda r: r["index"])
+            valid = [r for r in items if r["timing_reason"] == "kept"]
+            baseline = [solo[repeat, r["index"]]["timing_us"] for r in valid]
+            span = (items[-1]["end_ns"] - items[0]["start_ns"]) / 1000
+            solo_span = (solo[repeat, len(items)]["end_ns"] - solo[repeat, 1]["start_ns"]) / 1000
+            runs.append(
+                dict(
+                    **base,
+                    repeat=repeat,
+                    kept=sum(r["reason"] == "kept" for r in items),
+                    total=len(items),
+                    timing_kept=len(valid),
+                    timing_total=sum(r["timing_us"] is not None for r in items),
+                    solo_us=median(baseline) if valid else None,
+                    compute_us=median(r["timing_us"] for r in valid) if valid else None,
+                    gbps=median(r["timing_gbps"] for r in valid) if valid else None,
+                    span_us=span,
+                    span_per_kernel_us=span / len(items),
+                    solo_span_us=solo_span,
+                    last_kernel_us=items[-1]["compute_us"],
+                    overlap_us=sum(r["overlap_next_us"] or 0 for r in items),
+                    gap_us=sum(r["gap_next_us"] or 0 for r in items),
+                )
+            )
+        replays.extend(runs)
+        # Weight replays equally. Keep raw duration percentiles and the
+        # end-to-end cost of fully covered groups alongside the main curve.
+        matched = [r for r in runs if r["timing_kept"]]
+        full = [r for r in runs if r["kept"] == r["total"] and r["timing_kept"] == r["timing_total"]]
+        raw = [r["compute_us"] for r in group if r["reason"] == "kept"]
+        solo_us = median(r["solo_us"] for r in matched) if matched else None
+        latency = median(r["compute_us"] for r in matched) if matched else None
+        summary.append(
             dict(
                 **base,
                 sm_min=min(r["sm_count"] for r in group),
                 sm_max=max(r["sm_count"] for r in group),
-                kept=len(kept),
+                kept=len(raw),
                 total=len(group),
-                solo_us=solo,
+                timing_kept=sum(r["timing_kept"] for r in runs),
+                timing_total=sum(r["timing_total"] for r in runs),
+                valid_replays=len(matched),
+                full_replays=len(full),
+                replays=len(runs),
+                solo_us=solo_us,
                 compute_us=latency,
-                gbps=median(r["gbps"] for r in kept) if kept else None,
-                slowdown_pct=100 * (latency / solo - 1) if latency else None,
+                gbps=median(r["gbps"] for r in matched) if matched else None,
+                slowdown_pct=100 * (latency / solo_us - 1) if matched else None,
+                kernel_median_us=median(raw) if raw else None,
+                kernel_p95_us=quantiles(raw, n=100, method="inclusive")[94] if len(raw) > 1 else None,
+                kernel_max_us=max(raw) if raw else None,
+                span_per_kernel_us=median(r["span_per_kernel_us"] for r in full) if full else None,
+                span_slowdown_pct=100
+                * (median(r["span_us"] for r in full) / median(r["solo_span_us"] for r in full) - 1)
+                if full
+                else None,
             )
         )
-    return result
+    return replays, summary
 
 
 def _write(path: Path, rows: list[dict]) -> None:
@@ -282,15 +375,16 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
 
     worlds = sorted({r["world"] for r in rows})
     ops = [op for op in ("ag", "rs") if any(r["op"] == op for r in rows)]
+    metric = "Start-to-start interval" if rows[0]["timing"] == "start_interval" else "Kernel duration"
+    mode = "one-by-one" if rows[0]["compute_sync"] == "external_event" else "back-to-back"
     fig, axes = plt.subplots(len(worlds), len(ops), figsize=(6.4 * len(ops), 3.15 * len(worlds) + 1.6), squeeze=False)
-    title = "NVLink bandwidth by communication warp count" if by_warp else "Compute slowdown during AG and RS"
+    title = "NVLink bandwidth by communication warp count" if by_warp else f"{metric} vs. solo"
     fig.suptitle(title, weight="bold", fontsize=15, y=0.985)
     labels = {}
     for i, world in enumerate(worlds):
         for j, op in enumerate(ops):
             ax = axes[i, j]
             direction = "AG · RX requests" if op == "ag" else "RS · TX responses"
-            model_ctas = MODEL[world][int(op == "rs")]
             ax.set_title(f"{world} GPUs   /   {direction}", loc="left", fontsize=11)
             ax.axhline(0, color="#8194a3", lw=0.8)
             ax.set_axisbelow(True)
@@ -298,9 +392,10 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
             ax.spines[["right", "top"]].set_visible(False)
             ax.set_xlabel("Active ranks · warps per GPU" if by_warp else "Rank 0 NVLink (GB/s)")
             ax.set_ylabel("Rank 0 NVLink (GB/s)" if by_warp else "Vs. solo (%)")
-            subset = [r for r in rows if r["world"] == world and r["op"] == op and r["kept"]]
-            if any(r["model"] for r in subset):
-                ax.set_title(f"Model  {model_ctas} × 16", loc="right", fontsize=9, color="#455969")
+            subset = [r for r in rows if r["world"] == world and r["op"] == op and r["timing_kept"]]
+            anchor = next((r for r in subset if r["model"]), None)
+            if anchor:
+                ax.set_title(f"Model  {anchor['ctas']} × 16", loc="right", fontsize=9, color="#455969")
             if not by_warp and any(r["slowdown_pct"] > 50 for r in subset):
                 # RMSNorm can be hundreds of percent slower while GEMM changes by single digits.
                 ax.set_yscale("symlog", linthresh=10, linscale=0.8)
@@ -341,7 +436,7 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
     fig.legend(
         handles=list(labels.values()),
         loc="lower center",
-        ncol=3 if len(ops) > 1 else 2,
+        ncol=4 if len(ops) > 1 else 2,
         frameon=False,
         fontsize=9,
         bbox_to_anchor=(0.5, 0.026),
@@ -349,13 +444,13 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
     fig.text(
         0.5,
         0.01,
-        "Rank 0 medians  ·  lines follow warp count at fixed CTA count  ·  c = CTAs per active GPU",
+        f"Rank 0  ·  {mode}  ·  {metric.lower()}  ·  each line uses a fixed CTA count",
         ha="center",
         fontsize=8,
         color="#455969",
     )
     height = fig.get_figheight()
-    fig.tight_layout(rect=(0, (0.84 if len(ops) > 1 else 1.03) / height, 1, 1 - 0.42 / height))
+    fig.tight_layout(rect=(0, (0.84 if len(ops) > 1 else 1.23) / height, 1, 1 - 0.42 / height))
     stem = "warps-bandwidth" if by_warp else "bandwidth-slowdown"
     for fmt in ("png", "svg"):
         fig.savefig(out / f"{stem}.{fmt}", dpi=170, bbox_inches="tight")
@@ -364,21 +459,32 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
 
 def sweep_controls(cfg: dict) -> dict:
     """Return the settings that must match between variants in one batch."""
-    return {k: cfg[k] for k in ("nccl_sha256", "full_bytes", "metric_hz", "points", "kernels", "groups", "warmup")}
+    return {
+        k: cfg[k]
+        for k in ("nccl_sha256", "full_bytes", "metric_hz", "points", "kernels", "groups", "warmup", "compute_sync")
+    }
 
 
-def analyse_reports(paths: list[Path], *, out: Path, nsys_bin: str | None, render: bool) -> None:
+def analyse_reports(
+    paths: list[Path], *, out: Path, nsys_bin: str | None, render: bool, min_gbps: float = 0.0
+) -> None:
     """Analyse an explicit report set, optionally skipping figures on a collection host."""
     candidates = (
         ROOT / "NsightSystems-2026.6.1/bin/nsys",
         Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
     )
     nsys = nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
-    kernels, summary, seen = [], [], set()
+    if not math.isfinite(min_gbps) or min_gbps < 0:
+        raise ValueError("Expected a finite non-negative --min-gbps")
+    kernels, replays, summary, seen = [], [], [], set()
     controls = {}
+    modes = set()
     for path in paths:
         cfgs = _metadata(path.parent)
         cfg = cfgs[0]
+        modes.add((cfg["compute_sync"], cfg["kernels"] == 1))
+        if len(modes) != 1:
+            raise ValueError("Analyse different compute synchronization or single-kernel controls separately")
         case = cfg["world"], cfg["variant"]
         control = sweep_controls(cfg)
         if controls.setdefault(cfg["world"], control) != control:
@@ -396,20 +502,26 @@ def analyse_reports(paths: list[Path], *, out: Path, nsys_bin: str | None, rende
                 )
             with closing(sqlite3.connect(sql.resolve().as_uri() + "?mode=ro", uri=True)) as db:
                 db.row_factory = sqlite3.Row
-                rows = _rows(db, cfgs)
+                rows = _rows(db, cfgs, min_gbps=min_gbps)
             kernels.extend(rows)
-            summary.extend(_summarize(rows))
+            runs, points = _summarize(rows)
+            replays.extend(runs)
+            summary.extend(points)
     out.mkdir(parents=True, exist_ok=True)
     _write(out / "kernels.csv", kernels)
+    _write(out / "replays.csv", replays)
     _write(out / "summary.csv", summary)
     if render:
         for mode in (False, True):
             _plot(summary, out, by_warp=mode)
-    missing = [r for r in summary if not r["kept"]]
+    missing = [r for r in summary if not r["timing_kept"]]
     shared = [r for r in summary if not r["passive"] and r["sm_min"] < r["ctas"]]
     if shared:
         logging.warning("%d points have fewer distinct SM IDs than CTAs. See sm_min and sm_max", len(shared))
     logging.info("Kept %d/%d kernels", sum(r["kept"] for r in summary), len(kernels))
+    logging.info(
+        "Kept %d/%d timing samples", sum(r["timing_kept"] for r in summary), sum(r["timing_total"] for r in summary)
+    )
     if missing:
         raise ValueError(f"{len(missing)} points have no valid samples. Inspect kernels.csv")
 
@@ -420,13 +532,16 @@ def main() -> None:
     parser.add_argument("sources", nargs="+", type=Path)
     parser.add_argument("-o", "--out", type=Path, required=True)
     parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
+    parser.add_argument(
+        "--min-gbps", type=float, default=0, help="Require each complete traffic interval above this rate"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     paths = [p for src in args.sources for p in (sorted(src.rglob("*.nsys-rep")) if src.is_dir() else [src])]
     if not paths:
         parser.error("No .nsys-rep files found")
     try:
-        analyse_reports(paths, out=args.out, nsys_bin=args.nsys_bin, render=True)
+        analyse_reports(paths, out=args.out, nsys_bin=args.nsys_bin, render=True, min_gbps=args.min_gbps)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     logging.info("Results in %s", args.out)

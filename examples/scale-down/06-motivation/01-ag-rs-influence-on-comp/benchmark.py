@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One standard symmetric collective and a serial group of TE kernels per CUDA graph."""
+"""One standard symmetric collective and a sequence of TE kernels per CUDA graph."""
 
 from __future__ import annotations
 
@@ -74,6 +74,16 @@ def _clock(uuid: str) -> int:
     return int(mhz)
 
 
+def _compute_steps(calls, compute, *, one_by_one: bool):
+    # The default captures adjacent calls on the same compute stream. Only
+    # the strict control materializes event record/wait nodes between them.
+    if not one_by_one:
+        return calls
+    from ce_graph import _serial_calls
+
+    return _serial_calls(calls, compute)
+
+
 def _run(args, cfg, device, cleanup):
     import torch
     import torch.distributed as dist
@@ -81,7 +91,6 @@ def _run(args, cfg, device, cleanup):
     import transformer_engine.pytorch  # noqa: F401
 
     sys.path[:0] = [str(OLD), str(ROOT / "examples/gb200/hbm-conflict")]
-    from ce_graph import _serial_calls
     from ce_multicast import _check_nccl, _loaded_nccl
 
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -183,7 +192,7 @@ def _run(args, cfg, device, cleanup):
 
     for point in schedule(args):
         graph = torch.cuda.CUDAGraph()
-        steps = _serial_calls(calls, compute)
+        steps = _compute_steps(calls, compute, one_by_one=args.one_by_one)
         offset = ct.c_size_t()
         with torch.cuda.graph(graph, stream=compute):
             if point.op in buffers:

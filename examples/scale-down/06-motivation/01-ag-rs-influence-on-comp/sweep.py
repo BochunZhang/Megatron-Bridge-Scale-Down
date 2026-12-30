@@ -20,8 +20,18 @@ SHAPES = {
     "rmsnorm": (98304, 256, 0),
     "gemm_sensitive_margin": (4096, 6144, 5120),
     "gemm_recv_only": (4096, 17408, 5120),
+    "gemm_sensitive_recv_only": (4096, 6144, 5120),
 }
-DEFAULT_WARPS = ",".join(map(str, range(32, 0, -2)))
+PASSIVE_VARIANTS = {"gemm_recv_only", "gemm_sensitive_recv_only"}
+DEFAULT_WARPS = ",".join(map(str, range(16, 0, -1)))
+
+
+def model_ctas(world: int, full_bytes: int) -> tuple[int, int]:
+    """Return expected SM100 STMC and LDMC grid sizes for whole-MiB messages."""
+    ag, rs = MODEL[world]
+    # v2.32.3-1's 2.5% rule selects fewer LDMC CTAs at 1 MiB. The model
+    # point runs NCCL's actual picker and fails capture on any mismatch.
+    return ag, ag if full_bytes == 1 << 20 else rs
 
 
 @dataclass(frozen=True)
@@ -50,8 +60,7 @@ def schedule(args: argparse.Namespace) -> list[Point]:
     """Include the model anchor once, even when the explicit grid contains it."""
     result = [Point("solo", 0, 0, False)]
     warps = _numbers(args.warps, 32)
-    for i, op in enumerate(("ag", "rs")):
-        default = MODEL[args.gpu][i]
+    for op, default in zip(("ag", "rs"), model_ctas(args.gpu, args.size_mib << 20), strict=True):
         specific = args.ag_cta if op == "ag" else args.rs_cta
         selection = args.cta if specific is None else specific
         counts = [default] if selection == "model" else _numbers(selection, 64)
@@ -75,7 +84,8 @@ def configuration(args: argparse.Namespace) -> dict:
         world=args.gpu,
         variant=args.variant,
         shape=SHAPES[args.variant],
-        recv_only=args.variant == "gemm_recv_only",
+        recv_only=args.variant in PASSIVE_VARIANTS,
+        compute_sync="external_event" if args.one_by_one else "back_to_back",
         gemm_margin=margin,
         gemm_sm_target=152 - margin if margin else None,
         rmsnorm_fwd_margin=reserve,
@@ -98,10 +108,11 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--gpu", type=int, choices=MODEL, required=True)
     parser.add_argument("--variant", choices=SHAPES, required=True)
     parser.add_argument("--op", choices=("both", "ag", "rs"), default="both")
-    parser.add_argument("--cta", default="1", help="Comma-separated CTA counts per GPU or model")
+    parser.add_argument("--cta", default="model", help="CTA counts per GPU, default: NCCL model for each direction")
     parser.add_argument("--ag-cta", help="Override --cta for AG")
     parser.add_argument("--rs-cta", help="Override --cta for RS")
-    parser.add_argument("--warps", default=DEFAULT_WARPS, help="Comma-separated warps per CTA")
+    parser.add_argument("--warps", default=DEFAULT_WARPS, help="Warps per CTA, default: 16,15,...,1")
+    parser.add_argument("--one-by-one", action="store_true", help="Add external CUDA events between compute calls")
     parser.add_argument("--no-model", action="store_true", help="Only run the explicit grid and solo")
     parser.add_argument("--gemm-margin", type=int, help="SMs reserved in gemm_sensitive_margin")
     parser.add_argument("--size-mib", type=int, default=8192)
@@ -137,7 +148,7 @@ if __name__ == "__main__":
     args = arguments()
     cfg = configuration(args)
     log.info(
-        "DP%d %s %s solo + %d graphs  GEMM margin=%s  RMSNorm margin=%d  rank0 passive=%s",
+        "DP%d %s %s solo + %d graphs  GEMM margin=%s  RMSNorm margin=%d  rank0 passive=%s  compute_sync=%s",
         args.gpu,
         args.variant,
         cfg["shape"],
@@ -145,6 +156,7 @@ if __name__ == "__main__":
         cfg["gemm_margin"],
         cfg["rmsnorm_fwd_margin"],
         cfg["recv_only"],
+        cfg["compute_sync"],
     )
     for op in ("ag", "rs"):
         labels = [
