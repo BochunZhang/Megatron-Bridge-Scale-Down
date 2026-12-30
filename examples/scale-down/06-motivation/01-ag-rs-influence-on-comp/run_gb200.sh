@@ -44,7 +44,9 @@ fi
 export MASTER_ADDR=${MASTER_ADDR:-localhost} MASTER_PORT=${MASTER_PORT:-29500}
 variants=("$variant")
 if [[ $variant == all ]]; then
-    variants=(gemm gemm_sensitive rmsnorm gemm_sensitive_margin gemm_recv_only gemm_sensitive_recv_only)
+    names=$(uv run --no-sync python "$dir/sweep.py" --list-variants)
+    read -r -a variants <<< "$names"
+    (( ${#variants[@]} )) || die "No sweep variants found"
 fi
 args=(--gpu "$gpu" --metric "$freq" ${options[@]+"${options[@]}"})
 for v in "${variants[@]}"; do

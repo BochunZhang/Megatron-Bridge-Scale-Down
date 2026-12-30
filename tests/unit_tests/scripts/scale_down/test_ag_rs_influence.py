@@ -11,7 +11,8 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 from zipfile import ZipFile
 
@@ -33,7 +34,7 @@ def modules(monkeypatch):
         sys.modules.pop(name, None)
 
 
-def _launch(gpus, *args):
+def _launch(gpus: int, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", SUITE / "run_gb200.sh", "--dry-run", "--gpu", str(gpus), "--nnode", str(gpus // 4), *args],
         env=dict(os.environ, NODE_RANK="0"),
@@ -43,19 +44,31 @@ def _launch(gpus, *args):
 
 
 @pytest.mark.parametrize("world,ag,rs", [(4, 4, 6), (8, 2, 4), (16, 1, 2), (32, 1, 1), (64, 1, 1)])
-def test_matrix(world, ag, rs):
+def test_matrix(world: int, ag: int, rs: int) -> None:
     result = _launch(world)
     assert result.returncode == 0, result.stderr
     for op, count in (("AG", ag), ("RS", rs)):
         sweep = " ".join(f"{count}x{w}={count * w}{'*' if w == 16 else ''}" for w in range(16, 0, -1))
-        assert result.stdout.count(f"{op} CTA x warps/CTA = total (* model)  {sweep}\n") == 6
-    assert result.stdout.count("solo + 32 graphs") == 6
-    assert result.stdout.count("--nproc_per_node=4") == 6
-    assert result.stdout.count("rank0 passive=True") == 2
-    assert result.stdout.count("compute_sync=back_to_back") == 6
-    assert result.stdout.count("--cuda-graph-trace=node") == 6
-    assert "gemm_sensitive_recv_only (4096, 6144, 5120)" in result.stdout
-    assert f"GEMM margin={rs}  RMSNorm margin={rs}" in result.stdout
+        assert result.stdout.count(f"{op} CTA x warps/CTA = total (* model)  {sweep}\n") == 10
+    assert result.stdout.count("--nproc_per_node=4") == 10
+    assert result.stdout.count("--cuda-graph-trace=node") == 10
+    assert "GB200 1800 MHz" in result.stdout
+    workloads = {
+        "gemm": (4096, 17408, 5120),
+        "gemm_sensitive": (4096, 6144, 5120),
+        "gemm_sensitive_margin": (4096, 6144, 5120),
+        "rmsnorm": (98304, 256, 0),
+        "rmsnorm_hidden": (4096, 5120, 0),
+    }
+    for workload, shape in workloads.items():
+        margin = rs if workload == "gemm_sensitive_margin" else None
+        for passive in (False, True):
+            variant = workload + ("_recv_only" if passive else "")
+            assert (
+                f"DP{world} {variant} {shape} solo + 32 graphs  GEMM margin={margin}  RMSNorm margin={rs}"
+                f"  rank0 passive={passive}  compute_sync=back_to_back"
+            ) in result.stdout
+            assert result.stdout.count(f"benchmark.py --variant {variant} ") == 1
 
 
 def test_exact_total_warps_and_odd_ctas():
@@ -69,7 +82,7 @@ def test_exact_total_warps_and_odd_ctas():
     assert "64x31=1984 64x1=64" in result.stdout
 
 
-def test_one_by_one_and_small_message_controls():
+def test_one_by_one_and_small_message_controls() -> None:
     result = _launch(8, "--variant", "gemm_sensitive_recv_only", "--one-by-one", "--size-mib", "1")
     assert result.returncode == 0, result.stderr
     assert "rank0 passive=True  compute_sync=external_event" in result.stdout
@@ -77,6 +90,8 @@ def test_one_by_one_and_small_message_controls():
     assert "--one-by-one" in result.stdout
     result = _launch(4, "--variant", "gemm", "--cta", "1", "--warps", "32,2", "--no-model")
     assert result.returncode == 0 and result.stdout.count("1x32=32 1x2=2") == 2
+    result = _launch(8, "--variant", "gemm_sensitive_margin_recv_only", "--gemm-margin", "9")
+    assert result.returncode == 0 and "GEMM margin=9  RMSNorm margin=4  rank0 passive=True" in result.stdout
 
 
 def test_compute_dependencies(modules, monkeypatch):
@@ -120,7 +135,7 @@ def test_ready_slots_and_missing_shards(modules):
     assert bench._expected("rs", index=3, world=8, passive=True) == 20
 
 
-def _fixture(db, cfg):
+def _fixture(db: sqlite3.Connection, cfg: dict[str, Any]) -> None:
     # Time in ns. Fixed 10 us sampling with different response and request byte totals.
     db.executescript("""
     CREATE TABLE StringIds(id,value);
@@ -135,6 +150,8 @@ def _fixture(db, cfg):
     INSERT INTO StringIds VALUES (1,'cudaGraphLaunch_v10000'),(2,'gemm_kernel'),
       (3,'ncclSymkDevKernel_AllGather_STMC(args)'),(4,'ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16(args)');
     """)
+    if cfg["variant"].startswith("rmsnorm"):
+        db.execute("UPDATE StringIds SET value='rmsnorm_fwd_kernel' WHERE id=2")
     names = [
         "SM Active [Throughput %]",
         "DRAM Read",
@@ -185,7 +202,9 @@ def _fixture(db, cfg):
                 db.execute("INSERT INTO GPU_METRICS VALUES (?,259,?,?)", (t, j, value))
 
 
-def _rank_metadata(sweep, monkeypatch, tmp_path, variant, world=4):
+def _rank_metadata(
+    sweep: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variant: str, world: int = 4
+) -> tuple[dict[str, Any], dict[str, Any]]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(
         sys,
@@ -285,7 +304,7 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
                 plot._rows(db, configs)
 
 
-def _collect(root, *args):
+def _collect(root: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", SUITE / "simplify.sh", "--results-root", root, *args],
         capture_output=True,
@@ -309,16 +328,16 @@ def test_download_latest_raw_and_detect_incomplete(modules, monkeypatch, tmp_pat
             (node.parent / "node1/rank2.json").write_text("{}")
     result = _collect(tmp_path, "--gpu", "4", "8", "--check-only")
     assert result.returncode == 0, result.stderr
-    assert "Checked 12 reports" in result.stderr
+    assert "Checked 20 reports" in result.stderr
     assert not list(tmp_path.glob("*.zip"))
     result = _collect(tmp_path)
     assert result.returncode == 0, result.stderr
     (output,) = tmp_path.glob("ag-rs-dp4-dp8-raw-*.zip")
     with ZipFile(output) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert len(manifest["source_reports"]) == 12
+        assert len(manifest["source_reports"]) == 20
         assert all(archive.read(p) == b"test trace" for p in manifest["source_reports"])
-        assert len(archive.namelist()) == 61
+        assert len(archive.namelist()) == 101
         assert all(
             "010000" not in name and "/node1/" not in name and "nccl-" not in name for name in archive.namelist()
         )
@@ -335,35 +354,56 @@ def test_download_latest_raw_and_detect_incomplete(modules, monkeypatch, tmp_pat
     assert "rank metadata" in result.stderr and "rmsnorm-dp8.nsys-rep" in result.stderr
 
 
-def test_summary_only_export_and_failure(modules, monkeypatch, tmp_path):
+def test_summary_only_export_and_failure(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     sweep, _, _ = modules
-    node = tmp_path / "dp4-20261230-150000/gemm/node0"
-    cfg, _ = _rank_metadata(sweep, monkeypatch, node, "gemm")
-    report = node / "gemm-dp4.nsys-rep"
-    with closing(sqlite3.connect(report)) as db:
-        _fixture(db, cfg)
-        db.commit()
+    for variant in sweep.SHAPES:
+        node = tmp_path / "dp4-20261230-150000" / variant / "node0"
+        cfg, _ = _rank_metadata(sweep, monkeypatch, node, variant)
+        report = node / f"{variant}-dp4.nsys-rep"
+        with closing(sqlite3.connect(report)) as db:
+            _fixture(db, cfg)
+            if variant == "gemm_sensitive_recv_only":
+                db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=start+30000 WHERE correlationId=1")
+            db.commit()
     # This fixture is already SQLite. Stand in only for the Nsys CLI export step.
     cli = tmp_path / "nsys"
     cli.write_text('#!/bin/sh\nset -eu\ntest "$1" = export\ncp "$5" "${4#--output=}"\n')
     cli.chmod(0o755)
-    args = ["--variant", "gemm", "--summary-only", "--nsys-bin", cli]
+    args = ("--summary-only", "--nsys-bin", cli)
     result = _collect(tmp_path, *args)
     assert result.returncode == 0, result.stderr
     (output,) = tmp_path.glob("ag-rs-dp4-summary-*.zip")
     with ZipFile(output) as archive:
         assert not any(name.endswith((".nsys-rep", ".sqlite")) for name in archive.namelist())
-        assert "analysis/kernels.csv" in archive.namelist()
-        assert "analysis/replays.csv" in archive.namelist()
+        for name in ("kernels", "replays", "summary", "sm_active", "sm_tails"):
+            entries = csv.DictReader(archive.read(f"analysis/{name}.csv").decode().splitlines())
+            assert {(r["variant"], r["op"]) for r in entries} == {
+                (variant, op) for variant in sweep.SHAPES for op in ("solo", "ag", "rs")
+            }
+        for name in ("bandwidth-slowdown", "warps-bandwidth"):
+            svg = archive.read(f"analysis/{name}.svg").decode()
+            assert all(label in svg for label in ("Q RMSNorm", "Hidden RMSNorm", "Rank 0 passive", "Rank 0 active"))
         original = archive.read("analysis/sm_tails.csv")
         sm = list(csv.DictReader(archive.read("analysis/sm_active.csv").decode().splitlines()))
-        assert len(sm) == 2 * (4 + 6 + 6)
+        assert len(sm) == 10 * 2 * (4 + 6 + 6) - 2
         assert {r["op"] for r in sm} == {"solo", "ag", "rs"}
         assert all(r["scope"] == "exclusive" for r in sm)
-        assert [float(r["sm_active_pct"]) for r in sm if r["op"] == "ag" and r["rank"] == "0"] == [90] * 4 + [20] * 2
+        assert [float(r["sm_active_pct"]) for r in sm if r["op"] == "ag" and r["rank"] == "0"] == (
+            [90] * 4 + [20] * 2
+        ) * 10
         assert json.loads(archive.read("manifest.json"))["sm_tail"] == {"ratio": 0.5, "min_samples": 2}
         rows = list(csv.DictReader(archive.read("analysis/summary.csv").decode().splitlines()))
         assert {r["op"]: float(r["gbps"]) for r in rows} == {"solo": 0, "ag": 450, "rs": 330}
+        assert len(rows) == 30
+        for row in rows:
+            variant = row["variant"]
+            assert row["passive"] == str(variant.endswith("_recv_only"))
+            assert row["baseline_variant"] == variant.replace("_margin", "")
+            assert float(row["solo_us"]) == (30 if row["baseline_variant"] == "gemm_sensitive_recv_only" else 40)
+            if row["op"] != "solo":
+                assert row["last_sm_tails"] == "1"
     rescored = tmp_path / "again.csv"
     subprocess.run([sys.executable, SUITE / "sm_tail.py", output, "-o", rescored], check=True)
     assert rescored.read_bytes() == original
@@ -384,6 +424,63 @@ def test_summary_only_export_and_failure(modules, monkeypatch, tmp_path):
     failed = tmp_path / "failed.zip"
     assert _collect(tmp_path, *args, "-o", failed).returncode != 0
     assert report.is_file() and not failed.exists()
+
+
+def test_margin_pair_rejects_different_sm_reservations(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sweep, _, plot = modules
+    variants = ("gemm_sensitive_margin", "gemm_sensitive_margin_recv_only")
+    controls: dict[str, object] = {}
+    for variant in variants:
+        node = tmp_path / "dp4-20261230-150000" / variant / "node0"
+        _rank_metadata(sweep, monkeypatch, node, variant)
+        (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
+        plot.check_sweep(plot._metadata(node)[0], controls)
+    for path in node.glob("rank*.json"):
+        cfg = json.loads(path.read_text())
+        cfg.update(gemm_margin=7, gemm_sm_target=145)
+        path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="gemm_margin differs"):
+        plot.check_sweep(plot._metadata(node)[0], controls)
+    result = _collect(tmp_path, "--variant", *variants, "--check-only")
+    assert result.returncode != 0 and "gemm_margin differs" in result.stderr
+
+
+def test_margin_matches_plain_solo_across_reports(modules, monkeypatch, tmp_path, caplog):
+    sweep, _, plot = modules
+    paths = []
+    for variant, solo_ns in (("gemm_sensitive_margin", 50000), ("gemm_sensitive", 40000)):
+        node = tmp_path / variant
+        cfg, _ = _rank_metadata(sweep, monkeypatch, node, variant)
+        paths.append(node / "trace.sqlite")
+        with closing(sqlite3.connect(paths[-1])) as db:
+            _fixture(db, cfg)
+            db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=start+? WHERE correlationId=1", (solo_ns,))
+            db.commit()
+
+    out = tmp_path / "analysis"
+    plot.analyse_reports(paths[:1], out=out, nsys_bin=None, render=False)
+    with (out / "summary.csv").open() as stream:
+        margin_only = list(csv.DictReader(stream))
+    assert "include gemm_sensitive" in caplog.text
+    assert all(
+        r["compute_us"] and not r["solo_us"] and not r["slowdown_pct"] and not r["span_slowdown_pct"]
+        for r in margin_only
+    )
+
+    plot.analyse_reports(paths, out=out, nsys_bin=None, render=False)
+    with (out / "summary.csv").open() as stream:
+        rows = {(r["variant"], r["op"]): r for r in csv.DictReader(stream)}
+    assert len(rows) == 6
+    assert float(rows["gemm_sensitive", "solo"]["slowdown_pct"]) == 0
+    for op, expected in (("solo", 25), ("ag", 50), ("rs", 50)):
+        row = rows["gemm_sensitive_margin", op]
+        assert row["baseline_variant"] == "gemm_sensitive"
+        assert float(row["solo_us"]) == 40
+        assert float(row["slowdown_pct"]) == float(row["span_slowdown_pct"]) == expected
+    with (out / "replays.csv").open() as stream:
+        assert all(float(r["solo_span_us"]) == 40 for r in csv.DictReader(stream))
 
 
 def test_tail_overlap_and_traffic_windows(modules, monkeypatch, tmp_path):
@@ -434,6 +531,19 @@ def test_tail_overlap_and_traffic_windows(modules, monkeypatch, tmp_path):
         assert [r["reason"] for r in partial if r["op"] == "ag"] == ["kept", "uncovered", "uncovered"]
         _, summary = plot._summarize(partial)
         assert next(r for r in summary if r["op"] == "ag")["span_slowdown_pct"] is None
+        # Only index 1 of AG remains eligible. Its baseline must come from
+        # that position of plain O dX, even if another GPU count is present.
+        margin = [dict(r, variant="gemm_sensitive_margin") for r in partial]
+        plain = [
+            dict(r, variant="gemm_sensitive", timing_us=8 if r["index"] == 1 else 12)
+            for r in rows
+            if r["op"] == "solo"
+        ]
+        other = [dict(r, world=8, timing_us=100) for r in plain]
+        _, summary = plot._summarize(margin + plain + other)
+        point = next(r for r in summary if r["op"] == "ag")
+        assert point["solo_us"] == 8 and point["slowdown_pct"] == 150
+        assert point["span_slowdown_pct"] is None
         for conf in configs.values():
             conf["compute_sync"] = "external_event"
         with pytest.raises(ValueError, match="one-by-one"):
@@ -443,9 +553,7 @@ def test_tail_overlap_and_traffic_windows(modules, monkeypatch, tmp_path):
 def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_path):
     sweep, _, plot = modules
     batch = tmp_path / "dp4-20261230-223300"
-    for variant in sweep.SHAPES:
-        if variant == "gemm_sensitive_recv_only":
-            continue
+    for variant in ("gemm", "gemm_sensitive", "rmsnorm", "gemm_sensitive_margin", "gemm_recv_only"):
         node = batch / variant / "node0"
         _rank_metadata(sweep, monkeypatch, node, variant)
         (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
@@ -454,6 +562,7 @@ def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_p
     current = plot._metadata(node)[0]
     for path in batch.glob("*/node0/rank*.json"):
         cfg = json.loads(path.read_text())
+        del cfg["suite_variants"]
         del cfg["compute_sync"]
         path.write_text(json.dumps(cfg))
     legacy = plot._metadata(node)[0]
@@ -461,6 +570,32 @@ def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_p
     assert plot.sweep_controls(current) != plot.sweep_controls(legacy)
     result = _collect(tmp_path, "--check-only")
     assert result.returncode == 0 and "Checked 5 reports" in result.stderr
+
+
+def test_interrupted_ten_variant_run_is_not_a_legacy_six_variant_run(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sweep, _, _ = modules
+    batch = tmp_path / "dp4-20261230-224400"
+    for variant in (
+        "gemm",
+        "gemm_sensitive",
+        "rmsnorm",
+        "gemm_sensitive_margin",
+        "gemm_recv_only",
+        "gemm_sensitive_recv_only",
+    ):
+        node = batch / variant / "node0"
+        _rank_metadata(sweep, monkeypatch, node, variant)
+        (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode != 0 and "rmsnorm_hidden_recv_only" in result.stderr
+    for path in batch.glob("*/node0/rank*.json"):
+        cfg = json.loads(path.read_text())
+        del cfg["suite_variants"]
+        path.write_text(json.dumps(cfg))
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode == 0 and "Checked 6 reports" in result.stderr
 
 
 def test_sm_tail_attribution_masked_then_last(modules):

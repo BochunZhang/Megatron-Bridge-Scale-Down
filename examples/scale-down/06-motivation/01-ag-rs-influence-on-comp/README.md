@@ -67,20 +67,23 @@ bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one --cta 1 \
     --warps 32,30,28,26,24,22,20,18,16,14,12,10,8,6,4,2
 ```
 
-### 六个计算对照
+### 五种计算配置，各测正常和 GPU 0 被动两组
 
-使用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)。可传 `--variant` 单选，默认 `all`。每个规模由 node0 采集 6 份 Nsys 报告。
+使用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)。默认 `--variant all` 依次运行下表每行的两组，每个规模由 node0 采集 10 份 Nsys 报告，默认共 330 张 CUDA Graph。传 `--variant` 加表中任一名称可以单测。两组都在 GPU 0 上执行相同计算，`_recv_only` 组的全局 rank 0 不启动通信 kernel，其他 GPU 继续计算和通信。
 
-| variant | 计算 | 说明 |
-|---|---|---|
-| `gemm` | FC2 dX，4096 × 17408 × 5120 | 普通 GEMM |
-| `gemm_sensitive` | O dX，4096 × 6144 × 5120 | 旧训练 trace 中对少一个 SM 敏感，实际选核以本次报告为准 |
-| `rmsnorm` | Q RMSNorm，98304 × 256 | TE 前向，zero-centered gamma，epsilon 为 1e−6 |
-| `gemm_sensitive_margin` | 同 O dX | 设置 `NVTE_EXT_MARGIN_SM`，可用 `--gemm-margin N` 指定 |
-| `gemm_recv_only` | 同 FC2 dX | 全局 rank 0 仅被动服务流量，其他 rank 同时计算和通信 |
-| `gemm_sensitive_recv_only` | 同 O dX | SM-sensitive GEMM，不设 GEMM margin，rank 0 仅被动服务流量 |
+| 计算 | 正常 | GPU 0 被动 | SM margin |
+|---|---|---|---|
+| FC2 dX，4096 × 17408 × 5120 | `gemm` | `gemm_recv_only` | 无 |
+| O dX，4096 × 6144 × 5120 | `gemm_sensitive` | `gemm_sensitive_recv_only` | 无 |
+| 同 O dX | `gemm_sensitive_margin` | `gemm_sensitive_margin_recv_only` | 两组都设置 `NVTE_EXT_MARGIN_SM`，可用 `--gemm-margin N` 覆盖 |
+| Q RMSNorm，98304 × 256 | `rmsnorm` | `rmsnorm_recv_only` | 最大通信 CTA 数 |
+| 主干 RMSNorm，4096 × 5120 | `rmsnorm_hidden` | `rmsnorm_hidden_recv_only` | 最大通信 CTA 数 |
 
-默认 margin 固定为本次两个方向中最大的 CTA 数，包含模型对照。8 卡默认预留 4，带 margin 的 GEMM 请求 148 SM。cuBLASLt 的目标是选核提示。普通 GEMM 清除外部 margin。RMSNorm 前反向 margin 分别设置，前向直接传入 TE，未执行反向。每组对照的独跑使用相同 margin。独立算子没有 FSDP3 训练层边界，层间强同步不适用。
+Q RMSNorm 逐头归一化，主干 RMSNorm 按每个 token 的完整隐状态归一化。两种形状都使用 TE BF16 前向、zero-centered gamma 和 1e−6 的 epsilon。比较长尾时，在同一通信方向、CTA 和 warp 配置下分别查看 `last_sm_evaluable`、`last_sm_tails` 和 `span_slowdown_pct`。新形状的长尾是否减轻需要实测。
+
+默认 margin 固定为本次两个方向中最大的 CTA 数，包含模型对照。8 卡默认预留 4，带 margin 的 GEMM 请求 148 SM。cuBLASLt 的目标是选核提示。普通 GEMM 清除外部 margin。RMSNorm 前反向 margin 分别设置，前向直接传入 TE，未执行反向。每组采集自己的独跑。独立算子没有 FSDP3 训练层边界，层间强同步不适用。
+
+**敏感 GEMM 在同一 GPU 0 模式内共用无 margin 的 O dX 独跑基线。** 正常组用 `gemm_sensitive`，被动组用 `gemm_sensitive_recv_only`。带 margin 组的独跑、AG、RS 都与对应基线比较，包含 margin 改变选核带来的独跑代价。其他变体各用自己的独跑。只打包正常组的两份 O dX 报告时传 `--variant gemm_sensitive gemm_sensitive_margin`。如果只有 margin 报告，保留绝对时间和带宽，提示缺少基线，减速字段留空。回放表和汇总表的 `baseline_variant` 标明所需基线。
 
 ### 计算之间的依赖
 
@@ -117,11 +120,11 @@ bash "$d/simplify.sh" --gpu 4 8
 | 方式 | ZIP 内容 | 运行条件 |
 |---|---|---|
 | `--summary-only` | `analysis/` 下的 `sm_active.csv`、`sm_tails.csv`、`kernels.csv`、`replays.csv`、`summary.csv`，已安装 Matplotlib 时额外包含 PNG 和 SVG | 服务器可执行匹配版本的 `nsys export`，可通过 `NSYS_BIN` 或 `--nsys-bin` 指定。无需下载 `.nsys-rep` |
-| 默认 | 每个算子的 node0 原始 `.nsys-rep`，4 卡和 8 卡各 6 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
+| 默认 | 每个变体的 node0 原始 `.nsys-rep`，4 卡和 8 卡各 10 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
 
 两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可离线重算 SM Active 长尾。重新检查 CUDA 时间线或修改 NVLink 带宽筛选规则仍需服务器上的原始报告。
 
-不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次默认要求六个算子齐全，旧版五算子批次仍可打包。单算子测量可用 `--variant gemm` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
+不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次的 rank JSON 记录 `suite_variants`，默认检查全部 10 份报告，兼容旧版 5 组和 6 组批次。单组测量可用 `--variant gemm` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
 
 `--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。若某个扫描点完全没有合格的计时样本，脚本保留带 SM 采样的诊断 ZIP，在清单中记为 `timing_status=incomplete`，打印 `Download` 后返回 1。导出失败或元数据、几何、计数器等硬错误仍停止打包。
 
@@ -158,7 +161,7 @@ base=results/scale-down/06-motivation/01-ag-rs-influence-on-comp
 uv run --no-sync python "$d/plot.py" "$base/dp8-<RUN_TIME>" -o "$base/analysis"
 ```
 
-将示例中的 `<RUN_TIME>` 换成本次时间戳。每个卡数、算子只选一个批次，同一卡数的扫描计划和库需一致。
+将示例中的 `<RUN_TIME>` 换成本次时间戳。每个卡数、算子只选一个批次，同一卡数的扫描计划和库需一致。五张 CSV 均按 `variant` 区分正常组和被动组。两类图按 GEMM、RMSNorm 分面，同一计算配置使用同色同形标记，实线实心表示正常组，虚线空心表示 GPU 0 被动组。
 
 ### 长尾与重叠的统计口径
 
@@ -173,7 +176,7 @@ uv run --no-sync python "$d/plot.py" "$base/dp8-<RUN_TIME>" -o "$base/analysis"
 | `kernels.csv` | `compute_us` 是原始时长，`reason` 是完整 kernel 的去留。另记与后继的间隔、重叠、空隙，主图使用 `timing_us`、`timing_gbps`、`timing_reason`。 |
 | `replays.csv` | 逐次回放的首个开始至末个结束跨度、平均每次计算开销、最后一个 kernel 时长、相邻间隙和交叠总量。 |
 | `summary.csv` | `timing` 标记主图计时口径。`kept/total` 是原始 kernel 数，`timing_kept/timing_total` 是主图样本数。另报合格 kernel 的中位数、P95、最大值，以及所有 kernel 和计时样本均合格的回放数、整组摊销耗时和减速。 |
-| `bandwidth-slowdown.png/.svg` | 实测带宽与相对独跑减速。超过 50% 时使用对称对数纵轴。圆圈标记模型布局，每条线保持 CTA 数不变。 |
+| `bandwidth-slowdown.png/.svg` | 横轴为 rank 0 实测 NVLink 带宽，纵轴为相对独跑的耗时变化，两轴均为线性。圆圈标记模型布局，每条线保持 CTA 数不变。 |
 | `warps-bandwidth.png/.svg` | 每个主动 GPU 的总 warp 数与 rank 0 实测带宽。 |
 
 某点完全缺测时，`plot.py` 先写表和图再返回非零。关联、几何、采样连续性等硬错误会停止分析。

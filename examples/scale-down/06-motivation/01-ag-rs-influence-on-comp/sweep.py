@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -14,15 +15,19 @@ ROOT = Path(__file__).resolve().parents[4]
 OLD = ROOT / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
 # v2.32.3-1, SM100, one large registered work, forced STMC / LDMC.
 MODEL = {4: (4, 6), 8: (2, 4), 16: (1, 2), 32: (1, 1), 64: (1, 1)}
-SHAPES = {
+WORKLOADS = {
     "gemm": (4096, 17408, 5120),
     "gemm_sensitive": (4096, 6144, 5120),
-    "rmsnorm": (98304, 256, 0),
     "gemm_sensitive_margin": (4096, 6144, 5120),
-    "gemm_recv_only": (4096, 17408, 5120),
-    "gemm_sensitive_recv_only": (4096, 6144, 5120),
+    "rmsnorm": (98304, 256, 0),
+    "rmsnorm_hidden": (4096, 5120, 0),
 }
-PASSIVE_VARIANTS = {"gemm_recv_only", "gemm_sensitive_recv_only"}
+PASSIVE_VARIANTS = {f"{name}_recv_only": name for name in WORKLOADS}
+SHAPES = {variant: shape for name, shape in WORKLOADS.items() for variant in (name, f"{name}_recv_only")}
+MARGIN_BASELINES = {
+    "gemm_sensitive_margin": "gemm_sensitive",
+    "gemm_sensitive_margin_recv_only": "gemm_sensitive_recv_only",
+}
 DEFAULT_WARPS = ",".join(map(str, range(16, 0, -1)))
 
 
@@ -79,10 +84,11 @@ def configuration(args: argparse.Namespace) -> dict:
     """Keep compute geometry and the margin request constant throughout a sweep."""
     points = schedule(args)
     reserve = max(p.ctas for p in points)
-    margin = (args.gemm_margin or reserve) if args.variant == "gemm_sensitive_margin" else None
+    margin = (args.gemm_margin or reserve) if args.variant in MARGIN_BASELINES else None
     return dict(
         world=args.gpu,
         variant=args.variant,
+        suite_variants=list(SHAPES),
         shape=SHAPES[args.variant],
         recv_only=args.variant in PASSIVE_VARIANTS,
         compute_sync="external_event" if args.one_by_one else "back_to_back",
@@ -114,7 +120,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--warps", default=DEFAULT_WARPS, help="Warps per CTA, default: 16,15,...,1")
     parser.add_argument("--one-by-one", action="store_true", help="Add external CUDA events between compute calls")
     parser.add_argument("--no-model", action="store_true", help="Only run the explicit grid and solo")
-    parser.add_argument("--gemm-margin", type=int, help="SMs reserved in gemm_sensitive_margin")
+    parser.add_argument("--gemm-margin", type=int, help="SMs reserved in both gemm_sensitive_margin modes")
     parser.add_argument("--size-mib", type=int, default=8192)
     parser.add_argument("--groups", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=2)
@@ -143,6 +149,9 @@ def arguments() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--list-variants"]:
+        sys.stdout.write(" ".join(SHAPES) + "\n")
+        sys.exit(0)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     log = logging.getLogger(__name__)
     args = arguments()

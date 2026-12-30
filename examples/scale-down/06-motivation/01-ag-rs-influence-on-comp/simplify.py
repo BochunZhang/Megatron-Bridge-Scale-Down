@@ -19,7 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from plot import MissingTimingSamples, _metadata, analyse_reports, sweep_controls
+from plot import MissingTimingSamples, _metadata, analyse_reports, check_sweep
 from sm_tail import TailRule, add_tail_options
 from sweep import MODEL, ROOT, SHAPES
 
@@ -27,6 +27,8 @@ from sweep import MODEL, ROOT, SHAPES
 _LOG = logging.getLogger(__name__)
 _DEFAULT = ROOT / "results/scale-down/06-motivation/01-ag-rs-influence-on-comp"
 _BATCH = re.compile(r"dp(4|8|16|32|64)-[a-zA-Z0-9_.-]+")
+_ORIGINAL = ("gemm", "gemm_sensitive", "rmsnorm", "gemm_sensitive_margin", "gemm_recv_only")
+_SIX_VARIANTS = (*_ORIGINAL, "gemm_sensitive_recv_only")
 
 
 def _select(root: Path, args: argparse.Namespace) -> dict[int, Path]:
@@ -69,16 +71,25 @@ def _stamp(path: Path) -> tuple[int, int, int]:
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _default_variants(batch: Path) -> list[str]:
+    # An interrupted current run must never be mistaken for a completed older sweep.
+    meta = batch / "gemm/node0/rank0.json"
+    if not meta.is_file() or any((batch / name).exists() for name in SHAPES.keys() - set(_SIX_VARIANTS)):
+        return list(SHAPES)
+    cfg = json.loads(meta.read_text())
+    if "suite_variants" in cfg:
+        return list(SHAPES)
+    if "compute_sync" not in cfg and not (batch / "gemm_sensitive_recv_only").exists():
+        return list(_ORIGINAL)
+    return list(_SIX_VARIANTS)
+
+
 def _check(batches: dict[int, Path], variants: list[str] | None) -> dict[Path, tuple[int, int, int]]:
     files = {}
     errors = []
     for world, batch in batches.items():
-        controls = None
-        legacy = False
-        for variant in variants or SHAPES:
-            if legacy and variant == "gemm_sensitive_recv_only" and not (batch / variant).exists():
-                _LOG.info("%s predates the sixth variant, checking its five original operators", batch.name)
-                continue
+        controls: dict[str, object] = {}
+        for variant in variants or _default_variants(batch):
             node = batch / variant / "node0"
             report = node / f"{variant}-dp{world}.nsys-rep"
             try:
@@ -94,14 +105,9 @@ def _check(batches: dict[int, Path], variants: list[str] | None) -> dict[Path, t
                 for path in ranks:
                     files[path] = _stamp(path)
                 cfg = _metadata(node)[0]
-                if not variants and variant == "gemm":
-                    legacy = "compute_sync" not in json.loads((node / "rank0.json").read_text())
                 if (cfg["world"], cfg["variant"]) != (world, variant):
                     raise ValueError("GPU count or variant disagrees with the directory")
-                control = sweep_controls(cfg)
-                if controls is not None and control != controls:
-                    raise ValueError("Sweep settings or NCCL library differ between operators")
-                controls = control
+                check_sweep(cfg, controls)
                 for name in ("command.txt", "benchmark.log"):
                     path = node / name
                     if path.is_file() and not path.is_symlink() and path.stat().st_size:
@@ -185,7 +191,7 @@ def main() -> None:
     source.add_argument("--gpu", type=int, nargs="+", choices=MODEL, help="Require the listed GPU counts")
     source.add_argument("--run", nargs="+", help="Explicit dpN-<RUN_TIME> directory names under the root")
     parser.add_argument(
-        "--variant", nargs="+", choices=SHAPES, help="Default: all six operators, five for legacy runs"
+        "--variant", nargs="+", choices=SHAPES, help="Default: all ten variants, five or six for legacy runs"
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", "--dry-run", action="store_true", help="Inspect inputs without writing a ZIP")

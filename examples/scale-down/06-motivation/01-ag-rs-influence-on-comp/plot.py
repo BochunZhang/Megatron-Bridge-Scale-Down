@@ -23,7 +23,7 @@ from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 
 from sm_tail import SAMPLE_FIELDS, TailRule, add_tail_options, measure_replay, sm_intervals
-from sweep import MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
+from sweep import MARGIN_BASELINES, MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
 
 
 # Share the exact NVTX correlation, UUID mapping convention and interval
@@ -33,12 +33,11 @@ from analyse import _STOCK_KERNELS, _TABLES, _metrics, _read_metrics, _replays  
 
 
 _STYLES = {
-    "gemm": ("GEMM", "#136dac", "o"),
-    "gemm_sensitive": ("SM-sensitive GEMM", "#d6541a", "s"),
+    "gemm": ("FC2 dX", "#136dac", "o"),
+    "gemm_sensitive": ("O dX", "#d6541a", "s"),
+    "gemm_sensitive_margin": ("O dX + margin", "#8051a6", "D"),
     "rmsnorm": ("Q RMSNorm", "#008472", "^"),
-    "gemm_sensitive_margin": ("SM-sensitive + margin", "#8051a6", "D"),
-    "gemm_recv_only": ("GEMM, passive rank 0", "#876422", "v"),
-    "gemm_sensitive_recv_only": ("SM-sensitive, passive rank 0", "#b33870", "P"),
+    "rmsnorm_hidden": ("Hidden RMSNorm", "#b33870", "v"),
 }
 
 
@@ -67,6 +66,7 @@ def _metadata(directory: Path) -> dict:
         conf.setdefault("compute_sync", "external_event")
     points = [Point(**p) for p in cfg["points"]]
     reserve = max(p.ctas for p in points)
+    margin = cfg["gemm_margin"]
     if (
         cfg["world"] not in MODEL
         or cfg["world"] % cfg["local_world"]
@@ -76,13 +76,15 @@ def _metadata(directory: Path) -> dict:
         or not cfg["nccl_sha256"]
         or cfg["sm_mhz_before"] != 1800
         or cfg["sm_mhz_after"] != 1800
+        or ("suite_variants" in cfg and cfg["suite_variants"] != list(SHAPES))
         or tuple(cfg["shape"]) != SHAPES[cfg["variant"]]
         or cfg["recv_only"] != (cfg["variant"] in PASSIVE_VARIANTS)
         or cfg["compute_sync"] not in ("back_to_back", "external_event")
         or cfg["kernels"] < 1
         or cfg["groups"] < 1
-        or bool(cfg["gemm_margin"]) != (cfg["variant"] == "gemm_sensitive_margin")
-        or cfg["gemm_sm_target"] != (152 - cfg["gemm_margin"] if cfg["gemm_margin"] else None)
+        or (margin is not None) != (cfg["variant"] in MARGIN_BASELINES)
+        or (margin is not None and not 1 <= margin < 152)
+        or cfg["gemm_sm_target"] != (152 - margin if margin else None)
         or cfg["rmsnorm_fwd_margin"] != reserve
         or cfg["rmsnorm_bwd_margin"] != reserve
         or cfg["rmsnorm_bwd_executed"]
@@ -129,7 +131,7 @@ def _split(nodes: list, *, point: Point, passive: bool, cfg: dict) -> tuple[list
         or len({n["graphNodeId"] for n in ops}) != len(ops)
         or any(n["end"] <= n["start"] for n in nodes)
         or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
-        or any(("rmsnorm_fwd" in n["name"].lower()) != (cfg["variant"] == "rmsnorm") for n in ops)
+        or any(("rmsnorm_fwd" in n["name"].lower()) != (cfg["shape"][2] == 0) for n in ops)
     ):
         raise ValueError(f"Unexpected or unordered compute kernels for {point}")
     if cfg["compute_sync"] == "external_event" and any(a["end"] > b["start"] for a, b in pairwise(ops)):
@@ -323,12 +325,23 @@ def _rows(
 def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
     # A partially covered replay must not change which solo positions we
     # compare against. Keep the last kernel as a duration and drain diagnostic.
-    solo = {(r["repeat"], r["index"]): r for r in rows if r["op"] == "solo"}
+    # Index all reports first so that margin and plain O dX share the same
+    # no-margin reference even when the margin trace was supplied first.
     cases = defaultdict(list)
     for r in rows:
-        cases[r["op"], r["ctas"], r["warps"]].append(r)
+        sweep = r["world"], r["compute_sync"], r["timing"], r["full_bytes"]
+        cases[sweep, r["variant"], r["op"], r["ctas"], r["warps"]].append(r)
+    solos = {
+        (sweep, variant): {(r["repeat"], r["index"]): r for r in group}
+        for (sweep, variant, op, _, _), group in cases.items()
+        if op == "solo"
+    }
     replays, summary = [], []
-    for group in cases.values():
+    for (sweep, variant, op, _, _), group in cases.items():
+        reference = MARGIN_BASELINES.get(variant, variant)
+        solo = solos.get((sweep, reference))
+        if not solo and op == "solo":
+            logging.warning("DP%d: include %s to compute relative timings for %s", sweep[0], reference, variant)
         base = {
             k: group[0][k]
             for k in (
@@ -350,6 +363,7 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 "sm_tail_min_samples",
             )
         }
+        base["baseline_variant"] = reference
         by_repeat = defaultdict(list)
         for r in group:
             by_repeat[r["repeat"]].append(r)
@@ -357,9 +371,9 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         for repeat, items in sorted(by_repeat.items()):
             items.sort(key=lambda r: r["index"])
             valid = [r for r in items if r["timing_reason"] == "kept"]
-            baseline = [solo[repeat, r["index"]]["timing_us"] for r in valid]
+            baseline = [solo[repeat, r["index"]]["timing_us"] for r in valid] if solo else []
             span = (items[-1]["end_ns"] - items[0]["start_ns"]) / 1000
-            solo_span = (solo[repeat, len(items)]["end_ns"] - solo[repeat, 1]["start_ns"]) / 1000
+            solo_span = (solo[repeat, len(items)]["end_ns"] - solo[repeat, 1]["start_ns"]) / 1000 if solo else None
             runs.append(
                 dict(
                     **base,
@@ -368,7 +382,7 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                     total=len(items),
                     timing_kept=len(valid),
                     timing_total=sum(r["timing_us"] is not None for r in items),
-                    solo_us=median(baseline) if valid else None,
+                    solo_us=median(baseline) if baseline else None,
                     compute_us=median(r["timing_us"] for r in valid) if valid else None,
                     gbps=median(r["timing_gbps"] for r in valid) if valid else None,
                     span_us=span,
@@ -393,7 +407,7 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         tails = [r["sm_tail_us"] for r in group if r["sm_tail_status"] == "detected"]
         last_tails = [r["last_sm_tail_us"] for r in runs if r["last_sm_tail_status"] == "detected"]
         evaluable = {"detected", "short_dip", "not_detected"}
-        solo_us = median(r["solo_us"] for r in matched) if matched else None
+        solo_us = median(r["solo_us"] for r in matched) if matched and solo else None
         latency = median(r["compute_us"] for r in matched) if matched else None
         summary.append(
             dict(
@@ -410,7 +424,7 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 solo_us=solo_us,
                 compute_us=latency,
                 gbps=median(r["gbps"] for r in matched) if matched else None,
-                slowdown_pct=100 * (latency / solo_us - 1) if matched else None,
+                slowdown_pct=100 * (latency / solo_us - 1) if solo_us is not None else None,
                 kernel_median_us=median(raw) if raw else None,
                 kernel_p95_us=quantiles(raw, n=100, method="inclusive")[94] if len(raw) > 1 else None,
                 kernel_max_us=max(raw) if raw else None,
@@ -424,7 +438,7 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 span_per_kernel_us=median(r["span_per_kernel_us"] for r in full) if full else None,
                 span_slowdown_pct=100
                 * (median(r["span_us"] for r in full) / median(r["solo_span_us"] for r in full) - 1)
-                if full
+                if full and solo
                 else None,
             )
         )
@@ -446,38 +460,48 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
-    worlds = sorted({r["world"] for r in rows})
+    # Use separate linear axes so that a long RMSNorm tail does not flatten the GEMM curves.
+    panels = sorted({(r["world"], "GEMM" if SHAPES[r["variant"]][2] else "RMSNorm") for r in rows})
     ops = [op for op in ("ag", "rs") if any(r["op"] == op for r in rows)]
     metric = "Start-to-start interval" if rows[0]["timing"] == "start_interval" else "Kernel duration"
     mode = "one-by-one" if rows[0]["compute_sync"] == "external_event" else "back-to-back"
-    fig, axes = plt.subplots(len(worlds), len(ops), figsize=(6.4 * len(ops), 3.15 * len(worlds) + 1.6), squeeze=False)
+    fig, axes = plt.subplots(len(panels), len(ops), figsize=(6.4 * len(ops), 3.15 * len(panels) + 1.6), squeeze=False)
     title = "NVLink bandwidth by communication warp count" if by_warp else f"{metric} vs. solo"
     fig.suptitle(title, weight="bold", fontsize=15, y=0.985)
     labels = {}
-    for i, world in enumerate(worlds):
+    for i, (world, family) in enumerate(panels):
         for j, op in enumerate(ops):
             ax = axes[i, j]
             direction = "AG · RX requests" if op == "ag" else "RS · TX responses"
-            ax.set_title(f"{world} GPUs   /   {direction}", loc="left", fontsize=11)
+            ax.set_title(f"{world} GPUs   /   {family}   /   {direction}", loc="left", fontsize=11)
             ax.axhline(0, color="#8194a3", lw=0.8)
             ax.set_axisbelow(True)
             ax.grid(color="#e2e8ed", lw=0.7)
             ax.spines[["right", "top"]].set_visible(False)
             ax.set_xlabel("Active ranks · warps per GPU" if by_warp else "Rank 0 NVLink (GB/s)")
             ax.set_ylabel("Rank 0 NVLink (GB/s)" if by_warp else "Vs. solo (%)")
-            subset = [r for r in rows if r["world"] == world and r["op"] == op and r["timing_kept"]]
+            subset = [
+                r
+                for r in rows
+                if r["world"] == world
+                and r["op"] == op
+                and bool(SHAPES[r["variant"]][2]) == (family == "GEMM")
+                and r["timing_kept"]
+                and (by_warp or r["slowdown_pct"] is not None)
+            ]
             anchor = next((r for r in subset if r["model"]), None)
             if anchor:
                 ax.set_title(f"Model  {anchor['ctas']} × 16", loc="right", fontsize=9, color="#455969")
-            if not by_warp and any(r["slowdown_pct"] > 50 for r in subset):
-                # RMSNorm can be hundreds of percent slower while GEMM changes by single digits.
-                ax.set_yscale("symlog", linthresh=10, linscale=0.8)
-                ax.set_ylabel("Vs. solo (%) · symlog")
-            for variant, (name, color, marker) in _STYLES.items():
+            if not subset and not by_warp:
+                ax.text(0.5, 0.55, "No matched solo data", transform=ax.transAxes, ha="center")
+            for variant in SHAPES:
                 points = [r for r in subset if r["variant"] == variant]
                 if not points:
                     continue
-                labels[variant] = Line2D([], [], color=color, marker=marker, lw=1.3, label=name)
+                workload = PASSIVE_VARIANTS.get(variant, variant)
+                name, color, marker = _STYLES[workload]
+                passive = variant in PASSIVE_VARIANTS
+                labels[workload] = Line2D([], [], color=color, marker=marker, ls="", label=name)
                 x, y = ("total_warps", "gbps") if by_warp else ("gbps", "slowdown_pct")
                 for cta in sorted({r["ctas"] for r in points}):
                     series = sorted((r for r in points if r["ctas"] == cta), key=lambda r: r["warps"])
@@ -486,6 +510,8 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
                         [r[y] for r in series],
                         color=color,
                         marker=marker,
+                        ls="--" if passive else "-",
+                        mfc="white" if passive else color,
                         lw=1.1,
                         ms=4,
                         alpha=0.82,
@@ -504,38 +530,65 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
                         if r["model"]:
                             ax.scatter(r[x], r[y], s=90, fc="none", ec=color, lw=1.3, zorder=4)
             ax.set_xlim(left=0)
+    for passive, name in ((False, "Rank 0 active"), (True, "Rank 0 passive")):
+        if any(r["passive"] == passive for r in rows):
+            labels[name] = Line2D(
+                [],
+                [],
+                color="#344757",
+                marker="o",
+                ls="--" if passive else "-",
+                mfc="white" if passive else "#344757",
+                label=name,
+            )
     if any(r["model"] for r in rows):
         labels["anchor"] = Line2D([], [], marker="o", mfc="none", color="#344757", ls="", ms=9, label="Model layout")
+    height = fig.get_figheight()
+    has_margin = not by_warp and any(r["variant"] in MARGIN_BASELINES for r in rows)
+    legend_y = 0.40 if has_margin else 0.26
+    columns = 4 if len(ops) > 1 else 2
     fig.legend(
         handles=list(labels.values()),
         loc="lower center",
-        ncol=4 if len(ops) > 1 else 2,
+        ncol=columns,
         frameon=False,
         fontsize=9,
-        bbox_to_anchor=(0.5, 0.026),
+        bbox_to_anchor=(0.5, legend_y / height),
     )
     fig.text(
         0.5,
-        0.01,
-        f"Rank 0  ·  {mode}  ·  {metric.lower()}  ·  each line uses a fixed CTA count",
+        0.08 / height,
+        f"Rank 0  ·  {mode}  ·  {metric.lower()}  ·  each line uses a fixed CTA count"
+        + ("\nO dX + margin vs. no-margin solo in the same rank 0 mode" if has_margin else ""),
         ha="center",
         fontsize=8,
         color="#455969",
     )
-    height = fig.get_figheight()
-    fig.tight_layout(rect=(0, (0.84 if len(ops) > 1 else 1.23) / height, 1, 1 - 0.42 / height))
+    bottom = legend_y + 0.18 + 0.22 * math.ceil(len(labels) / columns)
+    fig.tight_layout(rect=(0, bottom / height, 1, 1 - 0.42 / height))
     stem = "warps-bandwidth" if by_warp else "bandwidth-slowdown"
     for fmt in ("png", "svg"):
         fig.savefig(out / f"{stem}.{fmt}", dpi=170, bbox_inches="tight")
     plt.close(fig)
 
 
-def sweep_controls(cfg: dict) -> dict:
+def sweep_controls(cfg: dict[str, object]) -> dict[str, object]:
     """Return the settings that must match between variants in one batch."""
-    return {
+    controls = {
         k: cfg[k]
         for k in ("nccl_sha256", "full_bytes", "metric_hz", "points", "kernels", "groups", "warmup", "compute_sync")
     }
+    controls["suite_variants"] = cfg.get("suite_variants")
+    if cfg["gemm_margin"] is not None:
+        controls["gemm_margin"] = cfg["gemm_margin"]
+    return controls
+
+
+def check_sweep(cfg: dict[str, object], controls: dict[str, object]) -> None:
+    """Check common settings and the margin shared by the two O dX margin reports."""
+    for key, value in sweep_controls(cfg).items():
+        if controls.setdefault(key, value) != value:
+            raise ValueError(f"Cannot overlay unmatched sweeps at DP{cfg['world']} {cfg['variant']}: {key} differs")
 
 
 class MissingTimingSamples(ValueError):
@@ -573,8 +626,8 @@ def analyse_reports(
     nsys = nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
     if not math.isfinite(min_gbps) or min_gbps < 0:
         raise ValueError("Expected a finite non-negative --min-gbps")
-    kernels, replays, summary, seen = [], [], [], set()
-    controls = {}
+    kernels, seen = [], set()
+    controls: dict[int, dict[str, object]] = {}
     modes = set()
     tails = []
     out.mkdir(parents=True, exist_ok=True)
@@ -591,9 +644,7 @@ def analyse_reports(
                 if len(modes) != 1:
                     raise ValueError("Analyse different compute synchronization or single-kernel controls separately")
                 case = cfg["world"], cfg["variant"]
-                control = sweep_controls(cfg)
-                if controls.setdefault(cfg["world"], control) != control:
-                    raise ValueError(f"Cannot overlay unmatched sweeps at {case}")
+                check_sweep(cfg, controls.setdefault(cfg["world"], {}))
                 if case in seen:
                     raise ValueError(f"Select only one batch per GPU count and operator: {case}")
                 seen.add(case)
@@ -601,10 +652,8 @@ def analyse_reports(
                     path, nsys=nsys, cfgs=cfgs, min_gbps=min_gbps, rule=rule, writer=writer, tails=tails
                 )
                 kernels.extend(rows)
-                runs, points = _summarize(rows)
-                replays.extend(runs)
-                summary.extend(points)
         sample_file.replace(out / "sm_active.csv")
+    replays, summary = _summarize(kernels)
     _write(out / "sm_tails.csv", tails)
     _write(out / "kernels.csv", kernels)
     _write(out / "replays.csv", replays)

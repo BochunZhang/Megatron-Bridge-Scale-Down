@@ -44,7 +44,7 @@ def _workload(cfg, device):
     import transformer_engine_torch as tex
     from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 
-    # Same BF16 operands, dX layout and Q RMSNorm as 04-motivation/02.
+    # Same BF16 dX layout and Q/hidden RMSNorm shapes as 04-motivation/02.
     m, n, k = cfg["shape"]
     calls, checks = [], []
     for _ in range(cfg["kernels"]):
