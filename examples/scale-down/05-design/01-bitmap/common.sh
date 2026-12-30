@@ -6,15 +6,23 @@ umask 077
 [[ $# == 4 && $1 =~ ^(gb200|h800)$ && $2 =~ ^(build|gpu|post)$ ]]
 [[ ${EXPECTED_BRIDGE_SHA:?} =~ ^[0-9a-f]{40}$ ]]
 here=$(cd "$(dirname "$0")" && pwd -P)
+pause=../../04-motivation/06-ag-rs-pause
 device=$1
 phase=$2
+gpus=${BITMAP_GPUS:-4}
+nodes=${BITMAP_NODES:-1}
+rank=${BITMAP_NODE:-0}
+[[ $gpus =~ ^(2|4|8|16|32|64)$ && $nodes =~ ^[1-9][0-9]?$ && $rank =~ ^(0|[1-9][0-9]?)$ ]]
+(( gpus % nodes == 0 && rank < nodes && gpus/nodes <= 8 ))
+suffix=
+if (( rank )); then suffix="-node$rank"; fi
 base=$(cd "$3" && pwd -P)
 if [[ $phase == build ]]; then mkdir "$4"; fi
 cd "$4"
 run=$(pwd -P)
 [[ $run != *" "* && $base != *" "* ]]
 echo "STAGE $device $phase $run $(date -Is)"
-trap 'rc=$?; echo "$rc" > "$phase.rc"; echo "$phase EXIT $rc $(date -Is)"' EXIT
+trap 'rc=$?; echo "$rc" > "$phase$suffix.rc"; echo "$phase EXIT $rc $(date -Is)"' EXIT
 export PYTHONDONTWRITEBYTECODE=1 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_MODULE_LOADING=EAGER
 export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_MULTIMEM_SPECIALIZE=1 NCCL_DEBUG=WARN
@@ -23,6 +31,7 @@ export LD_LIBRARY_PATH="$dir:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 unset LD_PRELOAD CUDA_INJECTION64_PATH CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC NCCL_ALGO NCCL_PROTO
 verify() {
     grep -Fxq "$device" device.txt
+    grep -Fxq "$gpus $nodes" topology.txt
     grep -Fxq "$EXPECTED_BRIDGE_SHA" expected-bridge.txt
     (cd "$here" && sha256sum --quiet -c "$run/sources.sha256")
     sha256sum --quiet -c build.sha256 patched.sha256 sdk.sha256
@@ -37,13 +46,19 @@ measure() {
 if [[ $phase == gpu ]]; then
     verify
     nvcc --version | cmp - toolkit.log
-    nvidia-smi -q > inventory.txt
+    nvidia-smi -q > "inventory$suffix.txt"
     command -v nvdisasm
-    ldd u8/latency > linked-gpu.txt
-    grep -F "libnccl.so.2 => $dir/libnccl.so.2 " linked-gpu.txt
-    measure 2>&1 | tee measure.log
+    ldd u8/latency > "linked-gpu$suffix.txt"
+    grep -F "libnccl.so.2 => $dir/libnccl.so.2 " "linked-gpu$suffix.txt"
+    if (( nodes > 1 )); then
+        source "$here/../../../../scripts/scale-down/common/launch_barrier.sh"
+        scale_down_barrier "$run/.sync/ready" "$rank" "$nodes" 0 "${BITMAP_SYNC_TIMEOUT:-1800}" "$gpus $nodes" bitmap
+    fi
+    measure 2>&1 | tee "measure$suffix.log"
     verify
-    sha256sum */{flag.csv,events.csv,plan.txt,run.log} status.txt > capture.sha256
+    if (( rank == 0 )); then
+        sha256sum */{flag.csv,events.csv,plan.txt,run*.log,return*.txt} status.txt > capture.sha256
+    fi
     exit 0
 elif [[ $phase == post ]]; then
     verify
@@ -57,13 +72,14 @@ elif [[ $phase == post ]]; then
 fi
 
 echo "$device" > device.txt
+echo "$gpus $nodes" > topology.txt
 echo "$EXPECTED_BRIDGE_SHA" > expected-bridge.txt
 nvcc --version > toolkit.log
 (
     cd "$here"
-    sha256sum common.sh "$device.sh" kernel.patch kernel.cuh placeholder.cu tool.cu inject.cu edge.cuh nvbit.sh \
-        measure.py ../flag-fence/{probe.patch,measure.py} ../unroll/{probe.patch,inputs.sha256,sweep.py} \
-        ../{latency.cu,t50.py,response.py,analyze.py}
+    sha256sum common.sh "$device.sh" bitmap.cu team.cuh kernel.cuh placeholder.cu tool.cu inject.cu edge.cuh nvbit.sh \
+        measure.py "$pause"/flag-fence/{probe.patch,measure.py} "$pause"/unroll/{probe.patch,inputs.sha256,sweep.py} \
+        "$pause"/{latency.cu,t50.py,response.py,analyze.py}
 ) > sources.sha256
 if [[ $device == gb200 ]]; then
     build="$base/sdk/build-bitmap-probe"
@@ -90,14 +106,15 @@ trap - ERR
 
 # Same private NCCL -dw object as flag-fence. Only the control executable changes.
 cp -R "$base/sdk/src" src
-cp -L "$here/../latency.cu" .
-sha256sum -c "$here/../unroll/inputs.sha256"
-patch --batch --fuzz=0 -p1 < "$here/../unroll/probe.patch"
+# Reuse just the NCCL device patches. The launcher here owns its AG host code.
+device_patch() {
+    awk '/^--- / { use=($2 ~ /^a\/src\//) } use' "$1" | patch --batch --fuzz=0 -p1
+}
+grep '  src/' "$here/$pause/unroll/inputs.sha256" | sha256sum -c -
+device_patch "$here/$pause/unroll/probe.patch"
 echo "119e3c8f127332dfb681238b63f756978cb5f9833ed6005678a0d7f2a802f0c2  src/device/symmetric/search_control.cuh" | sha256sum -c -
-patch --batch --fuzz=0 -p1 < "$here/../flag-fence/probe.patch"
-echo "c2e699a7d22d1867084df0adeaf3a145e8d3a1b01e7a088102702a141f034a89  latency.cu" | sha256sum -c -
-patch --batch --fuzz=0 -p1 < "$here/kernel.patch"
-sha256sum latency.cu src/device/{persistent_multimem_ag_rs.cu,bitmap_warp.cuh,symmetric/{primitives,reduce_scatter,search_control}.cuh} > patched.sha256
+device_patch "$here/$pause/flag-fence/probe.patch"
+sha256sum src/device/{persistent_multimem_ag_rs.cu,bitmap_warp.cuh,symmetric/{primitives,reduce_scatter,search_control}.cuh} > patched.sha256
 object=persistent_multimem_ag_rs.cu.o
 ar t "$archive" > archive-members.txt
 [[ $(grep -Fxc "$object" archive-members.txt) == 1 ]]
@@ -118,8 +135,9 @@ trap 'tail -50 build.log' ERR
         -L"$CUDA_HOME/lib64" -lcudart_static -lpthread -lrt -ldl -Wl,--version-script=src/libnccl.map
     ln -s libnccl.so.2 "$dir/libnccl.so"
     nvcc -std=c++17 -O3 -arch="$arch" -c "$here/placeholder.cu" -o placeholder.o
-    nvcc -std=c++17 -O3 -arch="$arch" "${host_flags[@]}" --cudart=shared -DBITMAP_GPUS=4 \
-        --keep --keep-dir keep -DBITMAP_UNROLL=8 -I"$here" -I"$build/include" -Isrc/include latency.cu placeholder.o \
+    nvcc -std=c++17 -O3 -arch="$arch" "${host_flags[@]}" --cudart=shared -DBITMAP_GPUS="$gpus" \
+        -DBITMAP_LOCAL_GPUS="$((gpus/nodes))" --keep --keep-dir keep -DBITMAP_UNROLL=8 \
+        -I"$here" -I"$build/include" -Isrc/include "$here/bitmap.cu" placeholder.o \
         -L"$dir" -Xlinker -rpath -Xlinker "$dir" -lnccl -L"$CUDA_HOME/lib64/stubs" -lcuda -ldl -o "$dir/latency"
 ) > build.log 2>&1
 trap - ERR
@@ -131,5 +149,5 @@ cuobjdump --dump-sass placeholder.o > placeholder.sass
 grep -F 'Function : pausePlaceholder' placeholder.sass
 grep -F 'independentFlag' latency.sass
 cat keep/*.ptx > latency.ptx
-sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt > build.sha256
+sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt topology.txt > build.sha256
 verify

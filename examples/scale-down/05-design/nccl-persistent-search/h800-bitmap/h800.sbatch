@@ -9,7 +9,9 @@ suite=examples/scale-down/05-design/nccl-persistent-search/h800-bitmap
 unset LD_PRELOAD NCCL_PREFIX NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC
 sha256sum -c sources.sha256
 read -r profile gpus <experiment.txt
-[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 || $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll|flag-kernel)$ && $gpus == 4 ]]
+[[ $profile == smoke && $gpus =~ ^(4|8)$ || $profile == full && $gpus == 8 ||
+   $profile == flag-kernel && $gpus =~ ^(2|4|8)$ ||
+   $profile =~ ^(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll)$ && $gpus == 4 ]]
 echo "BITMAP_CONFIG profile=$profile gpus=$gpus"
 source "${1:?Hopper env}"
 set -u
@@ -24,15 +26,17 @@ while read -r dir ref pin; do
 done <sources.txt
 test "$(wc -l < sources.txt)" = 3
 test "$SLURM_JOB_NUM_NODES" = 1
-pause="$job/bridge/examples/scale-down/04-motivation/06-ag-rs-pause"
+experiment="$job/bridge/examples/scale-down/04-motivation/06-ag-rs-pause/$profile"
 if [[ $profile == flag-kernel ]]; then
+    experiment="$job/bridge/examples/scale-down/05-design/01-bitmap"
+    export BITMAP_GPUS="$gpus" BITMAP_NODE=0 BITMAP_NODES=1
     EXPECTED_BRIDGE_SHA=$(git -C "$job/bridge" rev-parse HEAD)
     export EXPECTED_BRIDGE_SHA
 fi
 if [[ ( $profile == unroll || $profile == flag-kernel ) && $phase == post ]]; then
     [[ $SLURM_JOB_PARTITION == cpu ]]
     sha256sum --quiet -c sdk.sha256 extensions.sha256
-    bash "$pause/$profile/common.sh" h800 post "$job" "$job/$profile"
+    bash "$experiment/common.sh" h800 post "$job" "$job/$profile"
     sha256sum --quiet -c sources.sha256 sdk.sha256 extensions.sha256
     stage complete
     exit 0
@@ -73,10 +77,13 @@ if [[ $phase == build ]]; then
     bash bridge/install/install-nccl-2.32.3-persistent-multimem-ag-rs-search.sh \
         --arch sm_90 --jobs 8 --bitmap-probe --dest "$job/sdk" --host-test
     stage probe-build
-    nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -DBITMAP_GPUS="$gpus" -I"$prefix/include" -I"$job/sdk/src/include" \
-        "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
-        -L"$CUDA_HOME/lib64/stubs" -lcuda -o "$job/latency"
-    sha256sum "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2" "$job/latency" "$patch" >sdk.sha256
+    sha256sum "$prefix/include/nccl.h" "$prefix/lib/libnccl.so.2" "$patch" >sdk.sha256
+    if [[ $profile != flag-kernel ]]; then
+        nvcc -std=c++17 -O3 -arch=sm_90 --cudart=shared -DBITMAP_GPUS="$gpus" -I"$prefix/include" -I"$job/sdk/src/include" \
+            "$job/bridge/$suite/latency.cu" -L"$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lnccl \
+            -L"$CUDA_HOME/lib64/stubs" -lcuda -o "$job/latency"
+        sha256sum "$job/latency" >>sdk.sha256
+    fi
     export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$job/stubs"
 else
     [[ $phase == gpu && $SLURM_JOB_PARTITION == normal ]]
@@ -123,7 +130,7 @@ grep -Fx 'ninja: no work to do.' "$job/$SLURM_JOB_ID-reuse.log"
 verify
 if [[ $profile == unroll || $profile == flag-kernel ]]; then
     stage "$profile-$phase"
-    bash "$pause/$profile/common.sh" h800 "$phase" "$job" "$job/$profile"
+    bash "$experiment/common.sh" h800 "$phase" "$job" "$job/$profile"
     verify
     stage "$phase-complete"
     exit 0

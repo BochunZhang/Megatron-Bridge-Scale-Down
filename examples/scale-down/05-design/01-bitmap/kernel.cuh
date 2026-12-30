@@ -1,8 +1,8 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Included by the patched copy of latency.cu only.
+// Included by bitmap.cu after the shared AG helpers.
 extern "C" int ncclMultimemProbeUnroll();
-static_assert(BITMAP_UNROLL == 8 && N == 4 && Bytes == (128ull << 20));
+static_assert(BITMAP_UNROLL == 8 && Bytes == (128ull << 20));
 static_assert(CUDA_VERSION == 13000);
 
 namespace {
@@ -23,7 +23,7 @@ void primePlaceholder(Rank& r, Control* device, int phase) {
     ready.jitter = 250000;
     CUDA(cudaMemcpyAsync(device, &ready, sizeof(ready), cudaMemcpyHostToDevice, r.control));
     for (bool stamp : {false, true}) {
-      waitWorkers<<<1,32,0,r.control>>>(device,1,stamp,60,r.flag,SetPath::Stream);
+      waitWorkers<<<1,32,0,r.control>>>(device,1,stamp,Workers,r.flag,SetPath::Stream);
       CUDA(cudaGetLastError());
       CUDA(cudaStreamSynchronize(r.control));
       Control check{};
@@ -55,9 +55,7 @@ void primePlaceholder(Rank& r, Control* device, int phase) {
 void kernelSweep(Team& team, Control* control, Ping* clock, FILE* events, FILE* flags,
                  int ctas, const std::string& root, int phase) {
   CHECK(ctas == 4 && ncclMultimemProbeUnroll() == 8 && phase >= 0 && phase <= 3);
-  const SweepCase shared{ctas, 15, BitmapRoute::Controller, true};
-  const Policy mode{"shared15-v5", 0, false, BitmapRead::VolatileNoFence, false, false, true, true};
-  primePlaceholder(team[0], control, phase);
+  if (!firstRank) primePlaceholder(team[0], control, phase);
   FILE* plan = std::fopen((root + "plan.txt").c_str(), "r");
   CHECK(plan);
   struct Point { unsigned path, cycles; int repeat; unsigned jitter, seed; };
@@ -66,11 +64,11 @@ void kernelSweep(Team& team, Control* control, Ping* clock, FILE* events, FILE* 
   int fields;
   auto run = [&](int rep) {
     for (bool timed : {true, false})
-      trial(team, control, clock, timed ? events : flags, rep, false, p.cycles,
-            mode, p.jitter, p.seed, false, timed, &shared, SetPath(p.path));
+      trial(team, control, clock, timed ? events : flags, rep, p.cycles,
+            p.jitter, p.seed, timed, SetPath(p.path));
   };
   while ((fields = std::fscanf(plan, "%u %u %d %u %u", &p.path, &p.cycles, &p.repeat, &p.jitter, &p.seed)) == 5) {
-    CHECK(p.repeat >= 0 && p.jitter >= 250000 && p.jitter <= 300000);
+    CHECK(p.repeat >= 0 && p.jitter >= (N==2 ? 50000 : 250000) && p.jitter <= (N==2 ? 60000 : 300000));
     CHECK(p.cycles == 0 || p.cycles == 768 || p.cycles == 512 || p.cycles == 576);
     CHECK((phase == 0 && (p.path == 0 || p.path == 2 || p.path == 3 || p.path == 4)) ||
           (phase == 1 && p.path == 4) || (phase == 2 && p.path == 5) || (phase == 3 && p.path == 6));

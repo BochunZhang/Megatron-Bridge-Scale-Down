@@ -12,19 +12,23 @@ import random
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from statistics import median
 
 
 HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("flag_fence", HERE.parent / "flag-fence/measure.py")
+PAUSE = HERE.parents[1] / "04-motivation/06-ag-rs-pause"
+SPEC = importlib.util.spec_from_file_location("flag_fence", PAUSE / "flag-fence/measure.py")
 fence = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fence)
 LOG = logging.getLogger(__name__)
 CYCLES = (0, 768, 512, 576)
 STAGES = {"native": {0: "A", 2: "C", 3: "D", 4: "K"}, "loaded": {4: "L"}, "injected": {5: "N"}, "tail": {6: "T"}}
 REPEATS = 32
+WORKERS = 4 * 15
+SHARD_BYTES = 128 << 20
 METRICS = (
     "local",
     "group",
@@ -51,19 +55,21 @@ FALLBACK = "h800-unsupported-use-C"
 TAIL_METRICS = ("on_to_local", "on_to_foreground")
 
 
-def _plan(stage):
+def _plan(stage, *, gpus=4):
     for batch in (CYCLES[:2], CYCLES[2:]):
         for i in range(REPEATS):
             rng = random.Random(20261230 + i)
-            jitter, seed = rng.randint(250000, 300000), rng.getrandbits(32)
+            # With only one peer AG can finish before the four-GPU trigger.
+            jitter = rng.randint(50000, 60000) if gpus == 2 else rng.randint(250000, 300000)
+            seed = rng.getrandbits(32)
             order = [(path, c) for path in STAGES[stage] for c in batch]
             rng.shuffle(order)
             for path, c in order:
                 yield path, c, i, jitter, seed
 
 
-def _text(stage):
-    return "".join(" ".join(map(str, p)) + "\n" for p in _plan(stage))
+def _text(stage, *, gpus=4):
+    return "".join(" ".join(map(str, p)) + "\n" for p in _plan(stage, gpus=gpus))
 
 
 def _check_wait_exit(sass, site):
@@ -86,7 +92,7 @@ def _check_wait_exit(sass, site):
         raise ValueError("Incorrect waitWorkers Stream exit")
 
 
-def _check_log(log, stage, *, sass=None):
+def _check_log(log, stage, *, gpus=4, sass=None, peers=()):
     lines = log.splitlines()
     phase = list(STAGES).index(stage)
     expected = int(stage in ("injected", "tail"))
@@ -116,12 +122,27 @@ def _check_log(log, stage, *, sass=None):
         ):
             raise ValueError("Incorrect T target order")
         _check_wait_exit(sass or "", on)
-    if [x for x in lines if x.startswith("VERIFIED phase=")] != [
-        f"VERIFIED phase={phase} path={p} cycles={c} repeat={i}" for p, c, i, _, _ in _plan(stage)
-    ]:
-        raise ValueError("Launch sequence mismatch")
-    devices = [x for x in lines if x.startswith("DEVICE_UUID ")]
-    if len(devices) != 4 or len({s.split()[-1] for s in devices}) != 4:
+    launches = [f"VERIFIED phase={phase} path={p} cycles={c} repeat={i}" for p, c, i, _, _ in _plan(stage, gpus=gpus)]
+    devices = []
+    local = gpus // (1 + len(peers))
+    for node, report in enumerate((log, *peers)):
+        records = report.splitlines()
+        if [x for x in records if x.startswith("VERIFIED phase=")] != launches:
+            raise ValueError(f"Launch sequence mismatch on node {node}")
+        if node and (
+            records.count("BITMAP_OUTPUTS_VERIFIED") != 1
+            or any(x.startswith(("NVBIT_", "PLACEHOLDER_VERIFIED", "WAIT_EXIT_VERIFIED")) for x in records)
+        ):
+            raise ValueError(f"Unexpected instrumentation or incomplete run on node {node}")
+        if peers:
+            geometry = [s for s in records if s.startswith("BITMAP_MEASURE_START ")]
+            if len(geometry) != 1 or not geometry[0].endswith(f" gpus={gpus} local={local} first={node * local}"):
+                raise ValueError(f"Topology mismatch on node {node}")
+        ids = [x for x in records if x.startswith("DEVICE_UUID ")]
+        if [x.split()[1] for x in ids] != [str(node * local + i) for i in range(local)]:
+            raise ValueError(f"Incorrect global rank inventory on node {node}")
+        devices.extend(ids)
+    if len(devices) != gpus or len({s.split()[-1] for s in devices}) != gpus:
         raise ValueError("Incomplete GPU inventory")
     return devices
 
@@ -158,19 +179,20 @@ def _edges(rows):
     )
 
 
-def _read(root, stage):
+def _read(root, stage, *, gpus):
     folder = root / stage
-    if (folder / "plan.txt").read_text() != _text(stage):
+    if (folder / "plan.txt").read_text() != _text(stage, gpus=gpus):
         raise ValueError("Plan changed")
     previous = 0
     with (folder / "flag.csv").open() as f, (folder / "events.csv").open() as e:
         flags, events = csv.DictReader(f), csv.DictReader(e)
-        for point in _plan(stage):
+        for point in _plan(stage, gpus=gpus):
             p, c, i, jitter, seed = point
-            raw = fence._take(flags, 240, point)
-            ranks = fence._take(events, 4, point)
-            if [r["rank"] for r in ranks] != list(range(4)) or any(
-                r["checks"] < 32768 - 60 or r["polls"] < 4 or not 0 < r["event_ms"] < math.inf for r in ranks
+            raw = fence._take(flags, gpus * WORKERS, point)
+            ranks = fence._take(events, gpus, point)
+            if [r["rank"] for r in ranks] != list(range(gpus)) or any(
+                r["checks"] < SHARD_BYTES // 4096 - WORKERS or r["polls"] < 4 or not 0 < r["event_ms"] < math.inf
+                for r in ranks
             ):
                 raise ValueError("Bad quiet replay")
             row = dict(
@@ -181,7 +203,7 @@ def _read(root, stage):
                 seed=seed,
                 ms=max(r["event_ms"] for r in ranks),
             )
-            row.update(fence._timing(raw))
+            row.update(fence._timing(raw, gpus=gpus))
             row.update(_edges(raw))
             row["local_minus_fg"] = row["local"] - row["foreground"]
             row["group_minus_fg"] = row["group"] - row["foreground"]
@@ -202,7 +224,7 @@ def _stats(records, fields):
     return result
 
 
-def _tables(root, rows):
+def _tables(root, rows, *, gpus):
     stages = {r["arm"] for r in rows}
     metrics = METRICS + TAIL_METRICS if "T" in stages else METRICS
     if "T" in stages:
@@ -225,7 +247,7 @@ def _tables(root, rows):
                     cycles=c,
                     arm=arm,
                     n=len(replays),
-                    bus_GBps=fence.sweep.BUS_MB / ms,
+                    bus_GBps=(gpus - 1) * SHARD_BYTES / 1e6 / ms,
                     retention_pct=100 * base / ms,
                     within_10=sum(r["local"] < 10 for r in replays),
                     local_after_fg=sum(r["local_minus_fg"] > 0 for r in replays),
@@ -234,7 +256,7 @@ def _tables(root, rows):
                     **_stats(replays, metrics),
                 )
             )
-        for a, b in ("AD", "CD", "DK", "KL", "LN", "AN", "CN", "KN", "NT", "CT", "DT", "AT"):
+        for a, b in ("AD", "CD", "DK", "KL", "LN", "AN", "CN", "KN", "NT", "CT", "DT", "AT", "DN"):
             if a not in by_arm or b not in by_arm:
                 continue
             deltas = []
@@ -252,6 +274,8 @@ def _tables(root, rows):
                 )
             )
     for name, data in (("trials", rows), ("summary", summary), ("paired", paired)):
+        for row in data:
+            row["gpus"] = gpus
         fence.sweep._write(root / f"{name}.csv", data)
 
 
@@ -275,12 +299,86 @@ def _unsupported(device, stage, log):
     )
 
 
+def _suffix(node: int) -> str:
+    return f"-node{node}" if node else ""
+
+
+def _publish(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    tmp.rename(path)
+
+
+def _launch(root: Path, stage: str, *, node: int, nodes: int, gpus: int) -> None:
+    """Run one process per host. Only the rank-0 process loads the NVBit tool."""
+    folder = root / stage
+    plan = folder / "plan.txt"
+    expected = _text(stage, gpus=gpus)
+    deadline = time.monotonic() + int(os.getenv("BITMAP_SYNC_TIMEOUT", "1800"))
+    if not node:
+        folder.mkdir()
+        _publish(plan, expected)
+    while not plan.exists():
+        if (root / "gpu.rc").exists() or time.monotonic() >= deadline:
+            raise RuntimeError(f"Missing publisher plan for {stage}")
+        time.sleep(0.2)
+    if plan.read_text() != expected:
+        raise ValueError("Node schedules differ")
+    phase = list(STAGES).index(stage)
+    env = dict(os.environ, BITMAP_STAGE=str(folder), BITMAP_NODE=str(node))
+    env.pop("LD_PRELOAD", None)
+    if phase and not node:
+        env["LD_PRELOAD"] = str(root / "pause.so")
+    returns = [folder / f"return{_suffix(i)}.txt" for i in range(nodes)]
+    exits = [root / f"gpu{_suffix(i)}.rc" for i in range(nodes)]
+
+    def failed() -> bool:
+        return any(
+            int(code.read_text()) != 0 if code.exists() else exited.exists()
+            for code, exited in zip(returns, exits, strict=True)
+        )
+
+    command = [str(root / "u8/latency"), "--red", str(folder), "4", str(phase)]
+    LOG.info("START %s node=%d", stage, node)
+    with (
+        (folder / f"run{_suffix(node)}.log").open("x") as out,
+        subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env=env) as proc,
+    ):
+        while proc.poll() is None:
+            if failed():
+                proc.kill()
+                break
+            time.sleep(0.2)
+        _publish(returns[node], f"{proc.wait()}\n")
+    if nodes > 1:
+        deadline = time.monotonic() + int(os.getenv("BITMAP_SYNC_TIMEOUT", "1800"))
+        while not all(p.exists() for p in returns):
+            if time.monotonic() >= deadline or failed():
+                raise RuntimeError(f"Node failure or missing process in {folder}")
+            time.sleep(0.2)
+        if any(int(p.read_text()) for p in returns):
+            raise RuntimeError(f"Distributed {stage} failed in {folder}")
+
+
 def _collect(root, run):
     device = (root / "device.txt").read_text().strip()
+    # The original six- and seven-arm archives predate the topology manifest.
+    topology = root / "topology.txt"
+    gpus, nodes = map(int, topology.read_text().split()) if run or topology.exists() else (4, 1)
+    node = int(os.getenv("BITMAP_NODE", "0")) if run else 0
+    if (
+        gpus not in (2, 4, 8, 16, 32, 64)
+        or not 0 <= node < nodes
+        or gpus % nodes
+        or gpus // nodes > 8
+        or device not in ("h800", "gb200")
+        or (device == "h800" and nodes != 1)
+    ):
+        raise ValueError("Invalid GPU topology")
     devices = None
     rows = []
     status = "complete"
-    for phase, stage in enumerate(STAGES):
+    for stage in STAGES:
         folder = root / stage
         if (
             stage == "tail"
@@ -294,20 +392,9 @@ def _collect(root, run):
             # Only the original six-arm archive can legitimately lack T.
             break
         if run:
-            folder.mkdir()
-            (folder / "plan.txt").write_text(_text(stage))
-            env = os.environ.copy()
-            if phase:
-                env["LD_PRELOAD"] = str(root / "pause.so")
-            LOG.info("START %s device=%s", stage, device)
-            with (folder / "run.log").open("x") as out:
-                proc = subprocess.run(
-                    [str(root / "u8/latency"), "--red", str(folder), "4", str(phase)],
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                )
-            (folder / "return.txt").write_text(f"{proc.returncode}\n")
+            _launch(root, stage, node=node, nodes=nodes, gpus=gpus)
+            if node:
+                continue
         log = (folder / "run.log").read_text(errors="replace")
         if int((folder / "return.txt").read_text()):
             if not _unsupported(device, stage, log):
@@ -315,13 +402,22 @@ def _collect(root, run):
             status = FALLBACK
             LOG.warning("%s: %s", stage, status)
             break
-        ids = _check_log(log, stage, sass=(root / "latency.sass").read_text() if stage == "tail" else None)
+        peers = []
+        for peer in range(1, nodes):
+            if int((folder / f"return-node{peer}.txt").read_text()):
+                raise RuntimeError(f"Failed worker on node {peer}")
+            peers.append((folder / f"run-node{peer}.log").read_text(errors="replace"))
+        ids = _check_log(
+            log, stage, gpus=gpus, peers=peers, sass=(root / "latency.sass").read_text() if stage == "tail" else None
+        )
         if devices and ids != devices:
             raise ValueError("Device order changed")
         devices = ids
-        rows.extend(_read(root, stage))
-        _tables(root, rows)
+        rows.extend(_read(root, stage, gpus=gpus))
         LOG.info("VERIFIED %s cumulative_pairs=%d", stage, len(rows))
+    if node:
+        return
+    _tables(root, rows, gpus=gpus)
     if run:
         (root / "status.txt").write_text(status + "\n")
     elif (root / "status.txt").read_text().strip() != status:
@@ -344,7 +440,7 @@ def _package(root):
 
 
 def main(phase: str, root: Path) -> None:
-    """Collect on four GPUs, package on CPU, or recompute in a copy of the extracted ZIP."""
+    """Collect on the configured GPUs, package on CPU, or recompute from an extracted ZIP."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if phase not in ("gpu", "post", "analyze"):
         raise ValueError(phase)

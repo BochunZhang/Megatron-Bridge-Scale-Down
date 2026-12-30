@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host validation for standalone and dynamic GPU pause markers."""
 
+import csv
 import importlib.util
+import os
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 
-SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/04-motivation/06-ag-rs-pause/flag-kernel"
+SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/05-design/01-bitmap"
 pytestmark = pytest.mark.unit
 
 
@@ -118,6 +122,25 @@ def test_injection_proof(bench):
         bench._check_log(log.replace("value=0", "value=1"), "injected")
     with pytest.raises(ValueError, match="placeholder"):
         bench._check_log(log.replace("clear=1", "clear=0"), "injected")
+    publisher = log + "\nBITMAP_MEASURE_START epoch=1 gpus=8 local=4 first=0"
+    worker = "\n".join(
+        [
+            "BITMAP_MEASURE_START epoch=1 gpus=8 local=4 first=4",
+            *(f"DEVICE_UUID {i} uuid{i}" for i in range(4, 8)),
+            *(s for s in log.splitlines() if s.startswith("VERIFIED phase=")),
+            "BITMAP_OUTPUTS_VERIFIED",
+        ]
+    )
+    assert len(bench._check_log(publisher, "injected", peers=[worker], gpus=8)) == 8
+    for invalid in (
+        worker.replace("first=4", "first=0"),
+        worker.replace("uuid4", "uuid0"),
+        worker.replace("DEVICE_UUID 5", "DEVICE_UUID 1"),
+        worker.replace("BITMAP_OUTPUTS_VERIFIED", ""),
+        worker + "\nNVBIT_PAUSE_TOOL_LOADED",
+    ):
+        with pytest.raises(ValueError):
+            bench._check_log(publisher, "injected", peers=[invalid], gpus=8)
 
 
 def test_fallback_scoped_to_unsupported_hopper(bench):
@@ -127,3 +150,125 @@ def test_fallback_scoped_to_unsupported_hopper(bench):
     assert not bench._unsupported("h800", "native", marker)
     assert not bench._unsupported("h800", "injected", "Worker handshake timeout")
     assert not bench._unsupported("h800", "injected", f"PLACEHOLDER_VERIFIED\n{marker}")
+
+
+@pytest.mark.parametrize("gpus,nodes", [(2, 1), (4, 1), (8, 2), (16, 4), (32, 8), (64, 16)])
+def test_topology_dry_run(gpus, nodes, tmp_path):
+    run = tmp_path / "probe"
+    result = subprocess.run(
+        ["bash", str(SUITE / "gb200.sh"), "a" * 40, str(run), "--dry-run", "--gpu", str(gpus), "--nnode", str(nodes)],
+        env=dict(os.environ, NODE_RANK=str(nodes - 1)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"ranks={gpus - gpus // nodes}..{gpus - 1}" in result.stdout
+    assert f"workers={gpus * 60}" in result.stdout
+    assert not run.exists()
+
+
+@pytest.mark.parametrize("gpus,nodes,rank", [(1, 1, 0), (8, 3, 0), (8, 2, 2), (32, 1, 0), (128, 32, 0)])
+def test_reject_bad_topology(gpus, nodes, rank):
+    cmd = ["bash", str(SUITE / "gb200.sh"), "--dry-run", "--gpu", str(gpus), "--nnode", str(nodes)]
+    assert subprocess.run(cmd, env=dict(os.environ, NODE_RANK=str(rank)), capture_output=True).returncode == 2
+
+
+@pytest.mark.parametrize("gpus", [2, 8, 32])
+def test_global_worker_and_event_coverage(bench, gpus):
+    point = next(bench._plan("tail", gpus=gpus))
+    _, _, _, jitter, _ = point
+    assert 50000 <= jitter <= 60000 if gpus == 2 else 250000 <= jitter <= 300000
+    rows = []
+    for rank in range(gpus):
+        skew = rank * 1000000
+        for warp in range(60):
+            completed = 1 + (32767 - warp) // 60
+            rows.append(
+                dict(
+                    rank=rank,
+                    warp=warp,
+                    pre_lo=-skew,
+                    post_lo=-skew,
+                    pre_hi=-skew,
+                    post_hi=-skew,
+                    completed=completed,
+                    reads=completed,
+                    abort_reads=0,
+                    tile=7,
+                    resumed_tile=7,
+                    path=6,
+                    pre_write=1000,
+                    work_begin=4000,
+                    work_end=504000,
+                    observed=1200,
+                    post_write=1150,
+                    or_begin=1300,
+                    or_end=1400,
+                    and_begin=504100,
+                    and_end=504200,
+                    shared_begin=skew + 1500,
+                    shared_end=skew + 1510,
+                    last=skew + 1600,
+                    seen=skew + 2000 + 100 * rank + warp,
+                    resume=skew + 505000,
+                    next=skew + 506000,
+                )
+            )
+    result = bench.fence._timing(rows, gpus=gpus)
+    assert result["local"] == 1.059
+    assert result["group"] == (1059 + 100 * (gpus - 1)) / 1000
+    assert result["recovery"] == 2
+    with pytest.raises(ValueError, match="coverage"):
+        bench.fence._timing(rows[:-60], gpus=gpus)
+    rows[-1]["rank"] = 0
+    with pytest.raises(ValueError, match="coverage"):
+        bench.fence._timing(rows, gpus=gpus)
+
+
+def test_compare_all_publication_paths_and_scale_bus_bytes(bench, tmp_path):
+    rows = []
+    for arm in "ACDNT":
+        for c in bench.CYCLES:
+            for i in range(bench.REPEATS):
+                row = dict.fromkeys(bench.METRICS, 1.0)
+                rows.append(dict(row, arm=arm, cycles=c, repeat=i, seed=i, jitter=270000, ms=2, resume_margin_lo=1))
+    bench._tables(tmp_path, rows, gpus=8)
+    with (tmp_path / "summary.csv").open() as f:
+        for row in csv.DictReader(f):
+            assert row["gpus"] == "8"
+            assert float(row["bus_GBps"]) == 7 * (128 << 20) / 2e6
+    with (tmp_path / "paired.csv").open() as f:
+        gains = {r["gain"] for r in csv.DictReader(f)}
+    assert {"C-D", "C-N", "C-T", "D-N", "D-T", "N-T"} <= gains
+
+
+def test_multiple_hosts_share_plan_and_only_root_loads_nvbit(bench, tmp_path, monkeypatch):
+    monkeypatch.setenv("BITMAP_SYNC_TIMEOUT", "5")
+    monkeypatch.setenv("LD_PRELOAD", "foreign.so")
+    observed = {}
+
+    class FakeProcess:
+        def __init__(self, command, *, env, stdout, stderr):
+            node = int(env["BITMAP_NODE"])
+            assert env["BITMAP_STAGE"] == str(tmp_path / "tail")
+            assert Path(command[2], "plan.txt").read_text() == bench._text("tail", gpus=8)
+            observed[node] = env.get("LD_PRELOAD")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def poll(self):
+            return 0
+
+        wait = poll
+
+    monkeypatch.setattr(bench.subprocess, "Popen", FakeProcess)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(bench._launch, tmp_path, "tail", node=i, nodes=2, gpus=8) for i in (1, 0)]
+        for task in tasks:
+            task.result()
+    assert observed == {0: str(tmp_path / "pause.so"), 1: None}
+    assert (tmp_path / "tail/return-node1.txt").read_text() == "0\n"

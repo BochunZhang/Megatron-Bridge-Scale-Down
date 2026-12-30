@@ -17,6 +17,9 @@ profile=full
 if [[ $# == 8 && $8 =~ ^--(cost|baseline|flag|fence|warp|t50|t50-wide|red|unroll|flag-kernel)$ ]]; then
     gpus=4
     profile=${8#--}
+elif [[ $# == 9 && $8 == --flag-kernel && $9 =~ ^(2|4|8)$ ]]; then
+    gpus=$9
+    profile=flag-kernel
 elif (( $# != 7 )); then
     [[ $# == 9 && $8 == --smoke && $9 =~ ^(4|8)$ ]] || { echo "Expected [--smoke 4|8 | --cost | --baseline | --flag | --fence | --warp | --t50 | --t50-wide | --red | --unroll | --flag-kernel]" >&2; exit 2; }
     gpus=$9

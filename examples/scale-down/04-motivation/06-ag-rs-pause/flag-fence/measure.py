@@ -88,9 +88,9 @@ def _take(reader, n, point):
     return rows
 
 
-def _timing(rows):
+def _timing(rows, *, gpus=4):
     # Reuse coverage, cursor, pause, clock and output-order checks. Discard the old midpoint stop.
-    checked = sweep._timing(rows, 8, 4)
+    checked = sweep._timing(rows, 8, 4, gpus=gpus)
     h = rows[0]
     pre = h["pre_write"]
     obs, post, start = h["observed"], h["post_write"], h["or_begin"]

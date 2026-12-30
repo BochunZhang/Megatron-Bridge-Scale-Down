@@ -1,5 +1,7 @@
 # GB200 四卡 Shared15 响应测试
 
+比较前序 kernel 源码置位、NVBit 前序出口或前台入口插桩、独立 kernel 发布 flag，请用 [bitmap 多卡测量](../../05-design/01-bitmap/README.md)。
+
 比较 1、2、4、8 路展开并分别搜索暂停周期，请使用 [GB200 与 H800 四卡实验入口](unroll/README.md)。本页原始实验保持 8 路展开。
 
 使用单节点四张同一 NVLink 域的 GB200，单进程运行。请先取得节点分配，保留调度器设定的 CUDA_VISIBLE_DEVICES。不要用四个进程启动。需要 Bash、Git、GNU make、G++、Python 3.10+、支持 sm_100a 的 CUDA 开发工具链和驱动。采集另需带 GPU Metrics 权限的 Nsight Systems。避免其他负载或采样器共用 GPU。
