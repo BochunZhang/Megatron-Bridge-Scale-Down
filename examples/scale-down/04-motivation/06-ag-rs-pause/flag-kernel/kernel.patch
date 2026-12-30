@@ -9,7 +9,7 @@
 @@ -115,2 +119 @@
 -enum class SetPath : unsigned { Stream, Release, Relaxed };
 -enum class Bracket { None, Empty, Write };
-+enum class SetPath : unsigned { Stream, Release, Relaxed, Standalone, Both, Injected };
++enum class SetPath : unsigned { Stream, Release, Relaxed, Standalone, Both, Injected, InjectedTail };
 @@ -152,7 +155,2 @@
 -// The write is ordered between the last ready timestamp and the first
 -// foreground timestamp. There is deliberately no pause ACK dependency.
@@ -47,7 +47,7 @@
 +  if(path==SetPath::Both) {
 +    independentFlag<<<1,1,0,r.control>>>(r.flag,0,&c->off);
 +    CUDA(cudaGetLastError());
-+  } else if(path!=SetPath::Injected) writeFlag(r,0);
++  } else if(path!=SetPath::Injected && path!=SetPath::InjectedTail) writeFlag(r,0);
 @@ -385 +385 @@
 -            SetPath path=SetPath::Stream,Bracket bracket=Bracket::None) {
 +            SetPath path=SetPath::Stream) {
@@ -63,8 +63,8 @@
 @@ -469,2 +469,10 @@
 -    if(path==SetPath::Stream) CHECK(!c.postWrite);
 -    else CHECK(c.postWrite>=c.set[0] && c.postWrite<=c.set[1]);
-+    const bool markOn=path==SetPath::Standalone || path==SetPath::Both || path==SetPath::Injected;
-+    const bool markOff=path==SetPath::Both || path==SetPath::Injected;
++    const bool markOff=path==SetPath::Both || path==SetPath::Injected || path==SetPath::InjectedTail;
++    const bool markOn=markOff || path==SetPath::Standalone;
 +    CHECK(c.on.hits==unsigned(markOn) && c.off.hits==unsigned(markOff));
 +    CHECK(bool(c.postWrite)==(path==SetPath::Relaxed));
 +    if(markOn) {

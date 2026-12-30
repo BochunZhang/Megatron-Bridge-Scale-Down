@@ -8,7 +8,7 @@ struct FlagEdge {
   unsigned hits;
 };
 
-// Exactly one writer in a single-thread launch. Neither the caller nor the
+// Exactly one writer per transition. Neither the caller nor the
 // controller uses the request word to publish any other data.
 __device__ __forceinline__ void markFlag(unsigned* flag, unsigned value, FlagEdge* edge) {
   uint64_t begin, end;

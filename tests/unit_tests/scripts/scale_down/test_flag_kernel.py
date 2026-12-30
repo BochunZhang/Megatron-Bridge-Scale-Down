@@ -37,7 +37,7 @@ def test_matching_and_coverage(bench):
             assert identities.setdefault(i, (jitter, seed)) == (jitter, seed)
 
 
-@pytest.mark.parametrize("path", [3, 4, 5])
+@pytest.mark.parametrize("path", [3, 4, 5, 6])
 def test_store_edges(bench, path):
     off = path != 3
     sample = dict(
@@ -62,6 +62,42 @@ def test_store_edges(bench, path):
         bench._edges([dict(sample, clear_begin=502400)])
     with pytest.raises(ValueError, match="entry"):
         bench._edges([dict(sample, set_begin=2480)])
+    with pytest.raises(ValueError, match="entry"):
+        bench._edges([dict(sample, observed=2300)])
+    assert bench._edges([dict(sample, observed=2420)])["on_to_observe"] == 0.02
+
+
+def test_tail_exit_and_warmup(bench):
+    sass = """Function : _Z11waitWorkersE
+    /*0010*/ @P0 EXIT ;
+    /*0020*/ STG.E.64 [R2.64+0x4], R6 ;
+    /*0030*/ @!P0 EXIT ;
+    /*0040*/ STG.E.64 [R2.64+0x2c], R4 ;
+    /*0050*/ EXIT ;
+    """
+    log = "\n".join(
+        [
+            "NVBIT_PAUSE_TOOL_LOADED",
+            "NVBIT_TARGET waitWorkers",
+            "NVBIT_SITE value=1 offset=30 sass=@!P0 EXIT ;",
+            "WAIT_EXIT_VERIFIED stamp=0 flag=0 set=0",
+            "WAIT_EXIT_VERIFIED stamp=1 flag=1 set=1",
+            "NVBIT_TARGET pausePlaceholder",
+            "NVBIT_SITE value=0 offset=f0 sass=EXIT ;",
+            "PLACEHOLDER_VERIFIED phase=3 set=1 clear=1",
+            *(f"DEVICE_UUID {i} uuid{i}" for i in range(4)),
+            *(f"VERIFIED phase=3 path={p} cycles={c} repeat={i}" for p, c, i, _, _ in bench._plan("tail")),
+            "BITMAP_OUTPUTS_VERIFIED",
+        ]
+    )
+    assert len(bench._check_log(log, "tail", sass=sass)) == 4
+    for wrong in ("10", "50"):
+        with pytest.raises(ValueError, match="Stream exit"):
+            bench._check_log(log.replace("offset=30", f"offset={wrong}"), "tail", sass=sass)
+    with pytest.raises(ValueError, match="negative control"):
+        bench._check_log(log.replace("flag=0 set=0", "flag=1 set=1"), "tail", sass=sass)
+    with pytest.raises(ValueError, match="target"):
+        bench._check_log(log.replace("TARGET waitWorkers", "TARGET pausePlaceholder"), "tail", sass=sass)
 
 
 def test_injection_proof(bench):

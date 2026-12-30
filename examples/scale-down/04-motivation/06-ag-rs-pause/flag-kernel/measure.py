@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import zipfile
@@ -22,7 +23,7 @@ fence = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fence)
 LOG = logging.getLogger(__name__)
 CYCLES = (0, 768, 512, 576)
-STAGES = {"native": {0: "A", 2: "C", 3: "D", 4: "K"}, "loaded": {4: "L"}, "injected": {5: "N"}}
+STAGES = {"native": {0: "A", 2: "C", 3: "D", 4: "K"}, "loaded": {4: "L"}, "injected": {5: "N"}, "tail": {6: "T"}}
 REPEATS = 32
 METRICS = (
     "local",
@@ -47,6 +48,7 @@ METRICS = (
     "work",
 )
 FALLBACK = "h800-unsupported-use-C"
+TAIL_METRICS = ("on_to_local", "on_to_foreground")
 
 
 def _plan(stage):
@@ -64,19 +66,56 @@ def _text(stage):
     return "".join(" ".join(map(str, p)) + "\n" for p in _plan(stage))
 
 
-def _check_log(log, stage):
+def _check_wait_exit(sass, site):
+    """Cross-check the dynamically chosen offset against the uninstrumented executable."""
+    sections = [s for s in sass.split("Function : ") if "11waitWorkersE" in s.split("\n", 1)[0]]
+    if len(sections) != 1:
+        raise ValueError("Missing or ambiguous waitWorkers SASS")
+    code = re.findall(r"/\*([0-9a-fA-F]+)\*/\s*([^;\n]+);", sections[0])
+    exits = [
+        int(offset, 16)
+        for i, (offset, instruction) in enumerate(code)
+        if 0 < i < len(code) - 2
+        and re.fullmatch(r"@!?P\d+\s+EXIT", instruction.strip())
+        and code[i - 1][1].startswith("STG.E.64 ")
+        and code[i + 1][1].startswith("STG.E.64 ")
+        and code[i + 2][1].strip() == "EXIT"
+    ]
+    match = re.search(r"offset=([0-9a-fA-F]+)\s+sass=.*\bEXIT\b", site)
+    if not match or exits != [int(match[1], 16)]:
+        raise ValueError("Incorrect waitWorkers Stream exit")
+
+
+def _check_log(log, stage, *, sass=None):
     lines = log.splitlines()
     phase = list(STAGES).index(stage)
-    expected = int(stage == "injected")
+    expected = int(stage in ("injected", "tail"))
     if f"PLACEHOLDER_VERIFIED phase={phase} set={expected} clear={expected}" not in lines:
         raise ValueError("Missing placeholder check")
     if lines.count("BITMAP_OUTPUTS_VERIFIED") != 1 or lines.count("NVBIT_PAUSE_TOOL_LOADED") != int(phase > 0):
         raise ValueError("Wrong tool or missing full output check")
-    if lines.count("NVBIT_TARGET pausePlaceholder") != expected:
+    targets = [x for x in lines if x.startswith("NVBIT_TARGET ")]
+    if targets != ["NVBIT_TARGET waitWorkers"] * int(stage == "tail") + ["NVBIT_TARGET pausePlaceholder"] * expected:
         raise ValueError("Unexpected instrumentation target")
     sites = [line.split()[1] for line in lines if line.startswith("NVBIT_SITE ")]
     if sites != (["value=1", "value=0"] if expected else []):
         raise ValueError("Wrong NVBit sites")
+    if stage == "tail":
+        warmup = [x for x in lines if x.startswith("WAIT_EXIT_VERIFIED ")]
+        if warmup != ["WAIT_EXIT_VERIFIED stamp=0 flag=0 set=0", "WAIT_EXIT_VERIFIED stamp=1 flag=1 set=1"]:
+            raise ValueError("Missing waitWorkers positive or negative control")
+        on, off = [x for x in lines if x.startswith("NVBIT_SITE ")]
+        if (
+            not lines.index(targets[0])
+            < lines.index(on)
+            < lines.index(warmup[0])
+            < lines.index(warmup[1])
+            < lines.index(targets[1])
+            < lines.index(off)
+            or "EXIT" not in off
+        ):
+            raise ValueError("Incorrect T target order")
+        _check_wait_exit(sass or "", on)
     if [x for x in lines if x.startswith("VERIFIED phase=")] != [
         f"VERIFIED phase={phase} path={p} cycles={c} repeat={i}" for p, c, i, _, _ in _plan(stage)
     ]:
@@ -89,15 +128,18 @@ def _check_log(log, stage):
 
 def _edges(rows):
     h = rows[0]
-    on = h["path"] in (3, 4, 5)
-    off = h["path"] in (4, 5)
+    on = h["path"] in (3, 4, 5, 6)
+    off = h["path"] in (4, 5, 6)
     fields = ("set_begin", "clear_begin", "clear_end", "set_hits", "clear_hits")
     if any(any(r[k] != h[k] for k in fields) for r in rows):
         raise ValueError("Inconsistent edges")
     if (h["set_hits"], h["clear_hits"]) != (int(on), int(off)):
         raise ValueError("Missing or duplicate store")
     if on:
-        if not h["pre_write"] <= h["set_begin"] <= h["post_write"] <= h["work_begin"]:
+        if (
+            not h["pre_write"] <= h["set_begin"] <= h["post_write"] <= h["work_begin"]
+            or h["observed"] < h["set_begin"]
+        ):
             raise ValueError("Invalid entry")
     elif h["set_begin"]:
         raise ValueError("Unexpected entry")
@@ -162,6 +204,12 @@ def _stats(records, fields):
 
 def _tables(root, rows):
     stages = {r["arm"] for r in rows}
+    metrics = METRICS + TAIL_METRICS if "T" in stages else METRICS
+    if "T" in stages:
+        for row in rows:
+            start = row["dispatch"]
+            row["on_to_local"] = row["local"] - start if start is not None else None
+            row["on_to_foreground"] = row["foreground"] - start if start is not None else None
     groups = {(r["cycles"], r["arm"], r["repeat"]): r for r in rows}
     if len(groups) != len(rows):
         raise ValueError("Duplicate trials")
@@ -183,24 +231,24 @@ def _tables(root, rows):
                     local_after_fg=sum(r["local_minus_fg"] > 0 for r in replays),
                     group_definitely_after_fg=sum(r["group_lo"] > r["foreground"] for r in replays),
                     min_resume_margin=min(r["resume_margin_lo"] for r in replays),
-                    **_stats(replays, METRICS),
+                    **_stats(replays, metrics),
                 )
             )
-        for a, b in ("AD", "CD", "DK", "KL", "LN", "AN", "CN", "KN"):
+        for a, b in ("AD", "CD", "DK", "KL", "LN", "AN", "CN", "KN", "NT", "CT", "DT", "AT"):
             if a not in by_arm or b not in by_arm:
                 continue
             deltas = []
             for x, y in zip(by_arm[a], by_arm[b], strict=True):
                 if (x["seed"], x["jitter"]) != (y["seed"], y["jitter"]):
                     raise ValueError("Unmatched pair")
-                deltas.append({k: x[k] - y[k] if x[k] is not None and y[k] is not None else None for k in METRICS})
+                deltas.append({k: x[k] - y[k] if x[k] is not None and y[k] is not None else None for k in metrics})
             paired.append(
                 dict(
                     cycles=c,
                     gain=f"{a}-{b}",
                     pairs=len(deltas),
                     local_wins=sum(d["local"] > 0 for d in deltas),
-                    **_stats(deltas, METRICS),
+                    **_stats(deltas, metrics),
                 )
             )
     for name, data in (("trials", rows), ("summary", summary), ("paired", paired)):
@@ -234,6 +282,17 @@ def _collect(root, run):
     status = "complete"
     for phase, stage in enumerate(STAGES):
         folder = root / stage
+        if (
+            stage == "tail"
+            and not run
+            and not folder.exists()
+            and (
+                "315d7c43f23db905ea2048ecd53fb7471bf2a9fd1346212b827cfcba3e16d2f9  measure.py"
+                in (root / "sources.sha256").read_text().splitlines()
+            )
+        ):
+            # Only the original six-arm archive can legitimately lack T.
+            break
         if run:
             folder.mkdir()
             (folder / "plan.txt").write_text(_text(stage))
@@ -256,7 +315,7 @@ def _collect(root, run):
             status = FALLBACK
             LOG.warning("%s: %s", stage, status)
             break
-        ids = _check_log(log, stage)
+        ids = _check_log(log, stage, sass=(root / "latency.sass").read_text() if stage == "tail" else None)
         if devices and ids != devices:
             raise ValueError("Device order changed")
         devices = ids
