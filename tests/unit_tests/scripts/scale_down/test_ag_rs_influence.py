@@ -1,0 +1,216 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU regression tests for the single-collective GB200 sweep."""
+
+import csv
+import importlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+
+pytestmark = pytest.mark.unit
+SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/06-motivation/01-ag-rs-influence-on-comp"
+
+
+@pytest.fixture
+def modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(SUITE))
+    for name in ("sweep", "analyse", "benchmark", "plot"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    loaded = [importlib.import_module(name) for name in ("sweep", "benchmark", "plot")]
+    yield loaded
+    for name in ("sweep", "analyse", "benchmark", "plot"):
+        sys.modules.pop(name, None)
+
+
+def _launch(gpus, *args):
+    return subprocess.run(
+        ["bash", SUITE / "run_gb200.sh", "--dry-run", "--gpu", str(gpus), "--nnode", str(gpus // 4), *args],
+        env=dict(os.environ, NODE_RANK="0"),
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("world,ag,rs", [(4, 4, 6), (8, 2, 4), (16, 1, 2), (32, 1, 1), (64, 1, 1)])
+def test_matrix(world, ag, rs):
+    result = _launch(world)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("AG CTA x warps/CTA = total (* model)  " + f"{ag}x16={ag * 16}*") == 5
+    assert result.stdout.count("RS CTA x warps/CTA = total (* model)  " + f"{rs}x16={rs * 16}*") == 5
+    assert result.stdout.count("1x32=32 1x30=30") == 10
+    assert result.stdout.count("1x2=2\n") == 10
+    assert result.stdout.count("--nproc_per_node=4") == 5
+    assert result.stdout.count("rank0 passive=True") == 1
+    assert result.stdout.count("--cuda-graph-trace=node") == 5
+    assert f"GEMM margin={rs}  RMSNorm margin={rs}" in result.stdout
+
+
+def test_exact_total_warps_and_odd_ctas():
+    result = _launch(8, "--variant", "gemm", "--cta", "model", "--warps", ",".join(map(str, range(16, 0, -1))))
+    assert result.returncode == 0
+    assert "2x16=32* 2x15=30 2x14=28" in result.stdout
+    assert "2x2=4 2x1=2" in result.stdout
+    result = _launch(64, "--variant", "rmsnorm", "--ag-cta", "3,7", "--rs-cta", "64", "--warps", "31,1")
+    assert result.returncode == 0
+    assert "3x31=93 3x1=3 7x31=217 7x1=7" in result.stdout
+    assert "64x31=1984 64x1=64" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "option,value", [("--warps", "33"), ("--warps", "1,1"), ("--cta", "0"), ("--rs-cta", "65"), ("--op", "ce")]
+)
+def test_reject_invalid_grid(option, value):
+    assert _launch(8, option, value).returncode != 0
+
+
+def test_ready_slots_and_missing_shards(modules):
+    sweep, bench, _ = modules
+    point = sweep.Point("ag", 2, 15, False)
+    words = [(15 << 16) + 1, (15 << 16) + 156] + [0] * 62
+    assert bench._sm_ids(words, point) == [0, 155]
+    for i, bad in [(0, 0), (1, 16 << 16), (2, 1)]:
+        broken = words.copy()
+        broken[i] = bad
+        with pytest.raises(RuntimeError):
+            bench._sm_ids(broken, point)
+    for op in ("ag", "rs"):
+        assert bench._expected(op, index=0, world=8, passive=True) == -1
+    assert bench._expected("ag", index=1, world=8, passive=True) == 2
+    assert bench._expected("rs", index=3, world=8, passive=True) == 20
+
+
+def _fixture(db, cfg):
+    # Time in ns. Fixed 10 us sampling with different response and request byte totals.
+    db.executescript("""
+    CREATE TABLE StringIds(id,value);
+    CREATE TABLE NVTX_EVENTS(text,textId,globalTid,start,end);
+    CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(globalTid,start,correlationId,nameId);
+    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(globalPid,correlationId,deviceId,graphId,graphNodeId,streamId,start,end,
+        demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,maxActiveClusters,dynamicSharedMemory);
+    CREATE TABLE TARGET_INFO_GPU(uuid,id,pwGpuId);
+    CREATE TABLE TARGET_INFO_GPU_METRICS(typeId,metricId,metricName);
+    CREATE TABLE GPU_METRICS(timestamp,typeId,metricId,value);
+    INSERT INTO TARGET_INFO_GPU VALUES ('GPU-target',2,3);
+    INSERT INTO StringIds VALUES (1,'cudaGraphLaunch_v10000'),(2,'gemm_kernel'),
+      (3,'ncclSymkDevKernel_AllGather_STMC(args)'),(4,'ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16(args)');
+    """)
+    names = [
+        "SM Active",
+        "DRAM Read",
+        "DRAM Write",
+        "C2C RX User Data",
+        "C2C TX User Data",
+        "NVLink RX Requests User Data",
+        "NVLink TX Requests User Data",
+        "NVLink RX Responses User Data",
+        "NVLink TX Responses User Data",
+    ]
+    for i, name in enumerate(names):
+        db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (259,?,?)", (i, name))
+    db.execute("INSERT INTO TARGET_INFO_GPU VALUES ('GPU-peer',3,4)")
+    for i, (op, key) in enumerate(cfg["cases"], 1):
+        base = i * 200000
+        db.execute(
+            "INSERT INTO NVTX_EVENTS VALUES (?,NULL,16777217,?,?)", (f"influence/0/{op}/{key}/0", base, base + 500)
+        )
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (16777217,?,?,1)", (base + 1, i))
+        insert = "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(16777216,?,2,?, ?,4,?,?, ?,?,1,1,?,1,1,1,1,1,76,0)"
+        duration = 40000 if op == "solo" else 60000
+        db.execute(insert, (i, i, 1, base + 10000, base + 10000 + duration, 2, 2176, 256))
+        # A second process may have identical CUDA correlation IDs.
+        db.execute(
+            "INSERT INTO NVTX_EVENTS VALUES (?,NULL,33554433,?,?)", (f"influence/1/{op}/{key}/0", base, base + 500)
+        )
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (33554433,?,?,1)", (base + 1, i))
+        peer = insert.replace("16777216,?,2", "33554432,?,3")
+        db.execute(peer, (i, i, 1, base + 10000, base + 10000 + duration, 2, 2176, 256))
+        if op == "solo":
+            continue
+        db.execute(peer, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, 1, 64))
+        if not cfg["recv_only"]:
+            db.execute(insert, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, 1, 64))
+        for t in range(base, base + 90001, 10000):
+            for j in range(len(names)):
+                value = {5: 4500000 if op == "ag" else 0, 8: 3300000 if op == "rs" else 0}.get(j, 0)
+                db.execute("INSERT INTO GPU_METRICS VALUES (?,259,?,?)", (t, j, value))
+
+
+@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only"])
+def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
+    sweep, _, plot = modules
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["sweep", "--gpu", "4", "--variant", variant, "--warps", "2", "--no-model", "--groups", "1", "--kernels", "1"],
+    )
+    cfg = sweep.configuration(sweep.arguments())
+    passive = cfg["recv_only"]
+    cfg.update(
+        rank=0,
+        local_world=2,
+        uuid="target",
+        sync="after_open_all_ctas",
+        sm_mhz_before=1800,
+        sm_mhz_after=1800,
+        nccl=[2, 32, 3],
+        nccl_sha256="fixture",
+        launches=[],
+    )
+    for op, key in cfg["cases"]:
+        ids = [9] if op != "solo" else []
+        cfg["launches"].append(
+            dict(op=op, key=key, repeat=0, sm_ids=[] if passive else ids, rank1_notifications=ids if passive else [])
+        )
+    (tmp_path / "rank0.json").write_text(json.dumps(cfg))
+    peer = dict(
+        cfg,
+        rank=1,
+        uuid="peer",
+        launches=[
+            dict(event, sm_ids=[9] if event["op"] != "solo" else [], rank1_notifications=[])
+            for event in cfg["launches"]
+        ],
+    )
+    (tmp_path / "rank1.json").write_text(json.dumps(peer))
+    path = tmp_path / "trace.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        _fixture(db, cfg)
+        db.commit()
+    monkeypatch.setattr(sys, "argv", ["plot", str(path), "-o", str(tmp_path)])
+    plot.main()
+    with (tmp_path / "summary.csv").open() as f:
+        summary = {r["op"]: r for r in csv.DictReader(f)}
+    assert float(summary["rs"]["slowdown_pct"]) == 50
+    assert float(summary["ag"]["gbps"]) == 450
+    assert float(summary["rs"]["gbps"]) == 330
+    assert int(summary["ag"]["sm_max"]) == int(not passive)
+    assert (tmp_path / "warps-bandwidth.svg").stat().st_size > 1000
+    assert (tmp_path / "bandwidth-slowdown.png").stat().st_size > 1000
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        configs = plot._metadata(tmp_path)
+        if passive:
+            rows = plot._rows(db, configs)
+            assert next(r for r in rows if r["op"] == "ag")["coverage_rank"] == 1
+            peer["launches"][1]["sm_ids"] = [17]
+            (tmp_path / "rank1.json").write_text(json.dumps(peer))
+            with pytest.raises(ValueError, match="notifications"):
+                plot._metadata(tmp_path)
+            db.execute("UPDATE GPU_METRICS SET value=300000 WHERE metricId=6")
+            with pytest.raises(ValueError, match="Unexpected rank 0"):
+                plot._rows(db, configs)
+        else:
+            db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end=start+40000 WHERE demangledName=3")
+            rows = plot._rows(db, configs)
+            assert next(r for r in rows if r["op"] == "ag")["reason"] == "uncovered"
+            db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET blockX=512 WHERE demangledName=3")
+            with pytest.raises(ValueError, match="geometry"):
+                plot._rows(db, configs)

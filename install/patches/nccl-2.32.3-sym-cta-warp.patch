@@ -1,0 +1,234 @@
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index db924347..59ce4343 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -10,4 +10,4 @@ NCCL_MAJOR   := 2
+ NCCL_MINOR   := 32
+ NCCL_PATCH   := 3
+-NCCL_SUFFIX  :=
++NCCL_SUFFIX  := -sym-cta-warp
+ PKG_REVISION := 1
+diff --git a/src/device/symmetric/all_gather.cuh b/src/device/symmetric/all_gather.cuh
+index a44f152b..da3b3c93 100644
+--- a/src/device/symmetric/all_gather.cuh
++++ b/src/device/symmetric/all_gather.cuh
+@@ -293,5 +293,5 @@ __device__ __forceinline__ void ncclSymkRun_AllGather_STMC_impl(ncclSymkDevWorkA
+   int const& rank = handler.comm.rank;
+
+-  bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
++  ncclSymkSweepOpen(args, bar);
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_AFTER_OPEN);
+
+diff --git a/src/device/symmetric/generate.py b/src/device/symmetric/generate.py
+index 34245051..59fa10ff 100755
+--- a/src/device/symmetric/generate.py
++++ b/src/device/symmetric/generate.py
+@@ -185,4 +185,8 @@ def instantiate(k, profile):
+   id = k.coll + '_' + k.algo
+   cname = kernel_cname_profile(k) if profile else kernel_cname(k)
++  # The sweep can launch 32 warps. Bound register use only on its two
++  # graph entrypoints, including the model-layout control.
++  if cname in ("ncclSymkDevKernel_AllGather_STMC", "ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16"):
++    cname = "__launch_bounds__(1024) " + cname
+   prof = 'true' if profile else 'false'
+   if k.coll in reductions:
+diff --git a/src/device/symmetric/primitives.cuh b/src/device/symmetric/primitives.cuh
+index 109979cf..ea568c31 100644
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -101,4 +101,27 @@ static __device__ void partitionElts(unsigned nParts, unsigned part, size_t* nEl
+
+ namespace {
++// Only the opening barrier participates in the launch handshake. Do not
++// change the STMC/LDMC load, store, chunking, unroll or tail code.
++static __device__ __forceinline__ void ncclSymkSweepOpen(ncclSymkDevWorkArgs const* args,
++                                                         ncclLsaBarrierSession<ncclCoopCta>& bar) {
++  if (args->sweepPassive) {
++    // The multicast counter receives one increment per active rank. Keep
++    // the full multicast mapping, original data rank and shard offsets.
++    --bar.team.nRanks;
++    --bar.team.rank;
++  }
++  bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
++  if (args->sweepSlots && threadIdx.x == 0) {
++    uint32_t sm;
++    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
++    uint32_t value = ((blockDim.x / WARP_SIZE) << 16) | (sm + 1);
++    cuda::atomic_ref<uint32_t, cuda::thread_scope_system>(args->sweepSlots[blockIdx.x])
++      .store(value, cuda::memory_order_release);
++    if (args->sweepNotify)
++      cuda::atomic_ref<uint32_t, cuda::thread_scope_system>(args->sweepNotify[blockIdx.x])
++        .store(value, cuda::memory_order_release);
++  }
++}
++
+ struct ncclSymkArgsHandler {
+   ncclDevComm const& comm;
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 091805e4..1561f088 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -467,5 +467,5 @@ __device__ __forceinline__ void ncclSymkRun_ReduceScatter_LDMC(ncclSymkDevWorkAr
+   auto const& multimem = handler.comm.lsaMultimem;
+
+-  bar.sync(ncclCoopCta(), cuda::memory_order_acquire);
++  ncclSymkSweepOpen(args, bar);
+   if NCCL_IF_CONSTEXPR (EnableProfiler) ncclSymkProfilerPhase(args, NCCL_KERNEL_PHASE_AFTER_OPEN);
+
+diff --git a/src/include/nccl_device/host.h b/src/include/nccl_device/host.h
+index 12cb0491..6305128a 100644
+--- a/src/include/nccl_device/host.h
++++ b/src/include/nccl_device/host.h
+@@ -172,4 +172,12 @@ NCCL_EXTERN_C ncclResult_t ncclGetPeerDeviceLeInfo(ncclWindow_t window, size_t o
+
+ ////////////////////////////////////////////////////////////////////////////////
++// Benchmark only. A dedicated blocking communicator, one BF16 AG or RS SUM
++// per graph. All ranks must use the same settings and symmetric 64-word
++// slots, cleared after global drain before every replay. With passive=1
++// rank 0 has no communication kernel. Never mix roles on this communicator.
++NCCL_EXTERN_C ncclResult_t ncclSymkSweepCapture(ncclComm_t comm, int rs, const void* send, void* recv, size_t count,
++    int ctas, int warps, int model, int passive, uint32_t* slots, size_t* offset,
++    cudaStream_t background, cudaStream_t compute);
++
+ // Team API:
+
+diff --git a/src/include/sym_kernels.h b/src/include/sym_kernels.h
+index 7138fcde..14f5669f 100644
+--- a/src/include/sym_kernels.h
++++ b/src/include/sym_kernels.h
+@@ -93,5 +93,14 @@ struct ncclSymkDevComm {
+ };
+
++// Used only during a blocking, single-operation sweep capture. The kernel
++// arguments own a copy of the device pointers, never this host descriptor.
++struct ncclSymkSweep {
++  int kernel, ctas, warps;
++  bool model, passive, scheduled;
++  uint32_t *slots, *notify;
++};
++
+ struct ncclSymkState {
++  ncclSymkSweep* sweep;
+   bool initialized;
+   bool hasLsaMultimem;
+@@ -128,4 +137,6 @@ struct alignas(16) ncclSymkDevWorkArgs {
+   int maxDynamicSmem;
+   uint8_t profilerMode; // ncclDevProfilerMode bits; nonzero means profilerWorkCounters[nMaxChannels] follows
++  bool sweepPassive;
++  uint32_t *sweepSlots, *sweepNotify;
+   // Variable-length trailing data layout:
+   //   if profilerMode: uint64_t profilerWorkCounters[nMaxChannels] (aligned to 16)
+diff --git a/src/scheduler/symmetric_sched.cc b/src/scheduler/symmetric_sched.cc
+index e453d66f..7178d072 100644
+--- a/src/scheduler/symmetric_sched.cc
++++ b/src/scheduler/symmetric_sched.cc
+@@ -9,4 +9,5 @@
+ #define NCCL_SYMMETRIC_SCHED_H_
+
++#include "core.h"
+ #include "device.h"
+ #include "nccl.h"
+@@ -23,4 +24,61 @@
+ extern int64_t ncclParamSingleProcMemRegEnable();
+
++// Capture the stock Config entry on the already forked communication stream.
++// Arm the independent compute branch only after the scheduler confirms the
++// exact kernel and launch geometry. No kernel-completion edge before compute.
++NCCL_API(ncclResult_t, ncclSymkSweepCapture, ncclComm_t comm, int rs, const void* send, void* recv, size_t count,
++    int ctas, int warps, int model, int passive, uint32_t* slots, size_t* offset,
++    cudaStream_t background, cudaStream_t compute);
++ncclResult_t ncclSymkSweepCapture(ncclComm_t comm, int rs, const void* send, void* recv, size_t count,
++    int ctas, int warps, int model, int passive, uint32_t* slots, size_t* offset,
++    cudaStream_t background, cudaStream_t compute) {
++  if (!comm || !send || !recv || !count || !slots || !offset || (uintptr_t)slots % 4 ||
++      ctas < 1 || ctas > ncclSymkMaxBlocks || warps < 1 || warps > 32 ||
++      (unsigned)rs > 1 || (unsigned)model > 1 || (unsigned)passive > 1 ||
++      !compute || !background || compute == background) return ncclInvalidArgument;
++  if (!comm->config.blocking || ncclParamEnqueueRearchEnable() || comm->symkState.sweep ||
++      !comm->symkState.hasLsaMultimem || comm->devrState.lsaSize != comm->nRanks ||
++      comm->devrState.lsaSelf != comm->rank || !CUPFN(cuStreamBatchMemOp)) return ncclInvalidUsage;
++  cudaStreamCaptureStatus status;
++  CUDACHECK(cudaStreamIsCapturing(compute, &status));
++  if (status != cudaStreamCaptureStatusActive) return ncclInvalidUsage;
++  ncclDevrWindow* win = nullptr;
++  NCCLCHECK(ncclDevrFindWindow(comm, slots, &win));
++  if (!win || !(win->winFlags & NCCL_WIN_COLL_SYMMETRIC)) return ncclInvalidArgument;
++  *offset = (uintptr_t)slots - (uintptr_t)win->userPtr;
++  if (*offset > win->size || win->size - *offset < ncclSymkMaxBlocks * sizeof(*slots))
++    return ncclInvalidArgument;
++
++  if (!passive || comm->rank != 0) {
++    CUDACHECK(cudaStreamIsCapturing(background, &status));
++    if (status != cudaStreamCaptureStatusActive) return ncclInvalidUsage;
++    void* notify = nullptr;
++    if (passive && comm->rank == 1)
++      NCCLCHECK(ncclDevrGetLsaRankPtr(comm, win, *offset, 0, &notify));
++    ncclSymkSweep request{rs ? ncclSymkKernelId_ReduceScatter_LDMC : ncclSymkKernelId_AllGather_STMC,
++                          ctas, warps, model != 0, passive != 0, false, slots, static_cast<uint32_t*>(notify)};
++    ncclCollConfig_t config = NCCL_COLLCONFIG_INITIALIZER;
++    config.algSelection = rs ? "SYMK_LDMC" : "SYMK_STMC";
++    config.forceAlgSelection = 1;
++    comm->symkState.sweep = &request;
++    ncclResult_t result = rs ? ncclReduceScatterConfig(send, recv, count, ncclBfloat16, ncclSum, comm, background, &config)
++                             : ncclAllGatherConfig(send, recv, count, ncclBfloat16, comm, background, &config);
++    comm->symkState.sweep = nullptr;
++    NCCLCHECK(result);
++    if (!request.scheduled) return ncclInvalidUsage;
++  }
++
++  // One nonzero word per opened CTA. Rank 0 in the passive experiment
++  // waits on rank 1's one-way notifications and never acknowledges them.
++  CUstreamBatchMemOpParams ops[ncclSymkMaxBlocks] = {};
++  for (int i = 0; i < ctas; ++i) {
++    ops[i].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
++    ops[i].waitValue.address = reinterpret_cast<CUdeviceptr>(slots + i);
++    ops[i].waitValue.value = 1;
++    ops[i].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
++  }
++  return ncclCuStreamBatchMemOp(compute, ctas, ops);
++}
++
+ ncclDevRedOp_t symkRedOp(ncclRedOp_t redOp, ncclDevRedOp_t devRedOp) {
+   if (redOp == ncclAvg) {
+@@ -282,4 +340,5 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   int curChannelWork = 0;
+   int nMaxChannels = headTask->nMaxChannels;
++  ncclSymkSweep* sweep = comm->symkState.sweep;
+   struct ncclSymkDevWork* workBufPtr = NULL;
+   struct ncclSymkChannelWorkRange* workRangePtr = NULL;
+@@ -290,4 +349,19 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   plan->isSymColl = true;
+   plan->threadPerBlock = headTask->nWarps * WARP_SIZE;
++  if (sweep) {
++    // In stock NCCL this flag means graph capture, not a long-running kernel.
++    if (!plan->persistent || sweep->scheduled || !headTask->isSymLast || devFuncId != sweep->kernel ||
++        headTask->winRegType != ncclSymSendRegRecvReg) return ncclInvalidUsage;
++    if (!sweep->model) {
++      // Override before calculating work ranges. Changing only grid.x would
++      // omit data or index past the scheduler's channel table.
++      nMaxChannels = sweep->ctas;
++      plan->threadPerBlock = sweep->warps * WARP_SIZE;
++    }
++    if (nMaxChannels != sweep->ctas || plan->threadPerBlock != sweep->warps * WARP_SIZE) {
++      WARN("Unexpected symmetric layout: %d CTAs x %d threads", nMaxChannels, plan->threadPerBlock);
++      return ncclInvalidUsage;
++    }
++  }
+   plan->launchCompletionEvent = headTask->launchCompletionEvent;
+   plan->hasProxyOps = false;
+@@ -321,4 +395,9 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   argsBuf = (struct ncclSymkDevWorkArgs*)calloc(1, plan->kernelArgsSize);
+
++  if (sweep) {
++    argsBuf->sweepSlots = sweep->slots;
++    argsBuf->sweepNotify = sweep->notify;
++    argsBuf->sweepPassive = sweep->passive;
++  }
+   argsBuf->nMaxChannels = nMaxChannels;
+   argsBuf->maxDynamicSmem = maxDynamicSmem;
+@@ -415,4 +494,5 @@ ncclResult_t ncclSymmetricTaskScheduler(struct ncclComm* comm,
+   // a 64-bit value by 64 bits (Coverity BAD_SHIFT).
+   plan->channelMask = curChannel == 0 ? 0 : (uint64_t(-1) >> (64 - curChannel));
++  if (sweep) sweep->scheduled = curChannel == sweep->ctas && workCount == 1;
+   plan->kernelSymArgs = (void*)argsBuf;
+   plan->workStorageType = ncclDevWorkStorageTypeArgs;

@@ -1,0 +1,104 @@
+# GB200 上对称 AG、RS 的带宽与计算耗时
+
+固定 BF16 消息、计算形状和频率，分别改变 AllGather STMC 和 ReduceScatter LDMC SUM 的 CTA 数与每个 CTA 的 warp 数。每张图只执行一次集合通信。先看同一 CTA 数下的曲线，再比较总 warp 数相同、CTA 数不同的点。改变 warp 数也会改变驻留、寄存器占用和访存并发度，曲线反映这些因素的共同影响，不能单独归因于带宽。
+
+## 原版 NCCL 2.32.3 的选择
+
+下表是 SM100、单一 LSA/NVLink 域、单个 8192 MiB 完整张量、对称注册、限定 STMC 和 LDMC 时的**每卡模型结果**。未施加环境或逐调用 CTA 限制。每个 CTA 有 512 个线程，即 16 个 warp。
+
+| GPU | AG CTA | AG 总 warp | RS CTA | RS 总 warp | 原版模型的 CTA 搜索上限 |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 64 | 6 | 96 | 8 |
+| 8 | 2 | 32 | 4 | 64 | 4 |
+| 16 | 1 | 16 | 2 | 32 | 2 |
+| 32 | 1 | 16 | 1 | 16 | 1 |
+| 64 | 1 | 16 | 1 | 16 | 1 |
+
+- 在独立的 CPU 驱动程序中，用该版本的三个 LSA 源文件和上述输入复算了选择结果。原版 [lsa.cc](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/tuning/sym_model/lsa.cc) 搜索到 `ceil(32 / GPU)`，取预计时间不超过上限配置 102.5% 的首个候选。AG 用 [lsa_a2a.cc](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/tuning/sym_model/lsa_a2a.cc)，RS 用 [lsa_base.cc](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/tuning/sym_model/lsa_base.cc)。[sym_model.cc](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/tuning/sym_model.cc#L94-L95) 固定 16 个 warp。原版 `NCCL_SYM_CTAS` 已可全进程覆盖 CTA 数，无法逐图设置任意 warp 数。
+- 每个 CTA 落到不同 SM 时，CTA 数等于通信占用的 SM 数。硬件可共驻，补丁在入口屏障后读取每个 CTA 的 SM ID，汇总不同 ID 的数量。该值只说明当时的落点，不证明独占或全程驻留。
+- 表中限制了算法。自由选核时还可能走 ST、TMA 或 CE。例如[仓库已有的 4 卡 1024 MiB 结果](../../../../documents/gb200/03-nccl-symmetric-nvls-kernel.md#L529)在禁用 TMA 和 CE 时选到 14 CTA 的 ST。小消息也会改变模型的选择，例如 8 卡 1 MiB RS 选 2 CTA。
+
+## 构建与预览
+
+从 Bridge 根目录运行。使用 152 SM GB200、CUDA Toolkit、支持对称内存池注册的 PyTorch 2.13 环境、TE 2.21 和带 GPU metrics 权限的 Nsight Systems。所有 GPU 在同一个支持 NVLS 的域中，跨节点需 IMEX。测量时使用专用卡，按可见 GPU 的 UUID 锁到 1800 MHz，退出执行 `--reset-gpu-clocks`，不会恢复自定义锁频。
+
+```bash
+d=examples/scale-down/06-motivation/01-ag-rs-influence-on-comp
+bash install/install-nccl-2.32.3-sym-cta-warp.sh --arch sm_100
+bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --dry-run
+```
+
+[安装脚本](../../../../install/install-nccl-2.32.3-sym-cta-warp.sh)在单独目录 `nccl/nccl-2.32.3-sym-cta-warp` 检查固定提交和[完整补丁](../../../../install/patches/nccl-2.32.3-sym-cta-warp.patch)，调用现有安装脚本构建并检查版本、导出符号。可用 `--dest DIR` 指定独立源码树，`--patch-only` 只应用并复核源码，`--check-only` 验证已有构建。运行时可用 `NCCL_SWEEP_LIB` 指定完整的 `build/lib/libnccl.so.2` 路径。进程核对实际加载的库和版本，跨节点核对库的 SHA256。无需 MCore、persistent 补丁或额外的 Python 扩展。
+
+## 实测
+
+先用下面的短命令检查启动、结果正确性、Nsys 采样和计算覆盖。每组默认 8192 MiB，表示 AG 完整输出或 RS 完整输入，分片为其 1/DP。AG 与 RS 缓冲区独立。
+
+```bash
+bash "$d/run_gb200.sh" --gpu 4 --variant gemm --warps 32,16,2 --kernels 2 --groups 1
+
+# 各节点分别执行对应规模的一行。示例每节点 4 卡
+bash "$d/run_gb200.sh" --gpu 4
+bash "$d/run_gb200.sh" --gpu 8  --nnode 2
+bash "$d/run_gb200.sh" --gpu 16 --nnode 4
+bash "$d/run_gb200.sh" --gpu 32 --nnode 8
+bash "$d/run_gb200.sh" --gpu 64 --nnode 16
+```
+
+多节点设置相同的 `MASTER_ADDR`、`MASTER_PORT`、共享的 `--results-root` 和各自的 `NODE_RANK`（从 0 开始，也可由 DLC 的 `RANK` 给出）。每节点可见卡数等于总卡数除以节点数。复用项目的时间戳和启动前后屏障，结果文件系统应支持硬链接。每轮使用新目录。默认目录为 `results/scale-down/06-motivation/01-ag-rs-influence-on-comp/dp<GPU>-<RUN_TIME>/<variant>/node<N>`。node0 采集所有本节点 GPU，其他节点也保存 rank JSON、命令和日志。
+
+### 选择扫描点
+
+- 默认对 AG、RS 各测一个由原版模型选择的对照点，再固定 1 CTA，按每 CTA `32,30,...,2` 个 warp 扫描。重复的布局只测一次。这样 8 卡 AG 同时有 2×16 和 1×32。默认 `--warmup 2 --groups 2 --kernels 10 --metric 100000`。每个算子单独启动一组进程，独跑和并跑使用同一批计算输入。
+- `--cta` 接受 `model` 或逗号分隔的 1–64，`--ag-cta` 和 `--rs-cta` 可覆盖各方向。与 `--warps` 指定的每 CTA 1–32 个 warp 取笛卡尔积。支持奇数。硬件上限仍为每 CTA 1024 线程。按调度器的 1 KiB 单元检查分片是否足够。
+- `--no-model` 仅保留独跑与指定布局，适合严格只测 1 CTA 或小消息。保留模型对照时实际调度结果必须与上表一致，否则停止。可用 `--op ag` 或 `--op rs` 单测。默认两方向各自与计算并行，AG、RS 不互相重叠。
+
+```bash
+# 8 卡 AG，固定 2 CTA，每卡总 warp 为 32、30、28 … 2
+bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --op ag --cta model \
+    --warps 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1
+
+# 两方向均严格限制为单 CTA
+bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --cta 1 --no-model
+
+# 分方向比较多个 CTA 数
+bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --ag-cta 1,2 --rs-cta 1,2,3,4 --warps 16,8,4,2,1
+```
+
+### 五个计算对照
+
+使用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)。可传 `--variant` 单选，默认 `all`。
+
+| variant | 计算 | 说明 |
+|---|---|---|
+| `gemm` | FC2 dX，4096 × 17408 × 5120 | 普通 GEMM |
+| `gemm_sensitive` | O dX，4096 × 6144 × 5120 | 旧训练 trace 中对少一个 SM 敏感，实际选核以本次报告为准 |
+| `rmsnorm` | Q RMSNorm，98304 × 256 | TE 前向，zero-centered gamma，epsilon 为 1e−6 |
+| `gemm_sensitive_margin` | 同 O dX | 设置 `NVTE_EXT_MARGIN_SM`，可用 `--gemm-margin N` 指定 |
+| `gemm_recv_only` | 同 FC2 dX | 全局 rank 0 仅被动服务流量，其他 rank 同时计算和通信 |
+
+默认 margin 固定为本次两个方向中最大的 CTA 数，包含模型对照。8 卡默认预留 4，带 margin 的 GEMM 请求 148 SM。cuBLASLt 的目标是选核提示。普通 GEMM 清除外部 margin。RMSNorm 前反向 margin 分别设置，前向直接传入 TE，未执行反向。每组对照的独跑使用相同 margin。独立算子没有 FSDP3 训练层边界，层间强同步不适用。
+
+### 通信先启动的条件
+
+1. 全员建立专用 NCCL 通信器和对称内存池。在 CUDA Graph 里分出高优先级通信流和计算流。补丁通过 `ncclAllGatherConfig`、`ncclReduceScatterConfig` 强制 STMC / LDMC。模型对照保留原选择，其余点在调度器划分数据前覆盖网格和线程数。没有 pause、CE、常驻轮询或队列。NCCL 内部 `plan->persistent` 是原版 CUDA Graph 捕获标志。
+2. 每个通信 CTA 通过原有入口屏障后写一次就绪字，携带 warp 数和 SM ID。计算分支用 CUDA stream batch memory wait 等齐这些字才执行第一个算子。相邻计算之间保留 external event，末尾才等待通信结束。普通 stream event 放在集合通信后会等待整个 kernel 结束，原版 `launchCompletionEvent` 也可能延迟放行。就绪通知和 1024 线程 launch bounds 可能影响编译和开销，因此模型对照表示**同一补丁上的原版布局**，不代表原版库的性能。
+3. 每次回放使用图外 Gloo 屏障，在全员排空后清零就绪字，确认各卡清零完成再回放。设备端内存等待对调度器隐藏了依赖，存在无法并发推进的风险。默认每次回放有 120 秒的 SIGALRM 保护，`--replay-timeout 0` 可关闭。预热逐配置校验完整通信输出和计算抽样，正式采集前重置结果，采集后再次检查。每次检查实际 CTA 就绪字。
+4. 被动组的 rank 0 保留完整映射，不启动通信 kernel，也不参与设备屏障。其余 rank 使用相同的 multicast 地址，屏障只计主动 rank。rank 1 在各 CTA 开始时单向通知 rank 0。AG 在所有卡上缺少第 0 片，验证为 −1。RS 的主动卡仍从全部输入归约，rank 0 结果保持 −1。**RS 的 GPU 0 会由硬件发出 TX Responses**。这一组用于观察本地没有通信 kernel 时的干扰，结果不具备完整集合通信语义。
+
+## 画图和验收
+
+把各算子的 `node0` 目录连同其中的 `.nsys-rep`、全部 `rank*.json` 一起带回本地。用 `NSYS_BIN` 指定匹配的 Nsight Systems CLI。也可直接传带同目录 JSON 的 SQLite 文件。不同卡数的批次可在同一条命令中传入。
+
+```bash
+base=results/scale-down/06-motivation/01-ag-rs-influence-on-comp
+uv run --no-sync python "$d/plot.py" "$base/dp8-<RUN_TIME>" -o "$base/analysis"
+```
+
+将示例中的 `<RUN_TIME>` 换成本次时间戳。每个卡数、算子只选一个批次，同一卡数的扫描计划和库需一致。
+
+- `bandwidth-slowdown.png/.svg` 展示 rank 0 实测 NVLink GB/s 和计算耗时相对自身独跑的增幅。超过 50% 时用对称对数纵轴保留小幅变化。圆圈标记模型布局。同一条线保持 CTA 数不变，按 warp 数连接。带宽不一定单调。
+- `warps-bandwidth.png/.svg` 展示每个主动 GPU 的总 warp 数和 rank 0 的实测带宽，便于看饱和点。
+- `kernels.csv` 包含逐 kernel 的起止时间、计算选核、实际 SM 数、通信时长、采样数和去留原因。`summary.csv` 给出耗时中位数、相对独跑增幅、带宽中位数、SM 数范围和样本量。各 kernel 等权。多次采样来自同一组回放，不能视作独立试验。
+- 用 NVTX 与 CUDA graph launch 关联每个 rank 的回放，核对节点、通信算法、网格、线程数、计算串行性及与独跑相同的选核。主图统计全局 rank 0。正常组要求通信 kernel 覆盖完整计算。被动组在同报告存在 rank 1 时使用其通信时间窗，只有一张本地卡时依靠就绪通知和流量检查。
+- 只用完整落入单个计算 kernel 的计数器区间。AG 取 RX Requests，RS 取 TX Responses，字节除以实际 ns 得 GB/s，每个区间须有正流量。被动组还检查反方向的主动流量不超过 10 GB/s。缺采样、无流量或未覆盖的 kernel 保留原因并剔除。某点完全缺测时先写表和图再返回非零。关联、几何、采样连续性等硬错误会停止分析。采样不能证明间隙中始终有流量。
