@@ -86,6 +86,36 @@ bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --ag-cta 1,2 --rs-cta 1,2,3,4 --warps 1
 3. 每次回放使用图外 Gloo 屏障，在全员排空后清零就绪字，确认各卡清零完成再回放。设备端内存等待对调度器隐藏了依赖，存在无法并发推进的风险。默认每次回放有 120 秒的 SIGALRM 保护，`--replay-timeout 0` 可关闭。预热逐配置校验完整通信输出和计算抽样，正式采集前重置结果，采集后再次检查。每次检查实际 CTA 就绪字。
 4. 被动组的 rank 0 保留完整映射，不启动通信 kernel，也不参与设备屏障。其余 rank 使用相同的 multicast 地址，屏障只计主动 rank。rank 1 在各 CTA 开始时单向通知 rank 0。AG 在所有卡上缺少第 0 片，验证为 −1。RS 的主动卡仍从全部输入归约，rank 0 结果保持 −1。**RS 的 GPU 0 会由硬件发出 TX Responses**。这一组用于观察本地没有通信 kernel 时的干扰，结果不具备完整集合通信语义。
 
+## 自动检查与下载
+
+`run_gb200.sh` 只采集 Nsys 报告并校验回放和数值结果。逐 kernel 的通信覆盖、带宽与减速统计在采集结束后由 `plot.py` 计算。无需重新测量。在服务器的 Bridge 根目录执行以下命令。
+
+```bash
+d=examples/scale-down/06-motivation/01-ag-rs-influence-on-comp
+
+# 可选，检查 4 卡和 8 卡的最新批次，列出文件问题，不写 ZIP
+bash "$d/simplify.sh" --gpu 4 8 --check-only
+
+# 只下载统计结果时，在服务器先分析
+bash "$d/simplify.sh" --gpu 4 8 --summary-only
+
+# 需要本地复查时间线，或服务器不方便分析时，改用原始包
+bash "$d/simplify.sh" --gpu 4 8
+```
+
+后两条按需选一条。下载末行 `Download` 给出的 ZIP。默认保存在 `results/scale-down/06-motivation/01-ag-rs-influence-on-comp/`，可用 `--results-root DIR` 切换扫描目录，用 `-o FILE.zip` 指定新文件。原始报告保留在服务器。
+
+| 方式 | ZIP 内容 | 运行条件 |
+|---|---|---|
+| `--summary-only` | `analysis/kernels.csv`、`analysis/summary.csv`，已安装 Matplotlib 时额外包含 PNG 和 SVG | 服务器可执行匹配版本的 `nsys export`，可通过 `NSYS_BIN` 或 `--nsys-bin` 指定。无需下载 `.nsys-rep` |
+| 默认 | 每个算子的 node0 原始 `.nsys-rep`，4 卡和 8 卡各 5 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
+
+两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可查看每个 kernel 的统计和去留原因。重新检查原始时间线或改变采样筛选规则需要保留原始报告。
+
+不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。默认要求五个算子齐全，单算子测量可用 `--variant gemm` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
+
+`--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。导出或分析失败时保留原始数据，可去掉 `--summary-only` 下载原始包排查。
+
 ## 画图和验收
 
 把各算子的 `node0` 目录连同其中的 `.nsys-rep`、全部 `rank*.json` 一起带回本地。用 `NSYS_BIN` 指定匹配的 Nsight Systems CLI。也可直接传带同目录 JSON 的 SQLite 文件。不同卡数的批次可在同一条命令中传入。

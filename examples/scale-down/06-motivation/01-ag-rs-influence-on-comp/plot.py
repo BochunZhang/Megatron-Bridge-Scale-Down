@@ -41,9 +41,18 @@ _STYLES = {
 def _metadata(directory: Path) -> dict:
     files = sorted(directory.glob("rank*.json"))
     configs = [json.loads(p.read_text()) for p in files]
+    for path, config in zip(files, configs, strict=True):
+        if path.name != f"rank{config['rank']}.json":
+            raise ValueError(f"Rank number disagrees with {path}")
     cfgs = {cfg["rank"]: cfg for cfg in configs}
-    if 0 not in cfgs or len(cfgs) != len(files) or set(cfgs) != set(range(cfgs[0]["local_world"])):
-        raise ValueError(f"Missing or duplicate node 0 rank metadata in {directory}")
+    if 0 not in cfgs:
+        raise ValueError(f"Missing node 0 rank metadata at {directory / 'rank0.json'}")
+    expected_ranks = set(range(cfgs[0]["local_world"]))
+    if set(cfgs) != expected_ranks:
+        raise ValueError(
+            f"Invalid rank metadata in {directory}, missing {sorted(expected_ranks - cfgs.keys())}, "
+            f"extra {sorted(cfgs.keys() - expected_ranks)}"
+        )
     local = {"rank", "uuid", "launches"}
     common = {k: v for k, v in cfgs[0].items() if k not in local}
     if any({k: v for k, v in cfg.items() if k not in local} != common for cfg in configs):
@@ -353,31 +362,25 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
     plt.close(fig)
 
 
-def main() -> None:
-    """Accept one or more batch directories, node 0 reports or SQLite exports."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sources", nargs="+", type=Path)
-    parser.add_argument("-o", "--out", type=Path, required=True)
-    parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO)
+def sweep_controls(cfg: dict) -> dict:
+    """Return the settings that must match between variants in one batch."""
+    return {k: cfg[k] for k in ("nccl_sha256", "full_bytes", "metric_hz", "points", "kernels", "groups", "warmup")}
+
+
+def analyse_reports(paths: list[Path], *, out: Path, nsys_bin: str | None, render: bool) -> None:
+    """Analyse an explicit report set, optionally skipping figures on a collection host."""
     candidates = (
         ROOT / "NsightSystems-2026.6.1/bin/nsys",
         Path("/Applications/NVIDIA Nsight Systems.app/Contents/MacOS/nsys"),
     )
-    nsys = args.nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
-    paths = [p for src in args.sources for p in (sorted(src.rglob("*.nsys-rep")) if src.is_dir() else [src])]
-    if not paths:
-        parser.error("No .nsys-rep files found")
+    nsys = nsys_bin or next((str(p) for p in candidates if p.is_file()), "nsys")
     kernels, summary, seen = [], [], set()
     controls = {}
     for path in paths:
         cfgs = _metadata(path.parent)
         cfg = cfgs[0]
         case = cfg["world"], cfg["variant"]
-        control = {
-            k: cfg[k] for k in ("nccl_sha256", "full_bytes", "metric_hz", "points", "kernels", "groups", "warmup")
-        }
+        control = sweep_controls(cfg)
         if controls.setdefault(cfg["world"], control) != control:
             raise ValueError(f"Cannot overlay unmatched sweeps at {case}")
         if case in seen:
@@ -396,18 +399,37 @@ def main() -> None:
                 rows = _rows(db, cfgs)
             kernels.extend(rows)
             summary.extend(_summarize(rows))
-    args.out.mkdir(parents=True, exist_ok=True)
-    _write(args.out / "kernels.csv", kernels)
-    _write(args.out / "summary.csv", summary)
-    for mode in (False, True):
-        _plot(summary, args.out, by_warp=mode)
+    out.mkdir(parents=True, exist_ok=True)
+    _write(out / "kernels.csv", kernels)
+    _write(out / "summary.csv", summary)
+    if render:
+        for mode in (False, True):
+            _plot(summary, out, by_warp=mode)
     missing = [r for r in summary if not r["kept"]]
     shared = [r for r in summary if not r["passive"] and r["sm_min"] < r["ctas"]]
     if shared:
         logging.warning("%d points have fewer distinct SM IDs than CTAs. See sm_min and sm_max", len(shared))
-    logging.info("Kept %d/%d kernels. Results in %s", sum(r["kept"] for r in summary), len(kernels), args.out)
+    logging.info("Kept %d/%d kernels", sum(r["kept"] for r in summary), len(kernels))
     if missing:
-        raise SystemExit(f"{len(missing)} points have no valid samples. Inspect kernels.csv")
+        raise ValueError(f"{len(missing)} points have no valid samples. Inspect kernels.csv")
+
+
+def main() -> None:
+    """Accept one or more batch directories, node 0 reports or SQLite exports."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sources", nargs="+", type=Path)
+    parser.add_argument("-o", "--out", type=Path, required=True)
+    parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    paths = [p for src in args.sources for p in (sorted(src.rglob("*.nsys-rep")) if src.is_dir() else [src])]
+    if not paths:
+        parser.error("No .nsys-rep files found")
+    try:
+        analyse_reports(paths, out=args.out, nsys_bin=args.nsys_bin, render=True)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    logging.info("Results in %s", args.out)
 
 
 if __name__ == "__main__":

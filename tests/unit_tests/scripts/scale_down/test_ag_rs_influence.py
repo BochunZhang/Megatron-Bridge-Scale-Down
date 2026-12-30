@@ -11,6 +11,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -143,13 +144,25 @@ def _fixture(db, cfg):
                 db.execute("INSERT INTO GPU_METRICS VALUES (?,259,?,?)", (t, j, value))
 
 
-@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only"])
-def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
-    sweep, _, plot = modules
+def _rank_metadata(sweep, monkeypatch, tmp_path, variant, world=4):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["sweep", "--gpu", "4", "--variant", variant, "--warps", "2", "--no-model", "--groups", "1", "--kernels", "1"],
+        [
+            "sweep",
+            "--gpu",
+            str(world),
+            "--variant",
+            variant,
+            "--warps",
+            "2",
+            "--no-model",
+            "--groups",
+            "1",
+            "--kernels",
+            "1",
+        ],
     )
     cfg = sweep.configuration(sweep.arguments())
     passive = cfg["recv_only"]
@@ -180,6 +193,14 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
         ],
     )
     (tmp_path / "rank1.json").write_text(json.dumps(peer))
+    return cfg, peer
+
+
+@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only"])
+def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
+    sweep, _, plot = modules
+    cfg, peer = _rank_metadata(sweep, monkeypatch, tmp_path, variant)
+    passive = cfg["recv_only"]
     path = tmp_path / "trace.sqlite"
     with closing(sqlite3.connect(path)) as db:
         _fixture(db, cfg)
@@ -214,3 +235,80 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
             db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET blockX=512 WHERE demangledName=3")
             with pytest.raises(ValueError, match="geometry"):
                 plot._rows(db, configs)
+
+
+def _collect(root, *args):
+    return subprocess.run(
+        ["bash", SUITE / "simplify.sh", "--results-root", root, *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_download_latest_raw_and_detect_incomplete(modules, monkeypatch, tmp_path):
+    sweep, _, _ = modules
+    (tmp_path / "dp4-20261230-010000").mkdir()
+    for world in (4, 8):
+        batch = tmp_path / f"dp{world}-20261230-020000"
+        for variant in sweep.SHAPES:
+            node = batch / variant / "node0"
+            _rank_metadata(sweep, monkeypatch, node, variant, world)
+            (node / f"{variant}-dp{world}.nsys-rep").write_bytes(b"test trace")
+            (node / "command.txt").write_text("command")
+            (node / "benchmark.log").write_text("log")
+            (node / "nccl-host.log").write_text("not selected")
+            (node.parent / "node1").mkdir()
+            (node.parent / "node1/rank2.json").write_text("{}")
+    result = _collect(tmp_path, "--gpu", "4", "8", "--check-only")
+    assert result.returncode == 0, result.stderr
+    assert "Checked 10 reports" in result.stderr
+    assert not list(tmp_path.glob("*.zip"))
+    result = _collect(tmp_path)
+    assert result.returncode == 0, result.stderr
+    (output,) = tmp_path.glob("ag-rs-dp4-dp8-raw-*.zip")
+    with ZipFile(output) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert len(manifest["source_reports"]) == 10
+        assert all(archive.read(p) == b"test trace" for p in manifest["source_reports"])
+        assert len(archive.namelist()) == 51
+        assert all(
+            "010000" not in name and "/node1/" not in name and "nccl-" not in name for name in archive.namelist()
+        )
+    assert _collect(tmp_path, "-o", output).returncode != 0
+    (tmp_path / "dp8-20261230-030000").mkdir()
+    result = _collect(tmp_path)
+    assert result.returncode != 0 and "dp8-20261230-030000" in result.stderr
+    assert list(tmp_path.glob("*.zip")) == [output]
+    assert _collect(tmp_path, "--run", batch.name, "--check-only").returncode == 0
+    (batch / "gemm/node0/rank1.json").unlink()
+    (batch / "rmsnorm/node0/rmsnorm-dp8.nsys-rep").write_bytes(b"")
+    result = _collect(tmp_path, "--run", batch.name)
+    assert result.returncode != 0
+    assert "rank metadata" in result.stderr and "rmsnorm-dp8.nsys-rep" in result.stderr
+
+
+def test_summary_only_export_and_failure(modules, monkeypatch, tmp_path):
+    sweep, _, _ = modules
+    node = tmp_path / "dp4-20261230-150000/gemm/node0"
+    cfg, _ = _rank_metadata(sweep, monkeypatch, node, "gemm")
+    report = node / "gemm-dp4.nsys-rep"
+    with closing(sqlite3.connect(report)) as db:
+        _fixture(db, cfg)
+        db.commit()
+    # This fixture is already SQLite. Stand in only for the Nsys CLI export step.
+    cli = tmp_path / "nsys"
+    cli.write_text('#!/bin/sh\nset -eu\ntest "$1" = export\ncp "$5" "${4#--output=}"\n')
+    cli.chmod(0o755)
+    args = ["--variant", "gemm", "--summary-only", "--nsys-bin", cli]
+    result = _collect(tmp_path, *args)
+    assert result.returncode == 0, result.stderr
+    (output,) = tmp_path.glob("ag-rs-dp4-summary-*.zip")
+    with ZipFile(output) as archive:
+        assert not any(name.endswith((".nsys-rep", ".sqlite")) for name in archive.namelist())
+        assert "analysis/kernels.csv" in archive.namelist()
+        rows = list(csv.DictReader(archive.read("analysis/summary.csv").decode().splitlines()))
+        assert {r["op"]: float(r["gbps"]) for r in rows} == {"solo": 0, "ag": 450, "rs": 330}
+    cli.write_text("#!/bin/sh\nexit 1\n")
+    failed = tmp_path / "failed.zip"
+    assert _collect(tmp_path, *args, "-o", failed).returncode != 0
+    assert report.is_file() and not failed.exists()
