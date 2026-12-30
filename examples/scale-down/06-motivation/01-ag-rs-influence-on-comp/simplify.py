@@ -21,7 +21,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from plot import MissingTimingSamples, _metadata, analyse_reports, check_sweep
 from sm_tail import TailRule, add_tail_options
-from sweep import MODEL, ROOT, SHAPES
+from sweep import LEGACY_TEN, MODEL, ROOT, SHAPES
 
 
 _LOG = logging.getLogger(__name__)
@@ -74,10 +74,13 @@ def _stamp(path: Path) -> tuple[int, int, int]:
 def _default_variants(batch: Path) -> list[str]:
     # An interrupted current run must never be mistaken for a completed older sweep.
     meta = batch / "gemm/node0/rank0.json"
-    if not meta.is_file() or any((batch / name).exists() for name in SHAPES.keys() - set(_SIX_VARIANTS)):
+    if not meta.is_file():
         return list(SHAPES)
     cfg = json.loads(meta.read_text())
-    if "suite_variants" in cfg:
+    present = {name for name in SHAPES if (batch / name).exists()}
+    if cfg.get("suite_variants") == LEGACY_TEN and present.issubset(LEGACY_TEN):
+        return LEGACY_TEN
+    if "suite_variants" in cfg or not present.issubset(_SIX_VARIANTS):
         return list(SHAPES)
     if "compute_sync" not in cfg and not (batch / "gemm_sensitive_recv_only").exists():
         return list(_ORIGINAL)
@@ -191,7 +194,7 @@ def main() -> None:
     source.add_argument("--gpu", type=int, nargs="+", choices=MODEL, help="Require the listed GPU counts")
     source.add_argument("--run", nargs="+", help="Explicit dpN-<RUN_TIME> directory names under the root")
     parser.add_argument(
-        "--variant", nargs="+", choices=SHAPES, help="Default: all ten variants, five or six for legacy runs"
+        "--variant", nargs="+", choices=SHAPES, help="Default: all 12 variants, or 5, 6 or 10 for legacy runs"
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", "--dry-run", action="store_true", help="Inspect inputs without writing a ZIP")

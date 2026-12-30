@@ -47,19 +47,21 @@ def _launch(gpus: int, *args: str) -> subprocess.CompletedProcess[str]:
 def test_matrix(world: int, ag: int, rs: int) -> None:
     result = _launch(world)
     assert result.returncode == 0, result.stderr
-    for op, count in (("AG", ag), ("RS", rs)):
-        sweep = " ".join(f"{count}x{w}={count * w}{'*' if w == 16 else ''}" for w in range(16, 0, -1))
-        assert result.stdout.count(f"{op} CTA x warps/CTA = total (* model)  {sweep}\n") == 10
-    assert result.stdout.count("--nproc_per_node=4") == 10
-    assert result.stdout.count("--cuda-graph-trace=node") == 10
-    assert "GB200 1800 MHz" in result.stdout
     workloads = {
         "gemm": (4096, 17408, 5120),
+        "gemm_dw": (5120, 17408, 4096),
         "gemm_sensitive": (4096, 6144, 5120),
         "gemm_sensitive_margin": (4096, 6144, 5120),
         "rmsnorm": (98304, 256, 0),
         "rmsnorm_hidden": (4096, 5120, 0),
     }
+    variants = 2 * len(workloads)
+    for op, count in (("AG", ag), ("RS", rs)):
+        sweep = " ".join(f"{count}x{w}={count * w}{'*' if w == 16 else ''}" for w in range(16, 0, -1))
+        assert result.stdout.count(f"{op} CTA x warps/CTA = total (* model)  {sweep}\n") == variants
+    assert result.stdout.count("--nproc_per_node=4") == variants
+    assert result.stdout.count("--cuda-graph-trace=node") == variants
+    assert "GB200 1800 MHz" in result.stdout
     for workload, shape in workloads.items():
         margin = rs if workload == "gemm_sensitive_margin" else None
         for passive in (False, True):
@@ -92,6 +94,39 @@ def test_one_by_one_and_small_message_controls() -> None:
     assert result.returncode == 0 and result.stdout.count("1x32=32 1x2=2") == 2
     result = _launch(8, "--variant", "gemm_sensitive_margin_recv_only", "--gemm-margin", "9")
     assert result.returncode == 0 and "GEMM margin=9  RMSNorm margin=4  rank0 passive=True" in result.stdout
+
+
+@pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only", "gemm_dw", "gemm_dw_recv_only"])
+def test_fc2_gemm_operands_and_reference(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    _, bench, _ = modules
+    gemm = Mock()
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", Mock())
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.cpp_extensions.gemm", gemm)
+    # Distinct dimensions expose transposition mistakes without allocating the training tensors.
+    cfg = {"variant": variant, "shape": (13, 11, 7), "kernels": 2}
+    calls, checks = bench._workload(cfg, "cpu")
+    assert len(calls) == len(checks) == 2
+    dw = variant.startswith("gemm_dw")
+    for call, (sample, reference) in zip(calls, checks, strict=True):
+        call()
+        args, kwargs = gemm.general_gemm.call_args
+        rhs, dy = args
+        out = kwargs["out"]
+        assert kwargs["layout"] == ("NT" if dw else "NN")
+        assert kwargs["grad"] is True and kwargs["accumulate"] is False
+        assert kwargs["out_dtype"] == out.dtype == dy.dtype == rhs.dtype == torch.bfloat16
+        assert dy.shape == ((7, 13) if dw else (13, 7))
+        assert rhs.shape == (7, 11) and out.shape == (13, 11)
+        assert dy.is_contiguous() and rhs.is_contiguous()
+        out.copy_(torch.einsum("km,kn->mn" if dw else "mk,kn->mn", dy.float(), rhs.float()))
+        torch.testing.assert_close(sample, out[:8, :8])
+        torch.testing.assert_close(reference, out[:8, :8])
+    first, second = gemm.general_gemm.call_args_list
+    assert first.kwargs["out"] is not second.kwargs["out"]
+    assert all(a is not b for a, b in zip(first.args, second.args, strict=True))
 
 
 def test_compute_dependencies(modules, monkeypatch):
@@ -328,16 +363,17 @@ def test_download_latest_raw_and_detect_incomplete(modules, monkeypatch, tmp_pat
             (node.parent / "node1/rank2.json").write_text("{}")
     result = _collect(tmp_path, "--gpu", "4", "8", "--check-only")
     assert result.returncode == 0, result.stderr
-    assert "Checked 20 reports" in result.stderr
+    reports = 2 * len(sweep.SHAPES)
+    assert f"Checked {reports} reports" in result.stderr
     assert not list(tmp_path.glob("*.zip"))
     result = _collect(tmp_path)
     assert result.returncode == 0, result.stderr
     (output,) = tmp_path.glob("ag-rs-dp4-dp8-raw-*.zip")
     with ZipFile(output) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert len(manifest["source_reports"]) == 20
+        assert len(manifest["source_reports"]) == reports
         assert all(archive.read(p) == b"test trace" for p in manifest["source_reports"])
-        assert len(archive.namelist()) == 101
+        assert len(archive.namelist()) == 5 * reports + 1
         assert all(
             "010000" not in name and "/node1/" not in name and "nccl-" not in name for name in archive.namelist()
         )
@@ -384,19 +420,20 @@ def test_summary_only_export_and_failure(
             }
         for name in ("bandwidth-slowdown", "warps-bandwidth"):
             svg = archive.read(f"analysis/{name}.svg").decode()
-            assert all(label in svg for label in ("Q RMSNorm", "Hidden RMSNorm", "Rank 0 passive", "Rank 0 active"))
+            for label in ("FC2 dX", "FC2 dW", "Q RMSNorm", "Hidden RMSNorm", "Rank 0 passive", "Rank 0 active"):
+                assert label in svg
         original = archive.read("analysis/sm_tails.csv")
         sm = list(csv.DictReader(archive.read("analysis/sm_active.csv").decode().splitlines()))
-        assert len(sm) == 10 * 2 * (4 + 6 + 6) - 2
+        assert len(sm) == len(sweep.SHAPES) * 2 * (4 + 6 + 6) - 2
         assert {r["op"] for r in sm} == {"solo", "ag", "rs"}
         assert all(r["scope"] == "exclusive" for r in sm)
         assert [float(r["sm_active_pct"]) for r in sm if r["op"] == "ag" and r["rank"] == "0"] == (
             [90] * 4 + [20] * 2
-        ) * 10
+        ) * len(sweep.SHAPES)
         assert json.loads(archive.read("manifest.json"))["sm_tail"] == {"ratio": 0.5, "min_samples": 2}
         rows = list(csv.DictReader(archive.read("analysis/summary.csv").decode().splitlines()))
         assert {r["op"]: float(r["gbps"]) for r in rows} == {"solo": 0, "ag": 450, "rs": 330}
-        assert len(rows) == 30
+        assert len(rows) == 3 * len(sweep.SHAPES)
         for row in rows:
             variant = row["variant"]
             assert row["passive"] == str(variant.endswith("_recv_only"))
@@ -572,7 +609,30 @@ def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_p
     assert result.returncode == 0 and "Checked 5 reports" in result.stderr
 
 
-def test_interrupted_ten_variant_run_is_not_a_legacy_six_variant_run(
+def test_legacy_ten_requires_matching_manifest_and_no_dw(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sweep, _, _ = modules
+    batch = tmp_path / "dp4-20261230-225500"
+    old = [name for name in sweep.SHAPES if not name.startswith("gemm_dw")]
+    for variant in old:
+        node = batch / variant / "node0"
+        _rank_metadata(sweep, monkeypatch, node, variant)
+        (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode != 0 and "gemm_dw_recv_only" in result.stderr
+    for path in batch.glob("*/node0/rank*.json"):
+        cfg = json.loads(path.read_text())
+        cfg["suite_variants"] = old
+        path.write_text(json.dumps(cfg))
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode == 0 and "Checked 10 reports" in result.stderr
+    (batch / "gemm_dw").mkdir()
+    result = _collect(tmp_path, "--check-only")
+    assert result.returncode != 0 and "gemm_dw" in result.stderr
+
+
+def test_interrupted_current_run_is_not_a_legacy_six_variant_run(
     modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     sweep, _, _ = modules

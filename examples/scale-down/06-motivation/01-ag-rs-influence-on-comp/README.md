@@ -59,6 +59,10 @@ bash "$d/run_gb200.sh" --gpu 64 --nnode 16
 # 只测敏感 GEMM 与 GPU 0 被动模式的组合
 bash "$d/run_gb200.sh" --gpu 4 --variant gemm_sensitive_recv_only
 
+# 只测 FC2 权重梯度，正常组和 GPU 0 被动组分别运行
+bash "$d/run_gb200.sh" --gpu 4 --variant gemm_dw
+bash "$d/run_gb200.sh" --gpu 4 --variant gemm_dw_recv_only
+
 # 严格逐个计算，另存一批
 bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one
 
@@ -67,17 +71,20 @@ bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one --cta 1 \
     --warps 32,30,28,26,24,22,20,18,16,14,12,10,8,6,4,2
 ```
 
-### 五种计算配置，各测正常和 GPU 0 被动两组
+### 六种计算配置，各测正常和 GPU 0 被动两组
 
-使用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)。默认 `--variant all` 依次运行下表每行的两组，每个规模由 node0 采集 10 份 Nsys 报告，默认共 330 张 CUDA Graph。传 `--variant` 加表中任一名称可以单测。两组都在 GPU 0 上执行相同计算，`_recv_only` 组的全局 rank 0 不启动通信 kernel，其他 GPU 继续计算和通信。
+沿用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)，并加入 FC2 权重梯度。默认 `--variant all` 依次运行下表每行的两组，每个规模由 node0 采集 12 份 Nsys 报告，默认共 396 张 CUDA Graph。传 `--variant` 加表中任一名称可以单测。两组都在 GPU 0 上执行相同计算，`_recv_only` 组的全局 rank 0 不启动通信 kernel，其他 GPU 继续计算和通信。
 
 | 计算 | 正常 | GPU 0 被动 | SM margin |
 |---|---|---|---|
 | FC2 dX，4096 × 17408 × 5120 | `gemm` | `gemm_recv_only` | 无 |
+| FC2 dW，5120 × 17408 × 4096 | `gemm_dw` | `gemm_dw_recv_only` | 无 |
 | O dX，4096 × 6144 × 5120 | `gemm_sensitive` | `gemm_sensitive_recv_only` | 无 |
 | 同 O dX | `gemm_sensitive_margin` | `gemm_sensitive_margin_recv_only` | 两组都设置 `NVTE_EXT_MARGIN_SM`，可用 `--gemm-margin N` 覆盖 |
 | Q RMSNorm，98304 × 256 | `rmsnorm` | `rmsnorm_recv_only` | 最大通信 CTA 数 |
 | 主干 RMSNorm，4096 × 5120 | `rmsnorm_hidden` | `rmsnorm_hidden_recv_only` | 最大通信 CTA 数 |
+
+GEMM 形状按 M × N × K 列出。FC2 dW 用 BF16 输入 `X[4096, 17408]` 和 `dY[4096, 5120]`，调用 TE `general_gemm(X, dY, layout="NT", grad=True, accumulate=False)`，直接写入 BF16 的 `dW[5120, 17408]`。每次用 FP32 计算 `dY.T @ X` 的左上角 8 × 8 作为校验参考。dW 和 dX 各自连续执行同一种 GEMM，各用本组独跑作基线。
 
 Q RMSNorm 逐头归一化，主干 RMSNorm 按每个 token 的完整隐状态归一化。两种形状都使用 TE BF16 前向、zero-centered gamma 和 1e−6 的 epsilon。比较长尾时，在同一通信方向、CTA 和 warp 配置下分别查看 `last_sm_evaluable`、`last_sm_tails` 和 `span_slowdown_pct`。新形状的长尾是否减轻需要实测。
 
@@ -124,7 +131,7 @@ bash "$d/simplify.sh" --gpu 4 8
 
 两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可离线重算 SM Active 长尾。重新检查 CUDA 时间线或修改 NVLink 带宽筛选规则仍需服务器上的原始报告。
 
-不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次的 rank JSON 记录 `suite_variants`，默认检查全部 10 份报告，兼容旧版 5 组和 6 组批次。单组测量可用 `--variant gemm` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
+不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次的 rank JSON 记录 `suite_variants`，默认检查全部 12 份报告，兼容旧版 5、6 和 10 组批次。单组测量可用 `--variant gemm_dw` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
 
 `--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。若某个扫描点完全没有合格的计时样本，脚本保留带 SM 采样的诊断 ZIP，在清单中记为 `timing_status=incomplete`，打印 `Download` 后返回 1。导出失败或元数据、几何、计数器等硬错误仍停止打包。
 

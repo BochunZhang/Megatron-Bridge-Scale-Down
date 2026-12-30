@@ -44,16 +44,20 @@ def _workload(cfg, device):
     import transformer_engine_torch as tex
     from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 
-    # Same BF16 dX layout and Q/hidden RMSNorm shapes as 04-motivation/02.
     m, n, k = cfg["shape"]
+    wgrad = cfg["variant"].removesuffix("_recv_only") == "gemm_dw"
+    input_shape = (k, m) if wgrad else (m, k or n)
     calls, checks = [], []
     for _ in range(cfg["kernels"]):
-        x = torch.randn((m, k or n), dtype=torch.bfloat16, device=device)
+        x = torch.randn(input_shape, dtype=torch.bfloat16, device=device)
         y = torch.empty((m, n), dtype=x.dtype, device=device)
         if k:
-            w = torch.randn((k, n), dtype=x.dtype, device=device)
-            call = partial(general_gemm, w, x, layout="NN", grad=True, out=y, out_dtype=x.dtype)
-            ref = x[:8].float() @ w[:, :8].float()
+            # TE takes column-major operands. Pass (X, dY) for dW = dY.T @ X, (W, dY) for dX = dY @ W.
+            rhs = torch.randn((k, n), dtype=x.dtype, device=device)
+            layout = "NT" if wgrad else "NN"
+            call = partial(general_gemm, rhs, x, layout=layout, grad=True, accumulate=False, out=y, out_dtype=x.dtype)
+            rows = x[:, :8].T if wgrad else x[:8]
+            ref = rows.float() @ rhs[:, :8].float()
         else:
             w = torch.zeros(n, dtype=x.dtype, device=device)
             call = partial(tex.rmsnorm_fwd, x, w, 1e-6, y, None, tex.DType.kBFloat16, cfg["rmsnorm_fwd_margin"], True)

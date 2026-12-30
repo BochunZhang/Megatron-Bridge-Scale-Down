@@ -23,7 +23,7 @@ from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 
 from sm_tail import SAMPLE_FIELDS, TailRule, add_tail_options, measure_replay, sm_intervals
-from sweep import MARGIN_BASELINES, MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
+from sweep import LEGACY_TEN, MARGIN_BASELINES, MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
 
 
 # Share the exact NVTX correlation, UUID mapping convention and interval
@@ -34,6 +34,7 @@ from analyse import _STOCK_KERNELS, _TABLES, _metrics, _read_metrics, _replays  
 
 _STYLES = {
     "gemm": ("FC2 dX", "#136dac", "o"),
+    "gemm_dw": ("FC2 dW", "#008478", "P"),
     "gemm_sensitive": ("O dX", "#d6541a", "s"),
     "gemm_sensitive_margin": ("O dX + margin", "#8051a6", "D"),
     "rmsnorm": ("Q RMSNorm", "#008472", "^"),
@@ -67,6 +68,7 @@ def _metadata(directory: Path) -> dict:
     points = [Point(**p) for p in cfg["points"]]
     reserve = max(p.ctas for p in points)
     margin = cfg["gemm_margin"]
+    variants = cfg.get("suite_variants", LEGACY_TEN)
     if (
         cfg["world"] not in MODEL
         or cfg["world"] % cfg["local_world"]
@@ -76,7 +78,8 @@ def _metadata(directory: Path) -> dict:
         or not cfg["nccl_sha256"]
         or cfg["sm_mhz_before"] != 1800
         or cfg["sm_mhz_after"] != 1800
-        or ("suite_variants" in cfg and cfg["suite_variants"] != list(SHAPES))
+        or variants not in (list(SHAPES), LEGACY_TEN)
+        or cfg["variant"] not in variants
         or tuple(cfg["shape"]) != SHAPES[cfg["variant"]]
         or cfg["recv_only"] != (cfg["variant"] in PASSIVE_VARIANTS)
         or cfg["compute_sync"] not in ("back_to_back", "external_event")

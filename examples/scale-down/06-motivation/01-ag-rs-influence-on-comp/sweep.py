@@ -17,6 +17,7 @@ OLD = ROOT / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
 MODEL = {4: (4, 6), 8: (2, 4), 16: (1, 2), 32: (1, 1), 64: (1, 1)}
 WORKLOADS = {
     "gemm": (4096, 17408, 5120),
+    "gemm_dw": (5120, 17408, 4096),
     "gemm_sensitive": (4096, 6144, 5120),
     "gemm_sensitive_margin": (4096, 6144, 5120),
     "rmsnorm": (98304, 256, 0),
@@ -24,6 +25,12 @@ WORKLOADS = {
 }
 PASSIVE_VARIANTS = {f"{name}_recv_only": name for name in WORKLOADS}
 SHAPES = {variant: shape for name, shape in WORKLOADS.items() for variant in (name, f"{name}_recv_only")}
+# Exact suite_variants recorded before FC2 dW was added.
+LEGACY_TEN = [
+    variant
+    for name in ("gemm", "gemm_sensitive", "gemm_sensitive_margin", "rmsnorm", "rmsnorm_hidden")
+    for variant in (name, f"{name}_recv_only")
+]
 MARGIN_BASELINES = {
     "gemm_sensitive_margin": "gemm_sensitive",
     "gemm_sensitive_margin_recv_only": "gemm_sensitive_recv_only",
