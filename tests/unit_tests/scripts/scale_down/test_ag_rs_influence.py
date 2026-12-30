@@ -136,7 +136,7 @@ def _fixture(db, cfg):
       (3,'ncclSymkDevKernel_AllGather_STMC(args)'),(4,'ncclSymkDevKernel_ReduceScatter_LDMC_sum_bf16(args)');
     """)
     names = [
-        "SM Active",
+        "SM Active [Throughput %]",
         "DRAM Read",
         "DRAM Write",
         "C2C RX User Data",
@@ -149,6 +149,7 @@ def _fixture(db, cfg):
     for i, name in enumerate(names):
         db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (259,?,?)", (i, name))
     db.execute("INSERT INTO TARGET_INFO_GPU VALUES ('GPU-peer',3,4)")
+    db.execute("INSERT INTO TARGET_INFO_GPU_METRICS VALUES (260,0,'SM Active')")
     for i, (op, key) in enumerate(cfg["cases"], 1):
         base = i * 200000
         db.execute(
@@ -165,6 +166,10 @@ def _fixture(db, cfg):
         db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (33554433,?,?,1)", (base + 1, i))
         peer = insert.replace("16777216,?,2", "33554432,?,3")
         db.execute(peer, (i, i, 1, base + 10000, base + 10000 + duration, 2, 2176, 256))
+        for t in range(base, base + 90001, 10000):
+            db.execute("INSERT INTO GPU_METRICS VALUES (?,260,0,98)", (t,))
+            if op == "solo":
+                db.execute("INSERT INTO GPU_METRICS VALUES (?,259,0,95)", (t,))
         if op == "solo":
             continue
         db.execute(peer, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, key // 100, (key % 100) * 32))
@@ -172,7 +177,11 @@ def _fixture(db, cfg):
             db.execute(insert, (i, i, 2, base, base + 90000, 3 if op == "ag" else 4, key // 100, (key % 100) * 32))
         for t in range(base, base + 90001, 10000):
             for j in range(len(names)):
-                value = {5: 4500000 if op == "ag" else 0, 8: 3300000 if op == "rs" else 0}.get(j, 0)
+                value = {
+                    0: 90 if t < base + 50000 else 20,
+                    5: 4500000 if op == "ag" else 0,
+                    8: 3300000 if op == "rs" else 0,
+                }.get(j, 0)
                 db.execute("INSERT INTO GPU_METRICS VALUES (?,259,?,?)", (t, j, value))
 
 
@@ -244,6 +253,14 @@ def test_sqlite_to_plot(modules, monkeypatch, tmp_path, variant):
     assert float(summary["ag"]["gbps"]) == 450
     assert float(summary["rs"]["gbps"]) == 330
     assert int(summary["ag"]["sm_max"]) == (0 if passive else 4)
+    assert summary["ag"]["last_sm_tail_median_us"] == "20.0"
+    assert summary["solo"]["last_sm_tails"] == "0"
+    with (tmp_path / "sm_tails.csv").open() as stream:
+        tails = {(int(r["rank"]), r["op"]): r for r in csv.DictReader(stream)}
+    assert len(tails) == 6
+    assert tails[0, "ag"]["sm_tail_status"] == "detected"
+    assert tails[0, "ag"]["sm_tail_start_ns"] == "450000"
+    assert tails[1, "ag"]["sm_tail_status"] == tails[0, "solo"]["sm_tail_status"] == "not_detected"
     assert (tmp_path / "warps-bandwidth.svg").stat().st_size > 1000
     assert (tmp_path / "bandwidth-slowdown.png").stat().st_size > 1000
     with closing(sqlite3.connect(path)) as db:
@@ -338,8 +355,31 @@ def test_summary_only_export_and_failure(modules, monkeypatch, tmp_path):
         assert not any(name.endswith((".nsys-rep", ".sqlite")) for name in archive.namelist())
         assert "analysis/kernels.csv" in archive.namelist()
         assert "analysis/replays.csv" in archive.namelist()
+        original = archive.read("analysis/sm_tails.csv")
+        sm = list(csv.DictReader(archive.read("analysis/sm_active.csv").decode().splitlines()))
+        assert len(sm) == 2 * (4 + 6 + 6)
+        assert {r["op"] for r in sm} == {"solo", "ag", "rs"}
+        assert all(r["scope"] == "exclusive" for r in sm)
+        assert [float(r["sm_active_pct"]) for r in sm if r["op"] == "ag" and r["rank"] == "0"] == [90] * 4 + [20] * 2
+        assert json.loads(archive.read("manifest.json"))["sm_tail"] == {"ratio": 0.5, "min_samples": 2}
         rows = list(csv.DictReader(archive.read("analysis/summary.csv").decode().splitlines()))
         assert {r["op"]: float(r["gbps"]) for r in rows} == {"solo": 0, "ag": 450, "rs": 330}
+    rescored = tmp_path / "again.csv"
+    subprocess.run([sys.executable, SUITE / "sm_tail.py", output, "-o", rescored], check=True)
+    assert rescored.read_bytes() == original
+    stricter = tmp_path / "stricter.csv"
+    subprocess.run(
+        [sys.executable, SUITE / "sm_tail.py", output, "--sm-tail-min-samples", "3", "-o", stricter], check=True
+    )
+    with stricter.open() as stream:
+        tails = list(csv.DictReader(stream))
+    assert next(r for r in tails if r["op"] == "rs" and r["rank"] == "0")["sm_tail_status"] == "short_dip"
+    incomplete = tmp_path / "diagnostic.zip"
+    result = _collect(tmp_path, *args, "--min-gbps", "400", "-o", incomplete)
+    assert result.returncode == 1 and "Download" in result.stderr
+    with ZipFile(incomplete) as archive:
+        assert json.loads(archive.read("manifest.json"))["timing_status"] == "incomplete"
+        assert archive.read("analysis/sm_tails.csv") == original
     cli.write_text("#!/bin/sh\nexit 1\n")
     failed = tmp_path / "failed.zip"
     assert _collect(tmp_path, *args, "-o", failed).returncode != 0
@@ -421,3 +461,105 @@ def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_p
     assert plot.sweep_controls(current) != plot.sweep_controls(legacy)
     result = _collect(tmp_path, "--check-only")
     assert result.returncode == 0 and "Checked 5 reports" in result.stderr
+
+
+def test_sm_tail_attribution_masked_then_last(modules):
+    from sm_tail import TailRule, measure_replay, sm_intervals
+
+    ops = [dict(start=3, end=72), dict(start=60, end=149)]
+    # Low bins in kernel 1 before a successor overlaps its end cannot
+    # establish a terminal drop. A final edge across idle is also ambiguous.
+    times = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 131, 140, 150]
+    activity = [1, 90, 90, 90, 10, 10, 70, 90, 90, 90, 90, 90, 15, 10, 0, 0]
+    samples = [SimpleNamespace(timestamp=t, metric="SM Active", value=v) for t, v in zip(times, activity, strict=True)]
+    bins = sm_intervals(samples, ops, period_ns=10)
+    assert len(bins) == 15
+    assert bins[0]["scope"] == bins[-1]["scope"] == "boundary"
+    assert bins[6]["scope"] == "mixed" and bins[6]["indices"] == "1|2"
+    a, b = measure_replay(ops, bins, metric_hz=100000000, rule=TailRule())
+    assert a["sm_end_masked"] and a["sm_tail_status"] == "overlap" and a["sm_tail_us"] is None
+    assert a["sm_low_samples"] == 2
+    assert b["is_last"] and b["sm_tail_status"] == "detected"
+    assert (b["sm_tail_start_ns"], b["sm_tail_end_ns"], b["sm_tail_us"]) == (120, 140, 0.02)
+    assert b["sm_tail_mean_pct"] == pytest.approx((11 * 15 + 9 * 10) / 20)
+
+
+@pytest.mark.parametrize(
+    "values,status",
+    [
+        ([95, 91, 15, 5], "detected"),
+        ([95, 90, 15, 90], "not_detected"),
+        ([95, 90, 80, 8], "short_dip"),
+        ([0, 0, 0, 0], "no_reference"),
+        ([90, 5], "insufficient"),
+        ([90, 90, 20, None], "gap"),
+    ],
+)
+def test_sm_tail_resolution(modules, values, status):
+    from sm_tail import TailRule, measure_replay, sm_intervals
+
+    ops = [dict(start=0, end=len(values) * 10)]
+    samples = [
+        SimpleNamespace(timestamp=i * 10, metric="SM Active [Throughput %]", value=v)
+        for i, v in enumerate([*values, 0])
+    ]
+    bins = sm_intervals(samples, ops, period_ns=10)
+    row = measure_replay(ops, bins, metric_hz=100000000, rule=TailRule())[0]
+    assert row["sm_tail_status"] == status
+    if status != "detected":
+        assert row["sm_tail_us"] is None
+
+
+def test_sm_tail_missing_ends_and_gaps(modules):
+    from sm_tail import TailRule, measure_replay, sm_intervals
+
+    ops = [dict(start=0, end=80)]
+    samples = [
+        SimpleNamespace(timestamp=t, metric="SM Active", value=90 if t < 30 else 10)
+        for t in (0, 10, 20, 30, 40, 60, 70, 80)
+    ]
+    bins = sm_intervals(samples, ops, period_ns=10)
+    assert bins[4]["scope"] == "gap"
+    assert measure_replay(ops, bins, metric_hz=100000000, rule=TailRule())[0]["sm_tail_status"] == "gap"
+    with pytest.raises(ValueError):
+        TailRule(ratio=1)
+    with pytest.raises(ValueError):
+        TailRule(min_samples=0)
+
+
+def test_last_sm_tail_survives_cadence_exclusion(modules, monkeypatch, tmp_path):
+    sweep, _, plot = modules
+    cfg, _ = _rank_metadata(sweep, monkeypatch, tmp_path, "gemm")
+    configs = plot._metadata(tmp_path)
+    for conf in configs.values():
+        conf["kernels"] = 2
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        _fixture(db, cfg)
+        db.executescript("""
+        UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=start+10000 WHERE demangledName=2;
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL
+            SELECT globalPid,correlationId,deviceId,graphId,3,streamId,start-20000,start,
+                   demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,maxActiveClusters,dynamicSharedMemory
+            FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE demangledName=2;
+        """)
+        rows = plot._rows(db, configs)
+        last = next(r for r in rows if r["op"] == "ag" and r["is_last"])
+        assert last["timing_reason"] == "last_kernel" and last["timing_us"] is None
+        assert last["sm_tail_status"] == "detected" and last["sm_tail_us"] == 20
+        replays, summary = plot._summarize(rows)
+        assert next(r for r in replays if r["op"] == "ag")["last_sm_tail_us"] == 20
+        assert next(r for r in summary if r["op"] == "ag")["last_sm_evaluable"] == 1
+
+
+def test_nearby_replays_retain_edge_samples(modules, monkeypatch):
+    _, _, plot = modules
+
+    def read(db, windows):
+        assert windows == {1: [(10, 60, "a")]}
+        return {"a": [SimpleNamespace(timestamp=t) for t in (60, 40, 20, 30, 50, 10)]}
+
+    monkeypatch.setattr(plot, "_read_metrics", read)
+    result = plot._read_replay_metrics(None, {1: [(10, 40, "a"), (30, 60, "b")]})
+    assert [s.timestamp for s in result["a"]] == [10, 20, 30, 40]
+    assert [s.timestamp for s in result["b"]] == [30, 40, 50, 60]

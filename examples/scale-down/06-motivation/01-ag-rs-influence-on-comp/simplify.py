@@ -12,13 +12,15 @@ import re
 import sqlite3
 import subprocess
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from plot import _metadata, analyse_reports, sweep_controls
+from plot import MissingTimingSamples, _metadata, analyse_reports, sweep_controls
+from sm_tail import TailRule, add_tail_options
 from sweep import MODEL, ROOT, SHAPES
 
 
@@ -115,6 +117,7 @@ def _check(batches: dict[int, Path], variants: list[str] | None) -> dict[Path, t
 
 
 def _collect(args: argparse.Namespace) -> None:
+    rule = TailRule(args.sm_tail_ratio, args.sm_tail_min_samples)
     root = args.results_root.expanduser().resolve(strict=True)
     batches = _select(root, args)
     files = _check(batches, args.variant)
@@ -134,6 +137,8 @@ def _collect(args: argparse.Namespace) -> None:
         batches=[b.name for b in batches.values()],
         variants=sorted({p.parent.parent.name for p in reports}),
         min_gbps=args.min_gbps if args.summary_only else None,
+        sm_tail=asdict(rule) if args.summary_only else None,
+        timing_status="complete" if args.summary_only else "not_analysed",
         source_reports=[p.relative_to(root).as_posix() for p in reports],
     )
     with TemporaryDirectory(dir=output.parent, prefix=".ag-rs-") as temp:
@@ -144,7 +149,13 @@ def _collect(args: argparse.Namespace) -> None:
             if not render:
                 _LOG.info("Matplotlib unavailable. Including CSVs without figures.")
             try:
-                analyse_reports(reports, out=analysis, nsys_bin=args.nsys_bin, render=render, min_gbps=args.min_gbps)
+                analyse_reports(
+                    reports, out=analysis, nsys_bin=args.nsys_bin, render=render, min_gbps=args.min_gbps, rule=rule
+                )
+            except MissingTimingSamples as exc:
+                # Keep the SM evidence even if NVLink/timing gates excluded an entire point.
+                manifest.update(timing_status="incomplete", timing_error=str(exc))
+                _LOG.warning("%s Retaining the diagnostic ZIP.", exc)
             except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError, ImportError) as exc:
                 raise ValueError(f"Analysis failed, omit --summary-only to collect raw traces. {exc}") from exc
         with ZipFile(staging, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
@@ -162,6 +173,8 @@ def _collect(args: argparse.Namespace) -> None:
         # Publish only a closed archive, without replacing a concurrent collection.
         os.link(staging, output)
     _LOG.info("Download %s (%.2f MiB)", output.resolve(), output.stat().st_size / 2**20)
+    if manifest["timing_status"] == "incomplete":
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -181,10 +194,16 @@ def main() -> None:
     )
     parser.add_argument("--nsys-bin", default=os.getenv("NSYS_BIN"))
     parser.add_argument("--min-gbps", type=float, default=0, help="Minimum directional rate for --summary-only")
+    add_tail_options(parser)
     parser.add_argument("-o", "--output", type=Path, help="New ZIP file, defaults to the results root")
     args = parser.parse_args()
     if args.min_gbps and not args.summary_only:
         parser.error("--min-gbps requires --summary-only")
+    if not args.summary_only and (args.sm_tail_ratio, args.sm_tail_min_samples) != (
+        TailRule.ratio,
+        TailRule.min_samples,
+    ):
+        parser.error("SM tail options require --summary-only")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         _collect(args)

@@ -116,14 +116,38 @@ bash "$d/simplify.sh" --gpu 4 8
 
 | 方式 | ZIP 内容 | 运行条件 |
 |---|---|---|
-| `--summary-only` | `analysis/kernels.csv`、`analysis/replays.csv`、`analysis/summary.csv`，已安装 Matplotlib 时额外包含 PNG 和 SVG | 服务器可执行匹配版本的 `nsys export`，可通过 `NSYS_BIN` 或 `--nsys-bin` 指定。无需下载 `.nsys-rep` |
+| `--summary-only` | `analysis/` 下的 `sm_active.csv`、`sm_tails.csv`、`kernels.csv`、`replays.csv`、`summary.csv`，已安装 Matplotlib 时额外包含 PNG 和 SVG | 服务器可执行匹配版本的 `nsys export`，可通过 `NSYS_BIN` 或 `--nsys-bin` 指定。无需下载 `.nsys-rep` |
 | 默认 | 每个算子的 node0 原始 `.nsys-rep`，4 卡和 8 卡各 6 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
 
-两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可查看每个 kernel 的统计和去留原因。重新检查原始时间线或改变采样筛选规则需要保留原始报告。
+两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可离线重算 SM Active 长尾。重新检查 CUDA 时间线或修改 NVLink 带宽筛选规则仍需服务器上的原始报告。
 
 不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次默认要求六个算子齐全，旧版五算子批次仍可打包。单算子测量可用 `--variant gemm` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
 
-`--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。导出或分析失败时保留原始数据，可去掉 `--summary-only` 下载原始包排查。
+`--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。若某个扫描点完全没有合格的计时样本，脚本保留带 SM 采样的诊断 ZIP，在清单中记为 `timing_status=incomplete`，打印 `Download` 后返回 1。导出失败或元数据、几何、计数器等硬错误仍停止打包。
+
+## 用 SM Active 检查每个计算的尾部
+
+已有 Nsys 报告时，在服务器更新脚本并重新运行 `bash "$d/simplify.sh" --gpu 4 8 --summary-only` 即可。旧 ZIP 缺少逐点数据，不能从时长反推出 SM Active。
+
+1. 查看 `sm_tails.csv`，筛选 `is_last=True` 可定位每组最后一个计算。再筛选 `rank=0` 可和原有性能曲线对应。每个已采集 rank 的每次回放都保留所有计算，包括独跑、被动模式、被带宽筛选剔除的计算和没有后继的最后一个。只覆盖 node0 报告内的 GPU。
+2. 用 `world,variant,compute_sync,op,ctas,warps,repeat,rank,gpu_id` 关联 `sm_active.csv`。每行是一次回放计算窗口内或跨越窗口边界的原始 SM Active 采样，保留 `start_ns`、`end_ns` 和 `sm_active_pct`。区间按相邻时间戳计算。与多个计算相交时，`indices` 列出全部序号，例如 `9|10`，只保存一行。只有完全落在单个计算里的区间才填写 `index`，并标记 `scope=exclusive`。跨边界、混合、空隙、异常和缺采样的区间保留供复查。
+3. 在每个计算内，以独享采样区间的前一半（向下取整，至少两个）的 SM Active 中位数作参考。从最后一个完整区间向前查找连续低值，默认要求至少两个区间均不超过参考值的 50%，且低值段之前至少保留两个区间。中间下降后回升不算末尾长尾。默认 100 kHz 下一个区间约 10 µs，短 RMSNorm 可能没有足够的完整区间。
+
+| `sm_tail_status` | 含义 |
+|---|---|
+| `detected` | 检测到持续下降。`sm_tail_start_ns`、`sm_tail_end_ns`、`sm_tail_us`、`sm_tail_mean_pct` 记录实测低值段的边界、时长和按时间加权的平均 SM Active。没有把最后一个完整采样到 kernel 结束的未观测部分加进去。 |
+| `short_dip` / `not_detected` | 末尾低值持续时间未达到样本数要求，或未观测到末尾低值。可查看 `sm_low_samples` 和 `sm_low_us`。 |
+| `overlap` | 后继计算已经启动，可能遮住当前计算的尾部。记录可见部分的低值段，不给出完整长尾时长。`sm_end_masked` 单独标出这类交叠，即使样本不足也保留。 |
+| `insufficient` / `gap` / `no_reference` | 完整样本不足、采样不连续或无有效的正参考值。无法判断。 |
+
+SM Active 反映整张 GPU 的活动，仍包括并发通信。该判据识别低活跃度尾段的候选，无法仅凭它确定剩余 CTA 数或根因。尾部诊断与 NVLink 覆盖验收独立，不从原始耗时或主图中扣除尾部。rank 0 的 `replays.csv` 给出 `last_sm_tail_status` 和 `last_sm_tail_us`，`summary.csv` 给出 `last_sm_tails`、`last_sm_evaluable` 和只对检出样本计算的 `last_sm_tail_median_us`。无法判断时不计为零时长。
+
+只需下载新的小包即可在本地修改规则。下面将最低连续区间数改为 1，以查看单个完整采样的短暂下降。输出为新的逐 kernel 表，保留原 ZIP。两个参数也可直接用于 `plot.py` 或 `simplify.sh --summary-only`。
+
+```bash
+uv run --no-sync python "$d/sm_tail.py" "$ZIP" -o sm-tails-rechecked.csv \
+    --sm-tail-ratio 0.5 --sm-tail-min-samples 1
+```
 
 ## 画图和验收
 

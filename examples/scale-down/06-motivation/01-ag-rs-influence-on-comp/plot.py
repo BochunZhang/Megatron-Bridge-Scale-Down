@@ -14,6 +14,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from contextlib import closing
 from itertools import pairwise
@@ -21,6 +22,7 @@ from pathlib import Path
 from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 
+from sm_tail import SAMPLE_FIELDS, TailRule, add_tail_options, measure_replay, sm_intervals
 from sweep import MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
 
 
@@ -157,7 +159,39 @@ def _traffic(samples: list, *, op: str, passive: bool, min_gbps: float) -> tuple
     return median(rates), "kept" if min(rates) > min_gbps else "inactive"
 
 
-def _rows(db: sqlite3.Connection, cfgs: dict, *, min_gbps: float = 0.0) -> list[dict]:
+def _read_replay_metrics(db: sqlite3.Connection, windows: dict) -> dict:
+    """Merge intersecting padded windows before using the single-owner reader."""
+    merged, members = defaultdict(list), defaultdict(list)
+    for gpu, spans in windows.items():
+        ranges = merged[gpu]
+        for start, end, key in sorted(spans):
+            if ranges and start <= ranges[-1][1]:
+                left, right, owner = ranges[-1]
+                ranges[-1] = (left, max(right, end), owner)
+            else:
+                owner = key
+                ranges.append((start, end, owner))
+            members[owner].append((start, end, key))
+    samples = _read_metrics(db, merged)
+    for owner, spans in members.items():
+        if len(spans) == 1:
+            continue
+        source = sorted(samples.pop(owner, []), key=lambda s: s.timestamp)
+        times = [s.timestamp for s in source]
+        for start, end, key in spans:
+            samples[key] = source[bisect_left(times, start) : bisect_right(times, end)]
+    return samples
+
+
+def _rows(
+    db: sqlite3.Connection,
+    cfgs: dict,
+    *,
+    min_gbps: float = 0.0,
+    rule: TailRule = TailRule(),
+    sample_writer=None,
+    tails: list[dict] | None = None,
+) -> list[dict]:
     cfg = cfgs[0]
     points = {(p.op, p.key): p for p in (Point(**data) for data in cfg["points"])}
     devices = {
@@ -166,6 +200,7 @@ def _rows(db: sqlite3.Connection, cfgs: dict, *, min_gbps: float = 0.0) -> list[
     }
     launches = {(r["op"], r["key"], r["repeat"]): r for r in cfg["launches"]}
     geometry, runs, windows, peer = {}, {}, defaultdict(list), {}
+    period = 1e9 / cfg["metric_hz"]
     for key, nodes, _ in _replays(db, cfgs, None):
         rank, op, identifier, repeat = key
         device, gpu = devices[cfgs[rank]["uuid"].lower()]
@@ -179,19 +214,42 @@ def _rows(db: sqlite3.Connection, cfgs: dict, *, min_gbps: float = 0.0) -> list[
                 raise ValueError(f"Compute kernel or geometry changed on rank {rank} at {point}")
         if rank == 1 and cfg["recv_only"] and bg:
             peer[op, identifier, repeat] = bg
-        if rank == 0:
-            runs[key] = (point, ops, bg)
-            if op != "solo":
-                windows[gpu].append((ops[0]["start"], ops[-1]["end"], key))
-    samples = _read_metrics(db, windows)
+        # Keep the samples straddling the first and last edges for inspection.
+        # The original traffic analysis below still sees its exact old window.
+        runs[key] = (point, ops, bg, gpu)
+        windows[gpu].append((ops[0]["start"] - 2 * period, ops[-1]["end"] + 2 * period, key))
+    samples = _read_replay_metrics(db, windows)
     rows = []
-    for key, (point, ops, bg) in runs.items():
-        _, op, identifier, repeat = key
+    for key, (point, ops, bg, gpu) in runs.items():
+        rank, op, identifier, repeat = key
+        raw = samples.pop(key, [])
+        sm = sm_intervals(raw, ops, period_ns=period)
+        measurements = measure_replay(ops, sm, metric_hz=cfg["metric_hz"], rule=rule)
+        identity = dict(
+            world=cfg["world"],
+            variant=cfg["variant"],
+            compute_sync=cfg["compute_sync"],
+            op=op,
+            ctas=point.ctas,
+            warps=point.warps,
+            repeat=repeat,
+            rank=rank,
+            gpu_id=gpu,
+        )
+        if sample_writer is not None:
+            sample_writer.writerows(identity | s for s in sm)
+        if tails is not None:
+            tails.extend(
+                dict(**identity, compute_kernel=k["name"], **m) for k, m in zip(ops, measurements, strict=True)
+            )
+        if rank != 0:
+            continue
         # _metrics also returns boundary and multi-hit samples with index=None.
         # Reassign by time so a long overlapping tail cannot delete its successor's samples.
         samples_in_run = []
         if op != "solo":
-            samples_in_run = _metrics(samples[key], ops, 1e9 / cfg["metric_hz"])
+            active = [s for s in raw if ops[0]["start"] <= s.timestamp <= ops[-1]["end"]]
+            samples_in_run = _metrics(active, ops, period)
         event = launches[op, identifier, repeat]
         # Only compare timestamps in the same node 0 report. Rank 1's
         # collective brackets the passive run when this GPU is traced.
@@ -237,14 +295,12 @@ def _rows(db: sqlite3.Connection, cfgs: dict, *, min_gbps: float = 0.0) -> list[
                     rmsnorm_margin=cfg["rmsnorm_fwd_margin"],
                     full_bytes=cfg["full_bytes"],
                     repeat=repeat,
-                    index=index,
+                    **measurements[index - 1],
                     sm_count=len(set(event["sm_ids"])),
                     compute_kernel=kernel["name"],
                     grid=kernel["grid"],
                     threads=kernel["threads"],
                     cluster=kernel["cluster"],
-                    start_ns=kernel["start"],
-                    end_ns=kernel["end"],
                     comm_us=(bg["end"] - bg["start"]) / 1000 if bg else None,
                     coverage_rank=0 if bg else 1 if reference else None,
                     start_gap_us=(kernel["start"] - bg["start"]) / 1000 if bg else None,
@@ -290,6 +346,8 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 "compute_sync",
                 "timing",
                 "min_gbps",
+                "sm_tail_ratio",
+                "sm_tail_min_samples",
             )
         }
         by_repeat = defaultdict(list)
@@ -317,6 +375,11 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                     span_per_kernel_us=span / len(items),
                     solo_span_us=solo_span,
                     last_kernel_us=items[-1]["compute_us"],
+                    last_sm_tail_status=items[-1]["sm_tail_status"],
+                    last_sm_tail_us=items[-1]["sm_tail_us"],
+                    last_sm_low_us=items[-1]["sm_low_us"],
+                    last_sm_samples=items[-1]["sm_samples"],
+                    sm_tails=sum(r["sm_tail_status"] == "detected" for r in items),
                     overlap_us=sum(r["overlap_next_us"] or 0 for r in items),
                     gap_us=sum(r["gap_next_us"] or 0 for r in items),
                 )
@@ -327,6 +390,9 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         matched = [r for r in runs if r["timing_kept"]]
         full = [r for r in runs if r["kept"] == r["total"] and r["timing_kept"] == r["timing_total"]]
         raw = [r["compute_us"] for r in group if r["reason"] == "kept"]
+        tails = [r["sm_tail_us"] for r in group if r["sm_tail_status"] == "detected"]
+        last_tails = [r["last_sm_tail_us"] for r in runs if r["last_sm_tail_status"] == "detected"]
+        evaluable = {"detected", "short_dip", "not_detected"}
         solo_us = median(r["solo_us"] for r in matched) if matched else None
         latency = median(r["compute_us"] for r in matched) if matched else None
         summary.append(
@@ -348,6 +414,13 @@ def _summarize(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 kernel_median_us=median(raw) if raw else None,
                 kernel_p95_us=quantiles(raw, n=100, method="inclusive")[94] if len(raw) > 1 else None,
                 kernel_max_us=max(raw) if raw else None,
+                sm_tails=len(tails),
+                sm_evaluable=sum(r["sm_tail_status"] in evaluable for r in group),
+                sm_tail_median_us=median(tails) if tails else None,
+                sm_masked=sum(r["sm_end_masked"] for r in group),
+                last_sm_tails=len(last_tails),
+                last_sm_evaluable=sum(r["last_sm_tail_status"] in evaluable for r in runs),
+                last_sm_tail_median_us=median(last_tails) if last_tails else None,
                 span_per_kernel_us=median(r["span_per_kernel_us"] for r in full) if full else None,
                 span_slowdown_pct=100
                 * (median(r["span_us"] for r in full) / median(r["solo_span_us"] for r in full) - 1)
@@ -465,8 +538,32 @@ def sweep_controls(cfg: dict) -> dict:
     }
 
 
+class MissingTimingSamples(ValueError):
+    """A report was analysed, but some sweep points have no usable timing samples."""
+
+
+def _read_report(path, *, nsys, cfgs, min_gbps, rule, writer, tails):
+    with TemporaryDirectory(prefix="ag-rs-") as temp:
+        sql = path
+        if path.suffix == ".nsys-rep":
+            sql = Path(temp) / "trace.sqlite"
+            subprocess.run(
+                [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={sql}", str(path.resolve())],
+                check=True,
+            )
+        with closing(sqlite3.connect(sql.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            return _rows(db, cfgs, min_gbps=min_gbps, rule=rule, sample_writer=writer, tails=tails)
+
+
 def analyse_reports(
-    paths: list[Path], *, out: Path, nsys_bin: str | None, render: bool, min_gbps: float = 0.0
+    paths: list[Path],
+    *,
+    out: Path,
+    nsys_bin: str | None,
+    render: bool,
+    min_gbps: float = 0.0,
+    rule: TailRule = TailRule(),
 ) -> None:
     """Analyse an explicit report set, optionally skipping figures on a collection host."""
     candidates = (
@@ -479,35 +576,36 @@ def analyse_reports(
     kernels, replays, summary, seen = [], [], [], set()
     controls = {}
     modes = set()
-    for path in paths:
-        cfgs = _metadata(path.parent)
-        cfg = cfgs[0]
-        modes.add((cfg["compute_sync"], cfg["kernels"] == 1))
-        if len(modes) != 1:
-            raise ValueError("Analyse different compute synchronization or single-kernel controls separately")
-        case = cfg["world"], cfg["variant"]
-        control = sweep_controls(cfg)
-        if controls.setdefault(cfg["world"], control) != control:
-            raise ValueError(f"Cannot overlay unmatched sweeps at {case}")
-        if case in seen:
-            raise ValueError(f"Select only one batch per GPU count and operator: {case}")
-        seen.add(case)
-        with TemporaryDirectory(prefix="ag-rs-") as temp:
-            sql = path
-            if path.suffix == ".nsys-rep":
-                sql = Path(temp) / "trace.sqlite"
-                subprocess.run(
-                    [nsys, "export", "--type=sqlite", f"--tables={_TABLES}", f"--output={sql}", str(path.resolve())],
-                    check=True,
-                )
-            with closing(sqlite3.connect(sql.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                db.row_factory = sqlite3.Row
-                rows = _rows(db, cfgs, min_gbps=min_gbps)
-            kernels.extend(rows)
-            runs, points = _summarize(rows)
-            replays.extend(runs)
-            summary.extend(points)
+    tails = []
     out.mkdir(parents=True, exist_ok=True)
+    # Stream raw samples across reports, keeping memory bounded by one report.
+    with TemporaryDirectory(dir=out) as scratch:
+        sample_file = Path(scratch) / "sm_active.csv"
+        with sample_file.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=SAMPLE_FIELDS)
+            writer.writeheader()
+            for path in paths:
+                cfgs = _metadata(path.parent)
+                cfg = cfgs[0]
+                modes.add((cfg["compute_sync"], cfg["kernels"] == 1))
+                if len(modes) != 1:
+                    raise ValueError("Analyse different compute synchronization or single-kernel controls separately")
+                case = cfg["world"], cfg["variant"]
+                control = sweep_controls(cfg)
+                if controls.setdefault(cfg["world"], control) != control:
+                    raise ValueError(f"Cannot overlay unmatched sweeps at {case}")
+                if case in seen:
+                    raise ValueError(f"Select only one batch per GPU count and operator: {case}")
+                seen.add(case)
+                rows = _read_report(
+                    path, nsys=nsys, cfgs=cfgs, min_gbps=min_gbps, rule=rule, writer=writer, tails=tails
+                )
+                kernels.extend(rows)
+                runs, points = _summarize(rows)
+                replays.extend(runs)
+                summary.extend(points)
+        sample_file.replace(out / "sm_active.csv")
+    _write(out / "sm_tails.csv", tails)
     _write(out / "kernels.csv", kernels)
     _write(out / "replays.csv", replays)
     _write(out / "summary.csv", summary)
@@ -522,8 +620,14 @@ def analyse_reports(
     logging.info(
         "Kept %d/%d timing samples", sum(r["timing_kept"] for r in summary), sum(r["timing_total"] for r in summary)
     )
+    logging.info(
+        "SM Active tails on traced GPUs: %d detected, %d on last kernels, %d total kernels",
+        sum(t["sm_tail_status"] == "detected" for t in tails),
+        sum(t["is_last"] and t["sm_tail_status"] == "detected" for t in tails),
+        len(tails),
+    )
     if missing:
-        raise ValueError(f"{len(missing)} points have no valid samples. Inspect kernels.csv")
+        raise MissingTimingSamples(f"{len(missing)} points have no valid samples. Inspect kernels.csv")
 
 
 def main() -> None:
@@ -535,13 +639,21 @@ def main() -> None:
     parser.add_argument(
         "--min-gbps", type=float, default=0, help="Require each complete traffic interval above this rate"
     )
+    add_tail_options(parser)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     paths = [p for src in args.sources for p in (sorted(src.rglob("*.nsys-rep")) if src.is_dir() else [src])]
     if not paths:
         parser.error("No .nsys-rep files found")
     try:
-        analyse_reports(paths, out=args.out, nsys_bin=args.nsys_bin, render=True, min_gbps=args.min_gbps)
+        analyse_reports(
+            paths,
+            out=args.out,
+            nsys_bin=args.nsys_bin,
+            render=True,
+            min_gbps=args.min_gbps,
+            rule=TailRule(args.sm_tail_ratio, args.sm_tail_min_samples),
+        )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     logging.info("Results in %s", args.out)
