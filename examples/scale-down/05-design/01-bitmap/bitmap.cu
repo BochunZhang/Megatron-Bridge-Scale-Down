@@ -1,6 +1,6 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Shared15 V5 AllGather probe derived from h800-bitmap/latency.cu.
+// V5 AllGather / ReduceScatter probe derived from h800-bitmap/latency.cu.
 // Only the control path changes between measurements.
 #include <cuda.h>
 #include <dlfcn.h>
@@ -23,6 +23,8 @@ extern "C" __global__ void pausePlaceholder(uint64_t*,uint64_t*);
 #include <string>
 
 extern "C" int ncclMultimemProbeVersion();
+extern "C" int ncclBitmapModelCtas(ncclComm_t, int, size_t);
+extern "C" void ncclBitmapBlockWarps(int);
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); std::exit(2); } } while (0)
 #define CUDA(x) do { auto err_=(x); if(err_!=cudaSuccess) { std::fprintf(stderr,"CUDA %d %s: %s\n",__LINE__,#x,cudaGetErrorString(err_)); std::exit(3); } } while(0)
 #define NCCL(x) do { auto err_=(x); if(err_!=ncclSuccess) { std::fprintf(stderr,"NCCL %d %s: %s\n",__LINE__,#x,ncclGetErrorString(err_)); std::exit(4); } } while(0)
@@ -32,7 +34,12 @@ constexpr int N=BITMAP_GPUS, Local=BITMAP_LOCAL_GPUS, W=16, Pings=32;
 static_assert(N>=2 && N<=64 && Local>=1 && N%Local==0);
 constexpr size_t Bytes=128ull<<20, Elements=Bytes/2;
 constexpr uint64_t Timeout=1000000000ull;
-constexpr int Ctas=4, Workers=Ctas*15;
+struct Layout {
+  int rs, ctas, warps;
+  int workers() const { return ctas*(warps-1); }
+  const char* op() const { return rs ? "rs" : "ag"; }
+};
+int modelCtas[2]{};
 using T=__nv_bfloat16;
 struct alignas(128) Ping {
   uint32_t seq, ack;
@@ -40,8 +47,8 @@ struct alignas(128) Ping {
   int64_t lo,hi;
 };
 struct Control {
-  uint32_t ack[N*W*4],error,jitter;
-  uint64_t set[2],allSeen,clear[2],postWrite;
+  uint32_t ack[N*15*BitmapMaxCtas],error,jitter;
+  uint64_t set[2],allSeen,clear[2],successor;
   FlagEdge on,off;
 };
 struct Rank {
@@ -101,7 +108,7 @@ __global__ void calibrate(Ping* all) {
     }
   }
 }
-enum class SetPath : unsigned { Stream, Release, Relaxed, Standalone, Both, Injected, InjectedTail };
+enum class SetPath : unsigned { Stream, Source, Independent, Foreground, Adjacent };
 
 __global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false,int workers=W,
                             unsigned* flag=nullptr,SetPath path=SetPath::Stream) {
@@ -123,18 +130,16 @@ __global__ void waitWorkers(Control* c,unsigned expected,bool stamp=false,int wo
   while(now()-t<hold) {}
   if(stamp) {
     // Only this aligned word is communicated. Defer trace stores until after publication.
-    const auto pre=now();
-    uint64_t post=0;
-    if(path==SetPath::Release) {
-      asm volatile("st.release.sys.global.u32 [%0],%1;" :: "l"(flag), "r"(1u) : "memory");
-      post=now();
-    } else if(path==SetPath::Relaxed) {
-      asm volatile("st.relaxed.sys.global.u32 [%0],%1;" :: "l"(flag), "r"(1u) : "memory");
-      post=now();
-    }
-    c->set[0]=pre;
-    if(path!=SetPath::Stream) c->postWrite=post;
+    c->set[0]=now();
+    if(path==SetPath::Source) markFlag(flag,1,&c->on);
   }
+}
+
+// Common successor of the foreground operation. B clears in source, E at
+// its first SASS instruction. All paths execute the same successor.
+extern "C" __global__ void afterForeground(Control* c,unsigned* flag,bool source) {
+  if(source) markFlag(flag,0,&c->off);
+  c->successor=now();
 }
 
 __global__ void independentFlag(unsigned* flag,unsigned value,FlagEdge* edge) {
@@ -156,29 +161,42 @@ void writeFlag(Rank& r,unsigned value) {
 __device__ int value(int peer, size_t idx, unsigned seed) {
   return 1+((idx*13 + (idx>>11)*7 + peer*5 + seed)%(N<=16 ? 17 : 127));
 }
+// Each BF16 RS operand is in [1,4]. All partial sums are exact up to
+// 64 ranks. The full-buffer index includes the destination shard.
+__device__ int rsValue(int peer, size_t i, unsigned seed) {
+  unsigned x=unsigned(i)^seed^(unsigned(peer+1)*0x9e3779b9u);
+  x ^= x>>16;
+  x *= 0x7feb352du;
+  return 1+((x^(x>>15)) & 3);
+}
 template<bool Verify>
-__global__ void data(T* full,T* local,int rank,unsigned seed,unsigned* error) {
-  const size_t n=Elements*(Verify ? N : 1);
+__global__ void data(T* full,T* local,int rank,bool rs,unsigned seed,unsigned* error) {
+  const size_t n=Elements*((rs!=Verify)?N:1);
   for(size_t i=blockIdx.x*blockDim.x+threadIdx.x;i<n;i+=gridDim.x*blockDim.x) {
     if constexpr (!Verify) {
-      local[i]=__float2bfloat16(float(value(rank,i,seed)));
+      (rs?full:local)[i]=__float2bfloat16(float(rs?rsValue(rank,i,seed):value(rank,i,seed)));
     } else {
-      const int want=value(i/Elements,i%Elements,seed);
-      if(__bfloat162float(full[i])!=float(want)) atomicAdd(error,1u);
+      int want=0;
+      if(rs) {
+        for(int peer=0;peer<N;peer++) want+=rsValue(peer,rank*Elements+i,seed);
+      } else want=value(i/Elements,i%Elements,seed);
+      if(__bfloat162float((rs?local:full)[i])!=float(want)) atomicAdd(error,1u);
     }
   }
 }
 
 #include "team.cuh"
 
-void capture(Rank& r) {
-  constexpr int ctas=Ctas;
+void capture(Rank& r, Layout layout) {
+  const int ctas=layout.ctas;
+  if(r.graph) CUDA(cudaGraphExecDestroy(r.graph));
+  ncclBitmapBlockWarps(layout.warps);
   constexpr size_t window=256;
   const size_t bytes=ncclMultimemPlanEntrySize();
   void* host;
   CUDA(cudaMallocHost(&host,bytes));
-  ncclMultimemPlanTask_t task{{r.local,r.full,Elements,ncclBfloat16,ncclSum,
-                                ncclMultimemAG},0,0};
+  ncclMultimemPlanTask_t task{{layout.rs?r.full:r.local,layout.rs?r.local:r.full,
+                                Elements,ncclBfloat16,ncclSum,layout.rs?ncclMultimemRS:ncclMultimemAG},0,0};
   cudaGraph_t graph{};
   CUDA(cudaStreamBeginCapture(r.stream,cudaStreamCaptureModeThreadLocal));
   NCCL(ncclMultimemPlanRecordFirst(r.comm,&r.dev,ctas,0,&task,1,host,r.entry,bytes,
@@ -198,10 +216,12 @@ void capture(Rank& r) {
   CHECK(type==cudaGraphNodeTypeKernel);
   CUDA_KERNEL_NODE_PARAMS params{};
   CHECK(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(kernel),&params)==CUDA_SUCCESS);
-  CHECK(params.gridDimX==ctas && params.blockDimX==512);
+  CHECK(params.gridDimX==ctas && params.blockDimX==layout.warps*32 &&
+        params.gridDimY==1 && params.gridDimZ==1 && params.blockDimY==1 && params.blockDimZ==1);
   cudaKernelNodeAttrValue cluster{};
   CUDA(cudaGraphKernelNodeGetAttribute(kernel,cudaKernelNodeAttributeClusterDimension,&cluster));
   CHECK(cluster.clusterDim.x==ctas);
+  std::printf("LAYOUT rank=%d op=%s ctas=%u warps=%u\n",r.dev.rank,layout.op(),params.gridDimX,params.blockDimX/32);
   cudaKernelNodeAttrValue attr{};
   attr.accessPolicyWindow={r.bitmap,window,1.0f,cudaAccessPropertyPersisting,cudaAccessPropertyNormal};
   CUDA(cudaGraphKernelNodeSetAttribute(kernel,cudaKernelNodeAttributeAccessPolicyWindow,&attr));
@@ -217,11 +237,10 @@ void capture(Rank& r) {
 }
 
 void initialize(Team& team,Control*& control,Ping*& clock) {
-  constexpr int ctas=Ctas;
   constexpr size_t window=256;
   int devices=0;
   CUDA(cudaGetDeviceCount(&devices));
-  CHECK(devices==Local && ncclMultimemProbeVersion()==9);
+  CHECK(devices==Local && ncclMultimemProbeVersion()==10);
   ncclComm_t comms[Local];
   join(comms);
   for(int i=0;i<Local;++i) {
@@ -294,7 +313,15 @@ void initialize(Team& team,Control*& control,Ping*& clock) {
   NCCL(ncclGroupEnd());
   ncclDevCommRequirements req= NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
   req.lsaMultimem=true;
-  req.lsaBarrierCount=ctas;
+  for(int rs=0;rs<2;rs++) {
+    for(int i=0;i<Local;i++) {
+      CUDA(cudaSetDevice(i));
+      int count=ncclBitmapModelCtas(team[i].comm,rs,Bytes);
+      CHECK(count>0 && count<=BitmapMaxCtas && (!i || count==modelCtas[rs]));
+      modelCtas[rs]=count;
+    }
+  }
+  req.lsaBarrierCount=std::max(modelCtas[0],modelCtas[1]);
   NCCL(ncclGroupStart());
   for(int i=0;i<Local;i++) {
     CUDA(cudaSetDevice(i));
@@ -308,32 +335,36 @@ void initialize(Team& team,Control*& control,Ping*& clock) {
     mapPeer(r,i,control,clock);
     NCCL(ncclGetMultimemDevicePointer(r.bitmapWindow,0,r.dev.lsaMultimem,(void**)&r.multicast));
     CHECK(r.multicast);
-    capture(r);
   }
 }
 
 void requestPause(Rank& r,Control* c,int workers,SetPath path) {
-  CHECK(c && r.flag && !(uintptr_t(r.flag)%4) && workers==Workers);
-  const auto tail=path==SetPath::Relaxed ? SetPath::Relaxed : SetPath::Stream;
-  waitWorkers<<<1,32,0,r.control>>>(c,1,true,workers,r.flag,tail);
+  CHECK(c && r.flag && !(uintptr_t(r.flag)%4));
+  waitWorkers<<<1,32,0,r.control>>>(c,1,true,workers,r.flag,path);
   CUDA(cudaGetLastError());
   if(path==SetPath::Stream) writeFlag(r,1);
-  if(path==SetPath::Standalone || path==SetPath::Both) {
+  if(path==SetPath::Independent) {
     independentFlag<<<1,1,0,r.control>>>(r.flag,1,&c->on);
     CUDA(cudaGetLastError());
   }
   pausePlaceholder<<<1,1,0,r.control>>>(&c->set[1],&c->clear[0]);
   CUDA(cudaGetLastError());
-  if(path==SetPath::Both) {
+  if(path==SetPath::Stream) writeFlag(r,0);
+  if(path==SetPath::Independent) {
     independentFlag<<<1,1,0,r.control>>>(r.flag,0,&c->off);
     CUDA(cudaGetLastError());
-  } else if(path!=SetPath::Injected && path!=SetPath::InjectedTail) writeFlag(r,0);
+  }
+  afterForeground<<<1,1,0,r.control>>>(c,r.flag,path==SetPath::Source);
+  CUDA(cudaGetLastError());
   CUDA(cudaStreamSynchronize(r.control));
 }
 
 
-void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned cycles,
+void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,Layout layout,
            unsigned jitter,unsigned seed,bool timed,SetPath path) {
+  const int workers=layout.workers();
+  const bool rs=layout.rs;
+  constexpr unsigned cycles=0;
   Control c{};
   c.jitter=jitter;
   if (!firstRank) {
@@ -350,20 +381,19 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
     probe.multicast=r.multicast;
     probe.bit=uint64_t(1)<<rank;
     Control* root=Local==N ? device : &transfers.root[i]->request;
-    probe.acknowledgements=root->ack+rank*Workers;
+    probe.acknowledgements=root->ack+rank*workers;
     probe.sweep=r.sweep;
     BitmapSweep cfg{};
     cfg.route=BitmapRoute::Controller;
-    cfg.warps=15;
+    cfg.warps=layout.warps-1;
     cfg.trace=timed?0u:2u;
     cfg.tiles=Bytes/(512*BITMAP_UNROLL);
     CUDA(cudaMemcpy(r.sweep,&cfg,sizeof(cfg),cudaMemcpyHostToDevice));
     CUDA(cudaMemcpy(r.probe,&probe,sizeof(probe),cudaMemcpyHostToDevice));
     CUDA(cudaMemsetAsync(r.table,0,2*sizeof(uint64_t),r.stream));
     CUDA(cudaMemsetAsync(r.errors,0,sizeof(unsigned),r.stream));
-    NCCL(ncclMultimemPlanSetPauses(r.entry,ncclMultimemPlanEntrySize(),&cycles,1,r.stream));
-    CUDA(cudaMemsetAsync(r.full,0xff,N*Bytes,r.stream));
-    data<false><<<2048,256,0,r.stream>>>(r.full,r.local,rank,seed,r.errors);
+    CUDA(cudaMemsetAsync(rs?r.local:r.full,0xff,rs?Bytes:N*Bytes,r.stream));
+    data<false><<<2048,256,0,r.stream>>>(r.full,r.local,rank,rs,seed,r.errors);
     CUDA(cudaGetLastError());
   }
   sync(team);
@@ -376,13 +406,13 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
     if(timed) CUDA(cudaEventRecord(r.end,r.stream));
   }
   const bool publish=!timed;
-  if(publish && !firstRank) requestPause(team[0],device,Workers,path);
+  if(publish && !firstRank) requestPause(team[0],device,workers,path);
   sync(team);
   auto post=clocks(team,clock);
   for(int i=0;i<Local;++i) {
     CUDA(cudaSetDevice(i));
     auto& r=team[i];
-    data<true><<<2048,256,0,r.stream>>>(r.full,r.local,firstRank+i,seed,r.errors);
+    data<true><<<2048,256,0,r.stream>>>(r.full,r.local,firstRank+i,rs,seed,r.errors);
     CUDA(cudaGetLastError());
   }
   sync(team);
@@ -402,40 +432,36 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
   CUDA(cudaMemcpy(&c,device,sizeof(c),cudaMemcpyDeviceToHost));
   if(c.error) std::fprintf(stderr,"Worker handshake timeout cycles=%u repeat=%d\n",cycles,repeat);
   if(publish) {
-    const bool markOff=path==SetPath::Both || path==SetPath::Injected || path==SetPath::InjectedTail;
-    const bool markOn=markOff || path==SetPath::Standalone;
-    CHECK(c.on.hits==unsigned(markOn) && c.off.hits==unsigned(markOff));
-    CHECK(bool(c.postWrite)==(path==SetPath::Relaxed));
-    if(markOn) {
+    const bool marked=path!=SetPath::Stream;
+    CHECK(c.on.hits==unsigned(marked) && c.off.hits==unsigned(marked));
+    if(marked) {
       CHECK(c.set[0]<=c.on.before && c.on.before<=c.on.after && c.on.after<=c.set[1]);
-      c.postWrite=c.on.after;
+      CHECK(c.clear[0]<=c.off.before && c.off.before<=c.off.after && c.off.after<=c.successor);
     }
-    if(markOff) CHECK(c.clear[0]<=c.off.before && c.off.before<=c.off.after);
-    if(c.postWrite) CHECK(c.postWrite>=c.set[0] && c.postWrite<=c.set[1]);
+    CHECK(c.successor>=c.clear[0]);
     CHECK(!c.error && c.set[0] && c.set[0]<=c.set[1] && c.set[1]+500000<=c.clear[0]);
   } else {
-    CHECK(!c.error && !c.set[0] && !c.postWrite && !c.allSeen && !c.clear[0] && !c.on.hits && !c.off.hits);
+    CHECK(!c.error && !c.set[0] && !c.successor && !c.allSeen && !c.clear[0] && !c.on.hits && !c.off.hits);
   }
 
   const auto& pub=transfers.traces[0].probe;
-  constexpr unsigned workers=Workers;
   for(int i=0;i<N;++i) {
     const auto& probe=transfers.traces[i].probe;
     const auto& result=transfers.traces[i].sweep;
     CHECK(probe.relaxedRed && probe.readMode==BitmapRead::VolatileNoFence);
     CHECK(probe.bit==(uint64_t(1)<<i));
-    CHECK(result.route==BitmapRoute::Controller && result.warps==15 && result.trace==(timed?0u:2u));
+    CHECK(result.route==BitmapRoute::Controller && result.warps==layout.warps-1 && result.trace==(timed?0u:2u));
     CHECK(result.tiles==Bytes/(512*BITMAP_UNROLL));
     if(timed || i) CHECK(!probe.orStart && !probe.andStart);
     unsigned polls=0,checks=0;
-    for(auto count:result.polls) {
-      CHECK(count);
-      polls+=count;
+    for(unsigned b=0;b<BitmapMaxCtas;b++) {
+      CHECK(bool(result.polls[b])==(b<layout.ctas));
+      polls+=result.polls[b];
     }
     if(publish && !i) CHECK(c.set[0]<=pub.worker[0].first && pub.worker[0].first<=pub.orStart &&
                             pub.orStart<=pub.orEnd && pub.orEnd<c.clear[0] &&
                             c.clear[0]<=pub.andStart && pub.andStart<=pub.andEnd);
-    for(int w=0;w<64;++w) {
+    for(int w=0;w<BitmapMaxCtas*15;++w) {
       const auto& x=result.worker[w];
       if(w>=workers) {
         CHECK(!x.completed && !x.parked && !x.reads);
@@ -450,11 +476,11 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
       if(x.parked) CHECK(x.first<=x.lastIssue && x.total==tiles && x.nextTile==x.resumedTile && x.nextTile<tiles);
       CHECK(x.parked && x.nextTile && x.lastIssue<=x.parked && x.parked<x.resumed && x.resumed<=x.nextIssue);
       if(repeat>=0) std::fprintf(out,"%lu,%lu,%lu,%u,%u,",c.on.before,c.off.before,c.off.after,c.on.hits,c.off.hits);
-      if(repeat>=0) std::fprintf(out,"%u,%lu,%lu,%lu,%lu,",unsigned(path),c.postWrite,
-        pub.worker[0].first,result.publishBegin[w%Ctas],result.publishEnd[w%Ctas]);
+      if(repeat>=0) std::fprintf(out,"%u,%lu,%lu,%lu,%lu,",unsigned(path),c.on.after,
+        pub.worker[0].first,result.publishBegin[w%layout.ctas],result.publishEnd[w%layout.ctas]);
       if(repeat>=0) std::fprintf(out,
-        "%s,%d,%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u\n",
-        "shared15-v5",Ctas,"ag",cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
+        "%s,%d,%d,%s,%u,%d,%d,%d,%u,%ld,%ld,%ld,%ld,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u\n",
+        "bitmap-v2",layout.ctas,layout.warps,layout.op(),cycles,repeat,i,w,jitter,pre[i].lo,pre[i].hi,post[i].lo,post[i].hi,
         c.set[0],c.set[1],c.clear[0],pub.orStart,pub.orEnd,pub.andStart,pub.andEnd,
         x.lastIssue,x.parked,x.resumed,x.nextIssue,x.nextTile,x.resumedTile,x.completed,x.reads,x.abortReads);
     }
@@ -462,8 +488,8 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
       const float ms=transfers.traces[i].ms;
       CHECK(ms>0);
       if(repeat>=0) std::fprintf(out,"%u,",unsigned(path));
-      if(repeat>=0) std::fprintf(out,"%s,%d,%s,%u,%d,%d,%.9g,%u,%u,%u\n",
-        "shared15-v5",Ctas,"ag",cycles,repeat,i,ms,checks,polls,jitter);
+      if(repeat>=0) std::fprintf(out,"%s,%d,%d,%s,%u,%d,%d,%.9g,%u,%u,%u\n",
+        "bitmap-v2",layout.ctas,layout.warps,layout.op(),cycles,repeat,i,ms,checks,polls,jitter);
     }
   }
 }
@@ -472,7 +498,7 @@ void trial(Team& team,Control* device,Ping* clock,FILE* out,int repeat,unsigned 
 #include "kernel.cuh"
 
 int main(int argc,char** argv) {
-  CHECK(argc==5 && !std::strcmp(argv[1],"--red") && !std::strcmp(argv[3],"4"));
+  CHECK(argc==4 && !std::strcmp(argv[1],"--matrix"));
   std::setvbuf(stdout,nullptr,_IOLBF,0);
   const std::string root=std::string(argv[2])+"/";
   Team team{};
@@ -484,13 +510,13 @@ int main(int argc,char** argv) {
     out=std::fopen((root+"events.csv").c_str(),"wx");
     flags=std::fopen((root+"flag.csv").c_str(),"wx");
     CHECK(out && flags);
-    std::fputs("path,mode,ctas,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
+    std::fputs("path,mode,ctas,warps,op,cycles,repeat,rank,event_ms,checks,polls,jitter\n",out);
     std::fputs("set_begin,clear_begin,clear_end,set_hits,clear_hits,path,post_write,observed,shared_begin,shared_end,"
-               "mode,ctas,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,pre_write,work_begin,work_end,"
+               "mode,ctas,warps,op,cycles,repeat,rank,warp,jitter,pre_lo,pre_hi,post_lo,post_hi,pre_write,work_begin,work_end,"
                "or_begin,or_end,and_begin,and_end,last,seen,resume,next,tile,resumed_tile,completed,reads,abort_reads\n",flags);
   }
   std::printf("BITMAP_MEASURE_START epoch=%ld gpus=%d local=%d first=%d\n",long(std::time(nullptr)),N,Local,firstRank);
-  kernelSweep(team,control,clock,out,flags,Ctas,root,std::stoi(argv[4]));
+  kernelSweep(team,control,clock,out,flags,root,std::stoi(argv[3]));
   if(!firstRank) CHECK(!std::fclose(out) && !std::fclose(flags));
   NCCL(ncclGroupStart());
   for(int i=0;i<Local;++i) {

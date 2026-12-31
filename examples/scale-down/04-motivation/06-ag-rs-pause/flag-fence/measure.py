@@ -88,9 +88,10 @@ def _take(reader, n, point):
     return rows
 
 
-def _timing(rows, *, gpus=4):
+def _timing(rows, *, gpus=4, ctas=4, worker_warps=15):
     # Reuse coverage, cursor, pause, clock and output-order checks. Discard the old midpoint stop.
-    checked = sweep._timing(rows, 8, 4, gpus=gpus)
+    workers = ctas * worker_warps
+    checked = sweep._timing(rows, 8, ctas, gpus=gpus, worker_warps=worker_warps)
     h = rows[0]
     pre = h["pre_write"]
     obs, post, start = h["observed"], h["post_write"], h["or_begin"]
@@ -110,7 +111,7 @@ def _timing(rows, *, gpus=4):
             raise ValueError("Bad worker transition")
         if r["rank"] == 0 and (lower(r) or upper(r)):
             raise ValueError("Bad local clock")
-    local = max(r["seen"] for r in rows[:60])
+    local = max(r["seen"] for r in rows[:workers])
     group = max((r["seen"] - pre) + (lower(r) + upper(r)) / 2 for r in rows)
     return dict(
         pre_write=pre,
@@ -131,9 +132,9 @@ def _timing(rows, *, gpus=4):
         recovery=checked["recovery_us"],
         clear_to_and=(h["and_begin"] - h["work_end"]) / 1000,
         resume_margin_lo=min(r["resume"] - h["work_end"] + lower(r) for r in rows) / 1000,
-        **{f"cta{b}": (rows[b]["shared_begin"] - pre) / 1000 for b in range(4)},
-        last_issue=(max(r["last"] for r in rows[:60]) - pre) / 1000,
-        handoff=max(r["seen"] - r["shared_begin"] for r in rows[:60]) / 1000,
+        **{f"cta{b}": (rows[b]["shared_begin"] - pre) / 1000 for b in range(ctas)},
+        last_issue=(max(r["last"] for r in rows[:workers]) - pre) / 1000,
+        handoff=max(r["seen"] - r["shared_begin"] for r in rows[:workers]) / 1000,
     )
 
 

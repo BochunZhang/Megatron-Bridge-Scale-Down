@@ -28,6 +28,7 @@ export PATH="$CUDA_HOME/bin:$PATH" CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_MODULE_LOAD
 export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_WIN_ENABLE=1 NCCL_NVLS_ENABLE=1 NCCL_MULTIMEM_SPECIALIZE=1 NCCL_DEBUG=WARN
 dir="$run/u8"
 export LD_LIBRARY_PATH="$dir:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+unset NCCL_MIN_CTAS NCCL_MAX_CTAS NCCL_SYM_CTAS NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS NCCL_SYM_KERNEL
 unset LD_PRELOAD CUDA_INJECTION64_PATH CUDA_LAUNCH_BLOCKING NCCL_PLAN_TAIL_DIAGNOSTIC NCCL_ALGO NCCL_PROTO
 verify() {
     grep -Fxq "$device" device.txt
@@ -78,13 +79,14 @@ elif [[ $phase == post ]]; then
     exit 0
 fi
 
+echo bitmap-v2 > protocol.txt
 echo "$device" > device.txt
 echo "$gpus $nodes" > topology.txt
 echo "$EXPECTED_BRIDGE_SHA" > expected-bridge.txt
 nvcc --version > toolkit.log
 (
     cd "$here"
-    sha256sum common.sh "$device.sh" bitmap.cu team.cuh kernel.cuh placeholder.cu tool.cu inject.cu edge.cuh nvbit.sh \
+    sha256sum common.sh "$device.sh" bitmap.cu layout.cc matrix.patch matrix.py team.cuh kernel.cuh placeholder.cu tool.cu inject.cu edge.cuh nvbit.sh \
         measure.py "$pause"/flag-fence/{probe.patch,measure.py} "$pause"/unroll/{probe.patch,inputs.sha256,sweep.py} \
         "$pause"/{latency.cu,t50.py,response.py,analyze.py}
 ) > sources.sha256
@@ -124,9 +126,9 @@ trap 'tail -45 nvbit.log' ERR
 bash "$here/nvbit.sh" "$arch" > nvbit.log 2>&1
 trap - ERR
 
-# Same private NCCL -dw object as flag-fence. Only the control executable changes.
+# Apply the probe changes to the private copy only.
 cp -R "$base/sdk/src" src
-# Reuse just the NCCL device patches. The launcher here owns its AG host code.
+# The launcher here owns its AG and RS host code.
 device_patch() {
     awk '/^--- / { use=($2 ~ /^a\/src\//) } use' "$1" | patch --batch --fuzz=0 -p1
 }
@@ -134,7 +136,8 @@ grep '  src/' "$here/$pause/unroll/inputs.sha256" | sha256sum -c -
 device_patch "$here/$pause/unroll/probe.patch"
 echo "119e3c8f127332dfb681238b63f756978cb5f9833ed6005678a0d7f2a802f0c2  src/device/symmetric/search_control.cuh" | sha256sum -c -
 device_patch "$here/$pause/flag-fence/probe.patch"
-sha256sum src/device/{persistent_multimem_ag_rs.cu,bitmap_warp.cuh,symmetric/{primitives,reduce_scatter,search_control}.cuh} > patched.sha256
+device_patch "$here/matrix.patch"
+sha256sum src/include/multimem_control.h src/enqueue/enqueue.cc src/device/{persistent_multimem_ag_rs.cu,bitmap_warp.cuh,symmetric/{primitives,reduce_scatter,search_control}.cuh} > patched.sha256
 object=persistent_multimem_ag_rs.cu.o
 ar t "$archive" > archive-members.txt
 [[ $(grep -Fxc "$object" archive-members.txt) == 1 ]]
@@ -142,6 +145,18 @@ cp "$archive" common.a
 ar d common.a "$object"
 trap 'tail -50 build.log' ERR
 (
+    host=(-std=c++17 -O2 -fPIC -fvisibility=hidden -I"$build/include" -Isrc -Isrc/include -Isrc/include/plugin
+          -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" -DNCCL_OS_LINUX -DPROFAPI -DNCCL_GIN_PROXY_ENABLE=1
+          -DDOCA_GPUNETIO_USE_CUDA_WRAPPER -DDOCA_VERBS_USE_NET_WRAPPER)
+    g++ "${host[@]}" -c "$here/layout.cc" -o layout.o
+    extras=(layout.o)
+    # Only the 2-GPU GB200 LDMC model exceeds the stock persistent Plan's 8-CTA limit.
+    if [[ $device == gb200 && $gpus == 2 ]]; then
+        [[ $(grep -Fxc enqueue.o archive-members.txt) == 1 ]]
+        ar d common.a enqueue.o
+        g++ "${host[@]}" -c src/enqueue/enqueue.cc -o enqueue.o
+        extras+=(enqueue.o)
+    fi
     cd src/device
     nvcc -std=c++17 -ccbin g++ --expt-extended-lambda -Xptxas -maxrregcount=128 -Xfatbin -compress-all \
         -I. -I.. -I"$build/include" -I../include -I../include/plugin \
@@ -151,7 +166,7 @@ trap 'tail -50 build.log' ERR
         -Xptxas -v -dw persistent_multimem_ag_rs.cu -o "$dir/$object"
     cd "$run"
     g++ -shared -Wl,--no-as-needed -Wl,-soname,libnccl.so.2 -o "$dir/libnccl.so.2" \
-        "$dir/$object" -Wl,--whole-archive common.a -Wl,--no-whole-archive \
+        "$dir/$object" "${extras[@]}" -Wl,--whole-archive common.a -Wl,--no-whole-archive \
         -L"$CUDA_HOME/lib64" -lcudart_static -lpthread -lrt -ldl -Wl,--version-script=src/libnccl.map
     ln -s libnccl.so.2 "$dir/libnccl.so"
     nvcc -std=c++17 -O3 -arch="$arch" -c "$here/placeholder.cu" -o placeholder.o
@@ -169,5 +184,5 @@ cuobjdump --dump-sass placeholder.o > placeholder.sass
 grep -F 'Function : pausePlaceholder' placeholder.sass
 grep -F 'independentFlag' latency.sass
 cat keep/*.ptx > latency.ptx
-sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt topology.txt toolkit.log > build.sha256
+sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt topology.txt protocol.txt toolkit.log > build.sha256
 verify

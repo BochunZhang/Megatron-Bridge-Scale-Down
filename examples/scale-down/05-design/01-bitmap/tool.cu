@@ -11,7 +11,7 @@
 // Do not synchronize inside the callback: peers may be awaiting another launch.
 namespace {
 thread_local uint64_t flagAddress, edges[2];
-thread_local CUfunction placeholder, waiter;
+thread_local CUfunction target, waiter;
 thread_local CUcontext owner;
 thread_local bool atTail;
 
@@ -28,15 +28,20 @@ bool opcode(Instr* i, const char* name) {
   return !std::strcmp(i->getOpcodeShort(), name);
 }
 
-// Locate the Stream return by the two timestamp stores at the end of
-// waitWorkers. The last, unconditional EXIT is for source-level stores.
-// Earlier returns include timeout, non-leader lanes and !stamp.
+// E takes the conditional return between the request timestamp and B's
+// source store. Ignore early returns (timeout, non-leader, !stamp).
 void instrumentWait(const std::vector<Instr*>& code) {
   Instr* site = nullptr;
-  for (size_t i = 1; i + 2 < code.size(); ++i) {
-    if (!opcode(code[i], "EXIT") || !code[i]->hasPred() ||
-        !opcode(code[i-1], "STG") || !opcode(code[i+1], "STG") ||
-        !opcode(code[i+2], "EXIT") || code[i+2]->hasPred()) continue;
+  Instr* priorStore = nullptr;
+  for (size_t i = 0; i < code.size(); ++i) {
+    if (opcode(code[i], "STG")) priorStore = code[i];
+    if (!opcode(code[i], "EXIT")) continue;
+    auto* previous = priorStore;
+    priorStore = nullptr;
+    if (!code[i]->hasPred() || !previous || !std::strstr(previous->getSass(), "STG.E.64")) continue;
+    size_t j = i+1;
+    while (j < code.size() && !opcode(code[j], "STG") && !opcode(code[j], "EXIT")) ++j;
+    if (j == code.size() || !std::strstr(code[j]->getSass(), "STG.E.STRONG.SYS")) continue;
     if (site) {
       std::fprintf(stderr, "Ambiguous waitWorkers exit\n");
       std::exit(72);
@@ -44,7 +49,7 @@ void instrumentWait(const std::vector<Instr*>& code) {
     site = code[i];
   }
   if (!site) {
-    std::fprintf(stderr, "Missing waitWorkers Stream exit\n");
+    std::fprintf(stderr, "Missing waitWorkers adjacent-kernel exit\n");
     std::exit(72);
   }
   nvbit_insert_call(site, "pause_tail", IPOINT_BEFORE);
@@ -98,29 +103,32 @@ void nvbit_at_cuda_event(CUcontext ctx, int exiting, nvbit_api_cuda_t id,
     if (f == waiter) nvbit_enable_instrumented(ctx, f, true, false);
     return;
   }
-  if (block != 1 || (placeholder && f != placeholder)) return;
-  if (!placeholder) {
+  if (block != 1 || (target && f != target)) return;
+  if (!target) {
     const char* name = nvbit_get_func_name(ctx, f, true);
-    if (!name || std::strcmp(name, "pausePlaceholder")) return;
+    const char* expected = atTail ? "afterForeground" : "pausePlaceholder";
+    if (!name || std::strcmp(name, expected)) return;
     const auto& code = nvbit_get_instrs(ctx, f);
-    Instr* last = nullptr;
-    for (auto* inst : code) {
-      if (std::strcmp(inst->getOpcodeShort(), "EXIT")) continue;
-      if (last || inst->hasPred()) {
-        std::fprintf(stderr, "NVBIT_UNSUPPORTED_EXIT_LAYOUT\n");
-        std::exit(71);
-      }
-      last = inst;
-    }
-    if (!last || code.empty() || last == code.front()) {
-      std::fprintf(stderr, "NVBIT_UNSUPPORTED_EXIT_LAYOUT\n");
-      std::exit(71);
-    }
-    placeholder = f;
+    if (code.empty() || code.front()->hasPred()) std::exit(71);
+    target = f;
     owner = ctx;
-    std::fprintf(stderr, "NVBIT_TARGET pausePlaceholder\n");
-    if (!atTail) insert(code.front(), 1);
-    insert(last, 0);
+    std::fprintf(stderr, "NVBIT_TARGET %s\n", expected);
+    if (atTail) {
+      insert(code.front(), 0);
+    } else {
+      Instr* last = nullptr;
+      for (auto* inst : code) {
+        if (!opcode(inst, "EXIT")) continue;
+        if (last || inst->hasPred()) {
+          std::fprintf(stderr, "NVBIT_UNSUPPORTED_EXIT_LAYOUT\n");
+          std::exit(71);
+        }
+        last = inst;
+      }
+      if (!last || last == code.front()) std::exit(71);
+      insert(code.front(), 1);
+      insert(last, 0);
+    }
   }
   nvbit_enable_instrumented(ctx, f, true, false);
 }

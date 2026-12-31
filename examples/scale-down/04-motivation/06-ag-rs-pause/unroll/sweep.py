@@ -79,9 +79,9 @@ def _groups(path):
             yield key, records
 
 
-def _timing(rows, u, c, *, gpus=4):
+def _timing(rows, u, c, *, gpus=4, worker_warps=15):
     """Check the actual tile count, then apply the same clock bounds as the original probe."""
-    workers = 15 * c
+    workers = worker_warps * c
     tiles = (128 << 20) // (512 * u)
     if len(rows) != gpus * workers or any((r["rank"], r["warp"]) != divmod(i, workers) for i, r in enumerate(rows)):
         raise ValueError("Bad rank or worker coverage")

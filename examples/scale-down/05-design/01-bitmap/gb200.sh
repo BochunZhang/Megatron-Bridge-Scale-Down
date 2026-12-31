@@ -71,7 +71,8 @@ if [[ -z $run ]]; then
 fi
 echo "GB200 GPUs=$gpus nodes=$nodes GPU/node=$local_gpus node=$rank ranks=$((rank*local_gpus))..$(((rank+1)*local_gpus-1))"
 echo "Bridge SHA=$EXPECTED_BRIDGE_SHA"
-echo "Shared15 V5 AG, rank 0 publisher, C T N D + A K L, workers=$((gpus*60)), shard=128 MiB, run=$run base=$base"
+echo "rank 0 publisher, run=$run base=$base"
+python3 -B "$here/matrix.py" "$gpus"
 $dry && exit 0
 timeout=${BITMAP_SYNC_TIMEOUT:-1800}
 [[ $timeout =~ ^[1-9][0-9]*$ ]] || fail "Invalid BITMAP_SYNC_TIMEOUT"

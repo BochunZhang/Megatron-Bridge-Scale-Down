@@ -164,7 +164,9 @@ def test_topology_dry_run(gpus, nodes, tmp_path):
         check=True,
     )
     assert f"ranks={gpus - gpus // nodes}..{gpus - 1}" in result.stdout
-    assert f"workers={gpus * 60}" in result.stdout
+    ag, rs = {2: (8, 12), 4: (4, 6), 8: (2, 4), 16: (1, 2), 32: (1, 1), 64: (1, 1)}[gpus]
+    assert f"AG={ag} RS={rs}, warps/CTA=(16, 12, 8, 4)" in result.stdout
+    assert "0 cycles" in result.stdout
     assert not run.exists()
 
 
@@ -409,7 +411,7 @@ def test_multiple_hosts_share_plan_and_only_root_loads_nvbit(bench, tmp_path, mo
         def __init__(self, command, *, env, stdout, stderr):
             node = int(env["BITMAP_NODE"])
             assert env["BITMAP_STAGE"] == str(tmp_path / "tail")
-            assert Path(command[2], "plan.txt").read_text() == bench._text("tail", gpus=8)
+            assert Path(command[2], "plan.txt").read_text() == bench.matrix.text("tail", "gb200", 8)
             observed[node] = env.get("LD_PRELOAD")
 
         def __enter__(self):
@@ -425,8 +427,203 @@ def test_multiple_hosts_share_plan_and_only_root_loads_nvbit(bench, tmp_path, mo
 
     monkeypatch.setattr(bench.subprocess, "Popen", FakeProcess)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        tasks = [pool.submit(bench._launch, tmp_path, "tail", node=i, nodes=2, gpus=8) for i in (1, 0)]
+        tasks = [pool.submit(bench._launch, tmp_path, "tail", node=i, nodes=2, gpus=8, device="gb200") for i in (1, 0)]
         for task in tasks:
             task.result()
     assert observed == {0: str(tmp_path / "pause.so"), 1: None}
     assert (tmp_path / "tail/return-node1.txt").read_text() == "0\n"
+
+
+@pytest.mark.parametrize("gpus,ag,rs", [(4, 4, 6), (8, 2, 4), (16, 1, 2), (32, 1, 1), (64, 1, 1)])
+def test_bitmap_matrix(bench, gpus: int, ag: int, rs: int) -> None:
+    matrix = bench.matrix
+    points = [p for stage in matrix.STAGES for p in matrix.plan(stage, "gb200", gpus)]
+    assert len(points) == 1280
+    assert {(p.op, p.ctas, p.warps, matrix.ARMS[p.path], p.repeat) for p in points} == {
+        (op, ctas, warps, arm, i)
+        for op, ctas in (("ag", ag), ("rs", rs))
+        for warps in (16, 12, 8, 4)
+        for arm in "ABCDE"
+        for i in range(32)
+    }
+    seeds = {}
+    for p in points:
+        assert p.workers == p.ctas * (p.warps - 1)
+        assert seeds.setdefault(p.repeat, (p.seed, p.jitter)) == (p.seed, p.jitter)
+
+
+@pytest.mark.parametrize("stage", ["native", "injected", "tail"])
+def test_v2_capture_and_instrumentation(bench, stage: str) -> None:
+    matrix = bench.matrix
+    phase = list(matrix.STAGES).index(stage)
+    sass = """Function : _Z11waitWorkersE
+    /*0010*/ @P0 EXIT ;
+    /*0020*/ STG.E.64 [R2.64+0x4], R6 ;
+    /*0030*/ MOV R4, R6 ;
+    /*0040*/ @!P0 EXIT ;
+    /*0050*/ CS2R R6, SR_GLOBALTIMERLO ;
+    /*0060*/ STG.E.STRONG.SYS [R2.64], R6 ;
+    /*0070*/ EXIT ;
+    """
+    lines = [f"DEVICE_UUID {i} uuid{i}" for i in range(4)]
+    if phase:
+        lines += ["NVBIT_PAUSE_TOOL_LOADED"]
+    if stage == "tail":
+        lines += [
+            "NVBIT_TARGET waitWorkers",
+            "NVBIT_SITE value=1 offset=40 sass=@!P0 EXIT ;",
+            "WAIT_EXIT_VERIFIED stamp=0 flag=0 set=0",
+            "WAIT_EXIT_VERIFIED stamp=1 flag=1 set=1",
+            "NVBIT_TARGET afterForeground",
+            "NVBIT_SITE value=0 offset=0 sass=LDC",
+        ]
+    elif stage == "injected":
+        lines += [
+            "NVBIT_TARGET pausePlaceholder",
+            "NVBIT_SITE value=1 offset=0 sass=LDC",
+            "NVBIT_SITE value=0 offset=f0 sass=EXIT ;",
+        ]
+    lines.append(f"PLACEHOLDER_VERIFIED phase={phase} set={int(bool(phase))} clear={int(bool(phase))}")
+    for op, ctas in (("ag", 4), ("rs", 6)):
+        for warps in (16, 12, 8, 4):
+            for rank in range(4):
+                lines.append(f"LAYOUT rank={rank} op={op} ctas={ctas} warps={warps}")
+    for p in matrix.plan(stage, "gb200", 4):
+        lines.append(
+            f"VERIFIED phase={phase} op={p.op} ctas={p.ctas} warps={p.warps} path={p.path} cycles=0 repeat={p.repeat}"
+        )
+    log = "\n".join(lines + ["BITMAP_OUTPUTS_VERIFIED"])
+    assert len(bench._check_log(log, stage, device="gb200", sass=sass)) == 4
+    for old, new in (
+        ("ctas=6", "ctas=4"),
+        ("warps=4", "warps=16"),
+        ("cycles=0", "cycles=512"),
+        ("afterForeground", "pausePlaceholder"),
+        ("offset=40", "offset=10"),
+        ("offset=0 ", "offset=10 "),
+    ):
+        if old in log:
+            with pytest.raises(ValueError):
+                bench._check_log(log.replace(old, new), stage, device="gb200", sass=sass)
+
+
+def test_bitmap_v2_distinct_layout_tables(tmp_path: Path, bench) -> None:
+    rows = []
+    for stage in bench.matrix.STAGES:
+        for p in bench.matrix.plan(stage, "gb200", 4):
+            row = dict.fromkeys(bench.METRICS, 1.0)
+            rows.append(
+                dict(
+                    row,
+                    op=p.op,
+                    ctas=p.ctas,
+                    warps=p.warps,
+                    workers_per_cta=p.warps - 1,
+                    arm="ABCDE"[p.path],
+                    cycles=0,
+                    repeat=p.repeat,
+                    seed=p.seed,
+                    jitter=p.jitter,
+                    ms=p.warps,
+                    resume_margin_lo=1,
+                    **{f"cta{b}": 0.5 for b in range(p.ctas)},
+                )
+            )
+    bench._tables(tmp_path, rows, gpus=4)
+    with (tmp_path / "summary.csv").open() as stream:
+        summary = list(csv.DictReader(stream))
+    assert len(summary) == 40
+    assert all(r["n"] == "32" and r["cycles"] == "0" and float(r["retention_pct"]) == 100 for r in summary)
+    with (tmp_path / "paired.csv").open() as stream:
+        pairs = list(csv.DictReader(stream))
+    assert len(pairs) == 80 and sum(r["gain"] == "D-E" for r in pairs) == 8
+    assert all(r["ctas"] == ("4" if r["op"] == "ag" else "6") for r in pairs)
+
+
+@pytest.mark.parametrize("ctas,warps", [(1, 4), (2, 8), (4, 12), (6, 16), (12, 16)])
+def test_v2_worker_coverage(bench, ctas: int, warps: int) -> None:
+    workers = ctas * (warps - 1)
+    rows = []
+    for rank in range(2):
+        for warp in range(workers):
+            count = 1 + (32768 - 1 - warp) // workers
+            rows.append(
+                dict(
+                    path=1,
+                    rank=rank,
+                    warp=warp,
+                    pre_lo=0,
+                    pre_hi=0,
+                    post_lo=0,
+                    post_hi=0,
+                    pre_write=1000,
+                    work_begin=4000,
+                    work_end=504000,
+                    observed=1300,
+                    post_write=1200,
+                    or_begin=1400,
+                    or_end=1500,
+                    and_begin=505000,
+                    and_end=506000,
+                    shared_begin=1600,
+                    shared_end=1650,
+                    last=1550,
+                    seen=2000 + rank * 1000 + warp,
+                    resume=506500,
+                    next=507000,
+                    tile=1,
+                    resumed_tile=1,
+                    completed=count,
+                    reads=count - 1,
+                    abort_reads=0,
+                )
+            )
+    values = bench.fence._timing(rows, gpus=2, ctas=ctas, worker_warps=warps - 1)
+    assert values["local"] == (1000 + workers - 1) / 1000
+    assert values["group"] == (2000 + workers - 1) / 1000
+    with pytest.raises(ValueError, match="coverage"):
+        bench.fence._timing(rows[:-1], gpus=2, ctas=ctas, worker_warps=warps - 1)
+
+
+@pytest.mark.parametrize("path", range(5))
+def test_v2_set_unset_pair(bench, path: int) -> None:
+    marked = int(path != 0)
+    row = dict(
+        path=path,
+        pre_write=900,
+        set_begin=1000 * marked,
+        post_write=1100 * marked,
+        work_begin=1300,
+        work_end=501300,
+        clear_begin=501400 * marked,
+        clear_end=501500 * marked,
+        observed=1200,
+        and_begin=502000,
+        set_hits=marked,
+        clear_hits=marked,
+    )
+    values = bench._edges([row], paired=True)
+    assert values["off_delay"] == (0.1 if marked else None)
+    with pytest.raises(ValueError, match="duplicate"):
+        bench._edges([dict(row, clear_hits=1 - marked)], paired=True)
+
+
+def test_bitmap_trace_identity(bench) -> None:
+    point = next(bench.matrix.plan("native", "gb200", 32))
+    record = dict(
+        mode="bitmap-v2",
+        op=point.op,
+        ctas="1",
+        warps="16",
+        path=str(point.path),
+        repeat="0",
+        jitter=str(point.jitter),
+        cycles="0",
+        event_ms="6.1",
+    )
+    assert bench.matrix.take([record.copy()], 1, point)[0]["event_ms"] == 6.1
+    for field, wrong in (("mode", "shared15-v5"), ("op", "rs"), ("ctas", "4"), ("warps", "8"), ("cycles", "512")):
+        with pytest.raises(ValueError):
+            bench.matrix.take([{**record, field: wrong}], 1, point)
+    with pytest.raises(ValueError, match="Missing samples"):
+        bench.matrix.take([], 1, point)

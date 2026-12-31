@@ -1,0 +1,73 @@
+--- a/src/include/multimem_control.h
++++ b/src/include/multimem_control.h
+@@ -45,2 +45,3 @@
+ enum class BitmapRoute : uint32_t { Raw, Clock, StaticShared, Direct, Controller };
++constexpr unsigned BitmapMaxCtas = 12;  // 2-rank SM100 LDMC, 128 MiB per rank
+ struct BitmapSweep {
+@@ -48,5 +49,5 @@
+   uint32_t warps, trace, tiles;
+-  uint32_t polls[4];
+-  BitmapCheckpoint worker[64];
+-  uint64_t publishBegin[4], publishEnd[4];
++  uint32_t polls[BitmapMaxCtas];
++  BitmapCheckpoint worker[BitmapMaxCtas * 15];
++  uint64_t publishBegin[BitmapMaxCtas], publishEnd[BitmapMaxCtas];
+ };
+--- a/src/device/bitmap_warp.cuh
++++ b/src/device/bitmap_warp.cuh
+@@ -90,4 +90,5 @@
+   const unsigned workers = sweep->warps;
+-  if (gridDim.x > 4 || blockDim.x != 512 || (workers != 15 && workers != 16) ||
+-      (route == BitmapRoute::Controller && workers != 15)) asm volatile("trap;");
++  if (gridDim.x > BitmapMaxCtas || route != BitmapRoute::Controller ||
++      (workers != 3 && workers != 7 && workers != 11 && workers != 15) ||
++      blockDim.x != (workers + 1) * WARP_SIZE || entry.pauseCycles) asm volatile("trap;");
+   if (!threadIdx.x) { busy = 0; done = 0; }
+@@ -115,3 +116,3 @@
+   } else if (route == BitmapRoute::Controller && !(threadIdx.x & 31)) {
+-    // Warp 15 has no payload. Only CTA 0 may modify this rank's multicast bit.
++    // The last warp has no payload. Only CTA 0 may modify this rank's multicast bit.
+     unsigned state = 0, polls = 0;
+@@ -138,3 +139,3 @@
+   }
+-  // All 16 warps rejoin before either the LSA close or the next Plan item.
++  // All warps rejoin before either the LSA close or the next Plan item.
+   __syncthreads();
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -60,3 +60,7 @@
+ #ifdef NCCL_MULTIMEM_BITMAP_PROBE
+-extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 9; }
++extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeVersion() { return 10; }
++static thread_local int bitmapWarps = 16;
++extern "C" __attribute__((visibility("default"))) void ncclBitmapBlockWarps(int warps) {
++  bitmapWarps = warps;
++}
+ extern "C" __attribute__((visibility("default"))) int ncclMultimemProbeUnroll() { return BITMAP_UNROLL; }
+@@ -68,4 +72,4 @@
+ static_assert(Threads == ncclSymkMaxThreads, "Recheck the symmetric launch geometry");
+-constexpr int MaxCtas = MultimemMaxCtas;
+-
++constexpr int MaxCtas = 16; // Private Plan phase only. Keep the queue ABI unchanged.
++
+ // Fixed storage for one full-width work item. nMaxChannels is the capacity,
+@@ -589,4 +593,4 @@
+   static_assert(offsetof(Phase, work) % 4 == 0 && offsetof(Phase, work) <= Threads * 4, "Phase layout");
+-  if (threadIdx.x < offsetof(Phase, work) / 4)
+-    reinterpret_cast<uint32_t*>(&phase)[threadIdx.x] = reinterpret_cast<const uint32_t*>(&initial)[threadIdx.x];
++  for (unsigned i = threadIdx.x; i < offsetof(Phase, work) / 4; i += blockDim.x)
++    reinterpret_cast<uint32_t*>(&phase)[i] = reinterpret_cast<const uint32_t*>(&initial)[i];
+   NVCC_PRAGMA_UNROLL_DISABLED
+@@ -755,2 +759,4 @@
+   launch.blockDim = dim3(options.warps.ag ? (options.warps.ag + options.warps.rs) * WARP_SIZE : Threads);
++  if (options.plan && (policy.kind == MultimemPlanKind::AgBf16 || policy.kind == MultimemPlanKind::RsSumBf16))
++    launch.blockDim = dim3(bitmapWarps * WARP_SIZE);
+   launch.dynamicSmemBytes = 0;  // Phase and task use static shared storage only.
+--- a/src/enqueue/enqueue.cc
++++ b/src/enqueue/enqueue.cc
+@@ -2883,3 +2883,4 @@
+       (ctas != 1 && ctas != 2 && ctas != 4 && ctas != 6 && ctas != 8 &&
+-       !(ctas == 3 && count == 1 && !warps.ag && ncclBitmapProbeEnabled())) || (rsPrefix && ctas > 6) ||
++       !((ctas == 3 || (ctas == 12 && !rsPrefix && comm->nRanks == 2 && tasks[0].task.kind == ncclMultimemRS)) &&
++         count == 1 && !warps.ag && ncclBitmapProbeEnabled())) || (rsPrefix && ctas > 6) ||
+       !host || !device || !stream || bytes / sizeof(MultimemPlanEntry) < count ||

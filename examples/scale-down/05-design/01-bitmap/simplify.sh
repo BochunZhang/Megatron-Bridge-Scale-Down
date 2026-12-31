@@ -29,7 +29,7 @@ for run in map(Path, sys.argv[1:]):
         if not path.is_file() or not path.stat().st_size:
             sys.exit(f"Missing or empty file: {path}")
         files[name].append(path)
-    for item in ("topology.txt", "expected-bridge.txt", "nccl.txt", "nvbit.txt"):
+    for item in ("protocol.txt", "topology.txt", "expected-bridge.txt", "nccl.txt", "nvbit.txt"):
         if (run / item).is_file():
             files[name].append(run / item)
 
