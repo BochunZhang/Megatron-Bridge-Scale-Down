@@ -15,22 +15,37 @@ ROOT = Path(__file__).resolve().parents[4]
 OLD = ROOT / "examples/scale-down/04-motivation/02-comm-influence-on-kernels"
 # v2.32.3-1, SM100, one large registered work, forced STMC / LDMC.
 MODEL = {4: (4, 6), 8: (2, 4), 16: (1, 2), 32: (1, 1), 64: (1, 1)}
+# Qwen3.5-27B full attention, MBS=TP=CP=1. Non-GEMM shapes give the
+# flattened output matrix (rows, columns, 0), including both halves of dFC1.
+TOKENS, HIDDEN, FFN = 4096, 5120, 17408
+Q_HEADS, Q_GROUPS, HEAD_DIM = 24, 4, 256
+Q_WIDTH = Q_HEADS * HEAD_DIM
+POINTWISE = {
+    "q_copy": (TOKENS, Q_WIDTH, 0),
+    "attn_gate": (TOKENS, Q_WIDTH, 0),
+    "residual_add": (TOKENS, HIDDEN, 0),
+    "swiglu": (TOKENS, FFN, 0),
+    "swiglu_bwd": (TOKENS, 2 * FFN, 0),
+}
 WORKLOADS = {
-    "gemm": (4096, 17408, 5120),
-    "gemm_dw": (5120, 17408, 4096),
-    "gemm_sensitive": (4096, 6144, 5120),
-    "gemm_sensitive_margin": (4096, 6144, 5120),
-    "rmsnorm": (98304, 256, 0),
-    "rmsnorm_hidden": (4096, 5120, 0),
+    "gemm": (TOKENS, FFN, HIDDEN),
+    "gemm_dw": (HIDDEN, FFN, TOKENS),
+    "gemm_sensitive": (TOKENS, Q_WIDTH, HIDDEN),
+    "gemm_sensitive_margin": (TOKENS, Q_WIDTH, HIDDEN),
+    "rmsnorm": (TOKENS * Q_HEADS, HEAD_DIM, 0),
+    "rmsnorm_hidden": (TOKENS, HIDDEN, 0),
+    **POINTWISE,
 }
 PASSIVE_VARIANTS = {f"{name}_recv_only": name for name in WORKLOADS}
 SHAPES = {variant: shape for name, shape in WORKLOADS.items() for variant in (name, f"{name}_recv_only")}
-# Exact suite_variants recorded before FC2 dW was added.
-LEGACY_TEN = [
+# Exact suite_variants recorded before pointwise operators and before FC2 dW.
+LEGACY_TWELVE = [
     variant
-    for name in ("gemm", "gemm_sensitive", "gemm_sensitive_margin", "rmsnorm", "rmsnorm_hidden")
+    for name in ("gemm", "gemm_dw", "gemm_sensitive", "gemm_sensitive_margin", "rmsnorm", "rmsnorm_hidden")
     for variant in (name, f"{name}_recv_only")
 ]
+LEGACY_TEN = [v for v in LEGACY_TWELVE if not v.startswith("gemm_dw")]
+LEGACY_SUITES = (LEGACY_TEN, LEGACY_TWELVE)
 MARGIN_BASELINES = {
     "gemm_sensitive_margin": "gemm_sensitive",
     "gemm_sensitive_margin_recv_only": "gemm_sensitive_recv_only",

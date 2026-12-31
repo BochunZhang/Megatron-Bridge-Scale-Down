@@ -23,7 +23,19 @@ from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 
 from sm_tail import SAMPLE_FIELDS, TailRule, add_tail_options, measure_replay, sm_intervals
-from sweep import LEGACY_TEN, MARGIN_BASELINES, MODEL, OLD, PASSIVE_VARIANTS, ROOT, SHAPES, Point, model_ctas
+from sweep import (
+    LEGACY_SUITES,
+    LEGACY_TEN,
+    MARGIN_BASELINES,
+    MODEL,
+    OLD,
+    PASSIVE_VARIANTS,
+    POINTWISE,
+    ROOT,
+    SHAPES,
+    Point,
+    model_ctas,
+)
 
 
 # Share the exact NVTX correlation, UUID mapping convention and interval
@@ -39,7 +51,37 @@ _STYLES = {
     "gemm_sensitive_margin": ("O dX + margin", "#8051a6", "D"),
     "rmsnorm": ("Q RMSNorm", "#008472", "^"),
     "rmsnorm_hidden": ("Hidden RMSNorm", "#b33870", "v"),
+    "q_copy": ("Q copy", "#20518a", "h"),
+    "attn_gate": ("Attention gate", "#854d97", "<"),
+    "residual_add": ("Residual add", "#62772e", "X"),
+    "swiglu": ("SwiGLU", "#b84614", ">"),
+    "swiglu_bwd": ("SwiGLU backward", "#117d88", "p"),
 }
+
+
+def _family(variant: str) -> str:
+    if variant.removesuffix("_recv_only") in POINTWISE:
+        return "Pointwise"
+    return "GEMM" if SHAPES[variant][2] else "RMSNorm"
+
+
+def _matches_kernel(variant: str, name: str) -> bool:
+    """Check demangled ATen names and Inductor op names without pinning the launch geometry."""
+    workload = variant.removesuffix("_recv_only")
+    name = name.lower()
+    if workload == "q_copy":
+        return "direct_copy_kernel_cuda" in name
+    if workload == "residual_add":
+        return "cudafunctor_add" in name
+    if workload in POINTWISE:
+        if "triton_poi_fused" not in name or "mul" not in name:
+            return False
+        if workload == "attn_gate":
+            return "sigmoid" in name and "silu" not in name and "backward" not in name
+        return "silu" in name and ("cat" in name) == (workload == "swiglu_bwd")
+    if workload.startswith("rmsnorm"):
+        return "rmsnorm_fwd" in name
+    return any(token in name for token in ("nvjet", "gemm", "cutlass", "cublas"))
 
 
 def _metadata(directory: Path) -> dict:
@@ -78,7 +120,7 @@ def _metadata(directory: Path) -> dict:
         or not cfg["nccl_sha256"]
         or cfg["sm_mhz_before"] != 1800
         or cfg["sm_mhz_after"] != 1800
-        or variants not in (list(SHAPES), LEGACY_TEN)
+        or variants not in (list(SHAPES), *LEGACY_SUITES)
         or cfg["variant"] not in variants
         or tuple(cfg["shape"]) != SHAPES[cfg["variant"]]
         or cfg["recv_only"] != (cfg["variant"] in PASSIVE_VARIANTS)
@@ -134,9 +176,11 @@ def _split(nodes: list, *, point: Point, passive: bool, cfg: dict) -> tuple[list
         or len({n["graphNodeId"] for n in ops}) != len(ops)
         or any(n["end"] <= n["start"] for n in nodes)
         or any(a["start"] >= b["start"] or a["end"] >= b["end"] for a, b in pairwise(ops))
-        or any(("rmsnorm_fwd" in n["name"].lower()) != (cfg["shape"][2] == 0) for n in ops)
     ):
         raise ValueError(f"Unexpected or unordered compute kernels for {point}")
+    for kernel in ops:
+        if not _matches_kernel(cfg["variant"], kernel["name"]):
+            raise ValueError(f"Unexpected kernel for {cfg['variant']} at {point}: {kernel['name']}")
     if cfg["compute_sync"] == "external_event" and any(a["end"] > b["start"] for a, b in pairwise(ops)):
         raise ValueError(f"Overlapping compute kernels in --one-by-one replay for {point}")
     if bg and bg["start"] > ops[0]["start"]:
@@ -464,7 +508,7 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
     from matplotlib.lines import Line2D
 
     # Use separate linear axes so that a long RMSNorm tail does not flatten the GEMM curves.
-    panels = sorted({(r["world"], "GEMM" if SHAPES[r["variant"]][2] else "RMSNorm") for r in rows})
+    panels = sorted({(r["world"], _family(r["variant"])) for r in rows})
     ops = [op for op in ("ag", "rs") if any(r["op"] == op for r in rows)]
     metric = "Start-to-start interval" if rows[0]["timing"] == "start_interval" else "Kernel duration"
     mode = "one-by-one" if rows[0]["compute_sync"] == "external_event" else "back-to-back"
@@ -488,7 +532,7 @@ def _plot(rows: list[dict], out: Path, *, by_warp: bool) -> None:
                 for r in rows
                 if r["world"] == world
                 and r["op"] == op
-                and bool(SHAPES[r["variant"]][2]) == (family == "GEMM")
+                and _family(r["variant"]) == family
                 and r["timing_kept"]
                 and (by_warp or r["slowdown_pct"] is not None)
             ]

@@ -21,7 +21,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from plot import MissingTimingSamples, _metadata, analyse_reports, check_sweep
 from sm_tail import TailRule, add_tail_options
-from sweep import LEGACY_TEN, MODEL, ROOT, SHAPES
+from sweep import LEGACY_SUITES, MODEL, ROOT, SHAPES
 
 
 _LOG = logging.getLogger(__name__)
@@ -78,8 +78,9 @@ def _default_variants(batch: Path) -> list[str]:
         return list(SHAPES)
     cfg = json.loads(meta.read_text())
     present = {name for name in SHAPES if (batch / name).exists()}
-    if cfg.get("suite_variants") == LEGACY_TEN and present.issubset(LEGACY_TEN):
-        return LEGACY_TEN
+    for suite in LEGACY_SUITES:
+        if cfg.get("suite_variants") == suite and present.issubset(suite):
+            return suite
     if "suite_variants" in cfg or not present.issubset(_SIX_VARIANTS):
         return list(SHAPES)
     if "compute_sync" not in cfg and not (batch / "gemm_sensitive_recv_only").exists():
@@ -194,7 +195,10 @@ def main() -> None:
     source.add_argument("--gpu", type=int, nargs="+", choices=MODEL, help="Require the listed GPU counts")
     source.add_argument("--run", nargs="+", help="Explicit dpN-<RUN_TIME> directory names under the root")
     parser.add_argument(
-        "--variant", nargs="+", choices=SHAPES, help="Default: all 12 variants, or 5, 6 or 10 for legacy runs"
+        "--variant",
+        nargs="+",
+        choices=SHAPES,
+        help=f"Default: all {len(SHAPES)} variants, or the recorded legacy suite",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", "--dry-run", action="store_true", help="Inspect inputs without writing a ZIP")

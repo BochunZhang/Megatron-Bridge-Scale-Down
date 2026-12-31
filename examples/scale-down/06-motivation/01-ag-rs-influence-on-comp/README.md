@@ -63,6 +63,11 @@ bash "$d/run_gb200.sh" --gpu 4 --variant gemm_sensitive_recv_only
 bash "$d/run_gb200.sh" --gpu 4 --variant gemm_dw
 bash "$d/run_gb200.sh" --gpu 4 --variant gemm_dw_recv_only
 
+# 快速检查 Q copy 和 SwiGLU。每条命令生成一份包含独跑、AG 和 RS 的报告
+bash "$d/run_gb200.sh" --gpu 4 --variant q_copy --warps 16,8,1 --kernels 3 --groups 1
+bash "$d/run_gb200.sh" --gpu 4 --variant swiglu --warps 16,8,1 --kernels 3 --groups 1
+bash "$d/run_gb200.sh" --gpu 4 --variant swiglu_bwd_recv_only --warps 16,8,1 --kernels 3 --groups 1
+
 # 严格逐个计算，另存一批
 bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one
 
@@ -71,9 +76,9 @@ bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one --cta 1 \
     --warps 32,30,28,26,24,22,20,18,16,14,12,10,8,6,4,2
 ```
 
-### 六种计算配置，各测正常和 GPU 0 被动两组
+### 十一种计算配置，各测正常和 GPU 0 被动两组
 
-沿用 [04/02 的 Qwen3.5-27B 形状](../../04-motivation/02-comm-influence-on-kernels/README.md)，并加入 FC2 权重梯度。默认 `--variant all` 依次运行下表每行的两组，每个规模由 node0 采集 12 份 Nsys 报告，默认共 396 张 CUDA Graph。传 `--variant` 加表中任一名称可以单测。两组都在 GPU 0 上执行相同计算，`_recv_only` 组的全局 rank 0 不启动通信 kernel，其他 GPU 继续计算和通信。
+沿用 [04/02 的训练对照](../../04-motivation/02-comm-influence-on-kernels/README.md)，按 [Qwen3.5-27B 配方](../../../../src/megatron/bridge/recipes/qwen/gb200/qwen35.py#L493) 的全注意力层设置 BF16、序列长度 4096、MBS 1、TP 1、CP 1。默认 `--variant all` 依次运行下表每行的两组，每个规模由 node0 采集 22 份 Nsys 报告，默认共 726 张 CUDA Graph。传 `--variant` 加表中任一名称可以单测。两组都在 GPU 0 上执行相同计算，`_recv_only` 组的全局 rank 0 不启动通信 kernel，其他 GPU 继续计算和通信。
 
 | 计算 | 正常 | GPU 0 被动 | SM margin |
 |---|---|---|---|
@@ -83,6 +88,11 @@ bash "$d/run_gb200.sh" --gpu 8 --nnode 2 --one-by-one --cta 1 \
 | 同 O dX | `gemm_sensitive_margin` | `gemm_sensitive_margin_recv_only` | 两组都设置 `NVTE_EXT_MARGIN_SM`，可用 `--gemm-margin N` 覆盖 |
 | Q RMSNorm，98304 × 256 | `rmsnorm` | `rmsnorm_recv_only` | 最大通信 CTA 数 |
 | 主干 RMSNorm，4096 × 5120 | `rmsnorm_hidden` | `rmsnorm_hidden_recv_only` | 最大通信 CTA 数 |
+| Q copy，4096 × 6144 | `q_copy` | `q_copy_recv_only` | 无 |
+| 注意力输出门控，4096 × 6144 | `attn_gate` | `attn_gate_recv_only` | 无 |
+| 残差加法，4096 × 5120 | `residual_add` | `residual_add_recv_only` | 无 |
+| SwiGLU 前向，4096 × 34816 → 4096 × 17408 | `swiglu` | `swiglu_recv_only` | 无 |
+| SwiGLU 反向，输出 4096 × 34816 | `swiglu_bwd` | `swiglu_bwd_recv_only` | 无 |
 
 GEMM 形状按 M × N × K 列出。FC2 dW 用 BF16 输入 `X[4096, 17408]` 和 `dY[4096, 5120]`，调用 TE `general_gemm(X, dY, layout="NT", grad=True, accumulate=False)`，直接写入 BF16 的 `dW[5120, 17408]`。每次用 FP32 计算 `dY.T @ X` 的左上角 8 × 8 作为校验参考。dW 和 dX 各自连续执行同一种 GEMM，各用本组独跑作基线。
 
@@ -91,6 +101,18 @@ Q RMSNorm 逐头归一化，主干 RMSNorm 按每个 token 的完整隐状态归
 默认 margin 固定为本次两个方向中最大的 CTA 数，包含模型对照。8 卡默认预留 4，带 margin 的 GEMM 请求 148 SM。cuBLASLt 的目标是选核提示。普通 GEMM 清除外部 margin。RMSNorm 前反向 margin 分别设置，前向直接传入 TE，未执行反向。每组采集自己的独跑。独立算子没有 FSDP3 训练层边界，层间强同步不适用。
 
 **敏感 GEMM 在同一 GPU 0 模式内共用无 margin 的 O dX 独跑基线。** 正常组用 `gemm_sensitive`，被动组用 `gemm_sensitive_recv_only`。带 margin 组的独跑、AG、RS 都与对应基线比较，包含 margin 改变选核带来的独跑代价。其他变体各用自己的独跑。只打包正常组的两份 O dX 报告时传 `--variant gemm_sensitive gemm_sensitive_margin`。如果只有 margin 报告，保留绝对时间和带宽，提示缺少基线，减速字段留空。回放表和汇总表的 `baseline_variant` 标明所需基线。
+
+### Q copy 和逐元素计算
+
+下列序号取自 [03/03 的 GB200 训练实验](../../03-motivation/02-fsdp3-influence-on-training/03-qwen-27b/README.md)中全注意力层的执行顺序。依据模型配置、源码以及 DP8 训练报告 `dp8-cta1-00-261223-150350` 的 kernel 名称和几何推断算子位置。这里单独复现每次调用，未串联前后层。
+
+- **Q copy（F3）** 对应 MCore `SelfAttention.get_query_key_value_tensors` 在 Q RMSNorm 前的 `reshape`。24 个 Q 头分 4 组，头宽 256。每组按 Q、gate、K、V 排列，列宽依次为 1536、1536、256、256。从 `[4096, 1, 4, 3584]` 取每组前 1536 列，保留 3584 的组间步长，用 `copy_` 写到连续的 `[4096, 1, 24, 256]`，每次读写各 48 MiB。只计跨步复制，投影和 RMSNorm 均在计时范围外。
+- **注意力输出门控（F12）** 使用已连续的 gate 和注意力输出，按 `x * sigmoid(gate.float())` 计算后转回 BF16。**残差加法（F14、F19）** 对两个连续的隐藏状态执行 BF16 加法，配方无 bias，dropout 为 0。
+- **SwiGLU（F17、B3）** 沿用 MCore `fusions/fused_bias_swiglu.py` 的无偏置表达式。FC1 连续输出沿末维平分为 gate 和 up，前向计算 `SiLU(gate) * up`。反向另读 `dY[4096, 17408]`，按 gate、up 顺序拼回两半输入梯度。计时不包含 FC1、FC2 的 GEMM。
+
+门控和 SwiGLU 用 PyTorch Inductor 编译，需环境提供 Triton。编译预热在外层 CUDA Graph 捕获前完成，关闭 Inductor 内层图。每次计算有独立的输入和预分配输出，各扫描点复用同一批缓冲区。抽查前 8 个 token 的全部列，复制和加法要求精确相等，门控与 SwiGLU 对照 FP32 参考值。分析按 Nsys 的完整 kernel 名称检查 ATen 复制、加法和 Triton 融合算子。每次计算必须只有一个计算 kernel，拆成多次启动会导致分析失败。
+
+短算子可能没有完整的 NVLink 采样区间。若 `kernels.csv` 中出现 `no_sample`，可为整批指定 `--metric 200000` 重新采集，保持同一批次的采样频率一致。新增算子需要重新采集。若最新的 4 卡批次只测了 Q copy，可用 `bash "$d/simplify.sh" --gpu 4 --variant q_copy --summary-only` 分析。选择更早的批次时，将 `--gpu 4` 替换为 `--run` 加实际批次目录名。
 
 ### 计算之间的依赖
 
@@ -127,11 +149,11 @@ bash "$d/simplify.sh" --gpu 4 8
 | 方式 | ZIP 内容 | 运行条件 |
 |---|---|---|
 | `--summary-only` | `analysis/` 下的 `sm_active.csv`、`sm_tails.csv`、`kernels.csv`、`replays.csv`、`summary.csv`，已安装 Matplotlib 时额外包含 PNG 和 SVG | 服务器可执行匹配版本的 `nsys export`，可通过 `NSYS_BIN` 或 `--nsys-bin` 指定。无需下载 `.nsys-rep` |
-| 默认 | 每个变体的 node0 原始 `.nsys-rep`，4 卡和 8 卡各 10 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
+| 默认 | 每个变体的 node0 原始 `.nsys-rep`，完整新批次每个规模 22 份 | 打包无需 Nsys，解压后可将整个目录传给 `plot.py` |
 
 两种 ZIP 都包含 `manifest.json`、node0 的全部 `rank*.json` 和存在的 `command.txt`、`benchmark.log`。小包可离线重算 SM Active 长尾。重新检查 CUDA 时间线或修改 NVLink 带宽筛选规则仍需服务器上的原始报告。
 
-不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次的 rank JSON 记录 `suite_variants`，默认检查全部 12 份报告，兼容旧版 5、6 和 10 组批次。单组测量可用 `--variant gemm_dw` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
+不传 `--gpu` 时扫描所有已找到的规模，按目录名中的时间戳为每个规模选择最新一批。传 `--gpu 4 8` 则要求这两个规模都存在。新批次的 rank JSON 记录 `suite_variants`，默认检查全部 22 份报告，兼容旧版 5、6、10 和 12 组批次。单组测量可用 `--variant gemm_dw` 等指定。若最新批次未完成、报告缺失或为空、rank 信息不完整或同规模的扫描配置不一致，脚本报错并停止，不会回退到旧批次。可用 `--run dp4-20261230-120000 dp8-20261230-130000` 明确选择目录，时间戳换为实际值。
 
 `--check-only` 检查目录、报告文件和运行元数据，不解析时间线。小包始终从选中的原始报告重新分析，不复用旧 CSV。若某个扫描点完全没有合格的计时样本，脚本保留带 SM 采样的诊断 ZIP，在清单中记为 `timing_status=incomplete`，打印 `Download` 后返回 1。导出失败或元数据、几何、计数器等硬错误仍停止打包。
 
@@ -168,7 +190,7 @@ base=results/scale-down/06-motivation/01-ag-rs-influence-on-comp
 uv run --no-sync python "$d/plot.py" "$base/dp8-<RUN_TIME>" -o "$base/analysis"
 ```
 
-将示例中的 `<RUN_TIME>` 换成本次时间戳。每个卡数、算子只选一个批次，同一卡数的扫描计划和库需一致。五张 CSV 均按 `variant` 区分正常组和被动组。两类图按 GEMM、RMSNorm 分面，同一计算配置使用同色同形标记，实线实心表示正常组，虚线空心表示 GPU 0 被动组。
+将示例中的 `<RUN_TIME>` 换成本次时间戳。每个卡数、算子只选一个批次，同一卡数的扫描计划和库需一致。五张 CSV 均按 `variant` 区分正常组和被动组。两类图按 GEMM、RMSNorm 和 Pointwise 分面，Q copy 与逐元素计算放在 Pointwise 中。同一计算配置使用同色同形标记，实线实心表示正常组，虚线空心表示 GPU 0 被动组。
 
 ### 长尾与重叠的统计口径
 

@@ -21,6 +21,13 @@ import pytest
 
 pytestmark = pytest.mark.unit
 SUITE = Path(__file__).resolve().parents[4] / "examples/scale-down/06-motivation/01-ag-rs-influence-on-comp"
+POINTWISE_KERNELS = {
+    "q_copy": "void at::native::elementwise_kernel<at::native::direct_copy_kernel_cuda(c10::BFloat16)>",
+    "attn_gate": "triton_poi_fused__to_copy_copy__mul_sigmoid_0",
+    "residual_add": "void at::native::vectorized_elementwise_kernel<at::native::CUDAFunctor_add<c10::BFloat16>>",
+    "swiglu": "triton_poi_fused_copy__mul_silu_split_0",
+    "swiglu_bwd": "triton_poi_fused_add_cat_copy__mul_rsub_sigmoid_silu_split_0",
+}
 
 
 @pytest.fixture
@@ -54,6 +61,11 @@ def test_matrix(world: int, ag: int, rs: int) -> None:
         "gemm_sensitive_margin": (4096, 6144, 5120),
         "rmsnorm": (98304, 256, 0),
         "rmsnorm_hidden": (4096, 5120, 0),
+        "q_copy": (4096, 6144, 0),
+        "attn_gate": (4096, 6144, 0),
+        "residual_add": (4096, 5120, 0),
+        "swiglu": (4096, 17408, 0),
+        "swiglu_bwd": (4096, 34816, 0),
     }
     variants = 2 * len(workloads)
     for op, count in (("AG", ag), ("RS", rs)):
@@ -129,6 +141,70 @@ def test_fc2_gemm_operands_and_reference(
     assert all(a is not b for a, b in zip(first.args, second.args, strict=True))
 
 
+@pytest.mark.parametrize("suffix", ["", "_recv_only"])
+def test_q_copy_packed_groups(modules: list[ModuleType], suffix: str) -> None:
+    torch = pytest.importorskip("torch")
+    _, bench, _ = modules
+    cfg = {"variant": "q_copy" + suffix, "shape": (9, 6144, 0), "kernels": 2}
+    calls, checks = bench._workload(cfg, "cpu")
+    assert len(calls) == len(checks) == 2
+    assert calls[0].args[0].data_ptr() != calls[1].args[0].data_ptr()
+    assert checks[0][0].data_ptr() != checks[1][0].data_ptr()
+    for call, (sample, ref) in zip(calls, checks, strict=True):
+        (q,) = call.args
+        assert q.shape == (9, 1, 4, 1536)
+        assert q.stride() == (14336, 14336, 3584, 1) and q.storage_offset() == 0
+        assert sample.is_contiguous() and sample.dtype == q.dtype == torch.bfloat16
+        sample.fill_(float("nan"))
+        call()
+        expected = q.reshape(9, 1, 24, 256)[:8].reshape(8, 6144)
+        assert torch.equal(sample, expected) and torch.equal(ref, expected)
+
+
+@pytest.mark.parametrize("name", ["attn_gate", "residual_add", "swiglu", "swiglu_bwd"])
+@pytest.mark.parametrize("suffix", ["", "_recv_only"])
+def test_pointwise_operands_and_reference(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, name: str, suffix: str
+) -> None:
+    torch = pytest.importorskip("torch")
+    _, bench, _ = modules
+    # Exercise the expressions on CPU without requiring a compiler in unit tests.
+    compile_fn = Mock(side_effect=lambda fn, **kwargs: fn)
+    monkeypatch.setattr(torch, "compile", compile_fn)
+    n = 22 if name == "swiglu_bwd" else 11
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(2026)
+        calls, checks = bench._workload({"variant": name + suffix, "shape": (9, n, 0), "kernels": 2}, "cpu")
+    if name == "residual_add":
+        compile_fn.assert_not_called()
+    else:
+        compile_fn.assert_called_once()
+        assert compile_fn.call_args.kwargs["fullgraph"] is True
+        assert compile_fn.call_args.kwargs["options"]["triton.cudagraphs"] is False
+    assert len(calls) == len(checks) == 2
+    assert calls[0].args[0].data_ptr() != calls[1].args[0].data_ptr()
+    assert checks[0][0].data_ptr() != checks[1][0].data_ptr()
+    for call, (sample, ref) in zip(calls, checks, strict=True):
+        x = call.args[0].float()
+        assert sample.shape == (8, n) and sample.dtype == call.args[0].dtype == torch.bfloat16
+        if name.startswith("swiglu"):
+            assert x.shape == (9, 22)
+            gate, up = x.requires_grad_().chunk(2, dim=-1)
+            expected = torch.nn.functional.silu(gate) * up
+            if name == "swiglu_bwd":
+                dy = call.keywords["dy"].float()
+                assert dy.shape == (9, 11)
+                (expected,) = torch.autograd.grad(expected, x, dy)
+        else:
+            other = (call.args[1] if name == "residual_add" else call.keywords["gate"]).float()
+            assert x.shape == other.shape == (9, 11)
+            expected = x + other if name == "residual_add" else x * other.sigmoid()
+        sample.fill_(float("nan"))
+        call()
+        torch.testing.assert_close(ref, expected[:8].bfloat16())
+        torch.testing.assert_close(sample, ref, atol=0.02, rtol=0.015)
+
+
 def test_compute_dependencies(modules, monkeypatch):
     _, bench, _ = modules
     stream = Mock()
@@ -187,6 +263,9 @@ def _fixture(db: sqlite3.Connection, cfg: dict[str, Any]) -> None:
     """)
     if cfg["variant"].startswith("rmsnorm"):
         db.execute("UPDATE StringIds SET value='rmsnorm_fwd_kernel' WHERE id=2")
+    workload = cfg["variant"].removesuffix("_recv_only")
+    if workload in POINTWISE_KERNELS:
+        db.execute("UPDATE StringIds SET value=? WHERE id=2", (POINTWISE_KERNELS[workload],))
     names = [
         "SM Active [Throughput %]",
         "DRAM Read",
@@ -288,6 +367,32 @@ def _rank_metadata(
     )
     (tmp_path / "rank1.json").write_text(json.dumps(peer))
     return cfg, peer
+
+
+@pytest.mark.parametrize("name", POINTWISE_KERNELS)
+def test_reject_wrong_pointwise_kernel(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    sweep, _, plot = modules
+    cfg, _ = _rank_metadata(sweep, monkeypatch, tmp_path, name + "_recv_only")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        _fixture(db, cfg)
+        configs = plot._metadata(tmp_path)
+        for other, kernel in POINTWISE_KERNELS.items():
+            if other != name:
+                db.execute("UPDATE StringIds SET value=? WHERE id=2", (kernel,))
+                with pytest.raises(ValueError, match=f"Unexpected kernel for {name}"):
+                    plot._rows(db, configs)
+        db.execute("UPDATE StringIds SET value=? WHERE id=2", (POINTWISE_KERNELS[name],))
+        db.execute("""
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL
+            SELECT globalPid,correlationId,deviceId,graphId,3,streamId,end,end+1000,
+                   demangledName,gridX,gridY,gridZ,blockX,blockY,blockZ,clusterX,clusterY,clusterZ,maxActiveClusters,dynamicSharedMemory
+            FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE demangledName=2
+        """)
+        with pytest.raises(ValueError, match="Unexpected or unordered"):
+            plot._rows(db, configs)
 
 
 @pytest.mark.parametrize("variant", ["gemm", "gemm_recv_only", "gemm_sensitive_recv_only"])
@@ -420,7 +525,20 @@ def test_summary_only_export_and_failure(
             }
         for name in ("bandwidth-slowdown", "warps-bandwidth"):
             svg = archive.read(f"analysis/{name}.svg").decode()
-            for label in ("FC2 dX", "FC2 dW", "Q RMSNorm", "Hidden RMSNorm", "Rank 0 passive", "Rank 0 active"):
+            for label in (
+                "FC2 dX",
+                "FC2 dW",
+                "Q RMSNorm",
+                "Hidden RMSNorm",
+                "Pointwise",
+                "Q copy",
+                "Attention gate",
+                "Residual add",
+                "SwiGLU",
+                "SwiGLU backward",
+                "Rank 0 passive",
+                "Rank 0 active",
+            ):
                 assert label in svg
         original = archive.read("analysis/sm_tails.csv")
         sm = list(csv.DictReader(archive.read("analysis/sm_active.csv").decode().splitlines()))
@@ -609,27 +727,30 @@ def test_legacy_five_variant_batch_and_sync_identity(modules, monkeypatch, tmp_p
     assert result.returncode == 0 and "Checked 5 reports" in result.stderr
 
 
-def test_legacy_ten_requires_matching_manifest_and_no_dw(
-    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("count,missing", [(10, "gemm_dw"), (12, "q_copy")])
+def test_legacy_requires_matching_manifest_and_no_new_variants(
+    modules: list[ModuleType], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, count: int, missing: str
 ) -> None:
     sweep, _, _ = modules
     batch = tmp_path / "dp4-20261230-225500"
-    old = [name for name in sweep.SHAPES if not name.startswith("gemm_dw")]
+    old = list(sweep.SHAPES)[:12]
+    if count == 10:
+        old = [name for name in old if not name.startswith("gemm_dw")]
     for variant in old:
         node = batch / variant / "node0"
         _rank_metadata(sweep, monkeypatch, node, variant)
         (node / f"{variant}-dp4.nsys-rep").write_bytes(b"trace")
     result = _collect(tmp_path, "--check-only")
-    assert result.returncode != 0 and "gemm_dw_recv_only" in result.stderr
+    assert result.returncode != 0 and f"{missing}_recv_only" in result.stderr
     for path in batch.glob("*/node0/rank*.json"):
         cfg = json.loads(path.read_text())
         cfg["suite_variants"] = old
         path.write_text(json.dumps(cfg))
     result = _collect(tmp_path, "--check-only")
-    assert result.returncode == 0 and "Checked 10 reports" in result.stderr
-    (batch / "gemm_dw").mkdir()
+    assert result.returncode == 0 and f"Checked {count} reports" in result.stderr
+    (batch / missing).mkdir()
     result = _collect(tmp_path, "--check-only")
-    assert result.returncode != 0 and "gemm_dw" in result.stderr
+    assert result.returncode != 0 and missing in result.stderr
 
 
 def test_interrupted_current_run_is_not_a_legacy_six_variant_run(

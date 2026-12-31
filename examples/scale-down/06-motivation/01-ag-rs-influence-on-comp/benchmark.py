@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One standard symmetric collective and a sequence of TE kernels per CUDA graph."""
+"""One standard symmetric collective and a sequence of compute kernels per CUDA graph."""
 
 from __future__ import annotations
 
@@ -11,10 +11,18 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from functools import partial
+from typing import TYPE_CHECKING, Any
 
-from sweep import OLD, ROOT, Point, arguments, configuration, schedule
+from sweep import HEAD_DIM, OLD, POINTWISE, Q_GROUPS, ROOT, Point, arguments, configuration, schedule
+
+
+if TYPE_CHECKING:
+    import torch
+
+    Workload = tuple[list[Callable[[], object]], list[tuple[torch.Tensor, torch.Tensor]]]
 
 
 def _sm_ids(values: list[int], point: Point) -> list[int]:
@@ -39,15 +47,107 @@ def _expected(op: str, *, index: int, world: int, passive: bool) -> int:
     return world * (1 + index % 2) + world // 2
 
 
-def _workload(cfg, device):
+def _attn_gate(x: torch.Tensor, *, gate: torch.Tensor, out: torch.Tensor) -> None:
+    import torch
+
+    out.copy_((x * torch.sigmoid(gate.float())).to(x.dtype))
+
+
+def _swiglu(x: torch.Tensor, *, out: torch.Tensor) -> None:
+    import torch
+
+    gate, up = x.chunk(2, dim=-1)
+    torch.mul(torch.nn.functional.silu(gate), up, out=out)
+
+
+def _swiglu_bwd(x: torch.Tensor, *, dy: torch.Tensor, out: torch.Tensor) -> None:
+    import torch
+
+    gate, up = x.chunk(2, dim=-1)
+    # As in fused_bias_swiglu.swiglu_back, keep both uses inside the
+    # expression so that Inductor need not materialize a separate sigmoid.
+    d_gate = dy * torch.sigmoid(gate) * (1 + gate * (1 - torch.sigmoid(gate))) * up
+    torch.cat((d_gate, dy * torch.nn.functional.silu(gate)), dim=-1, out=out)
+
+
+def _pointwise_workload(name: str, cfg: dict[str, Any], device: torch.device | str) -> Workload:
+    import torch
+
+    # Mirror MCore's jit_fuser expressions. Compile once outside graph capture
+    # and write into stable buffers shared across the solo and concurrent graphs.
+    functions: dict[str, Callable[..., None]] = {
+        "attn_gate": _attn_gate,
+        "swiglu": _swiglu,
+        "swiglu_bwd": _swiglu_bwd,
+    }
+    if name in functions:
+        fused = torch.compile(
+            functions[name],
+            fullgraph=True,
+            dynamic=False,
+            options={
+                "triton.cudagraphs": False,
+                "triton.unique_kernel_names": True,
+                # Fuse the two derivative branches into one write to dFC1.
+                "force_pointwise_cat": name == "swiglu_bwd",
+            },
+        )
+
+    m, n, _ = cfg["shape"]
+    randn = partial(torch.randn, device=device, dtype=torch.bfloat16)
+    calls: list[Callable[[], object]] = []
+    checks = []
+    for _ in range(cfg["kernels"]):
+        y = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+        call: Callable[[], object]
+        if name == "q_copy":
+            # SelfAttention.get_query_key_value_tensors packs [Q, gate, K, V]
+            # per group. Merging the groups and heads forces a strided copy.
+            width = n // Q_GROUPS
+            packed = randn(m, 1, Q_GROUPS, 2 * width + 2 * HEAD_DIM)
+            query = packed[..., :width]
+            call = partial(y.view_as(query).copy_, query)
+            ref = query[:8].reshape(-1, n)
+        elif name == "residual_add":
+            x, residual = randn(m, n), randn(m, n)
+            call = partial(torch.add, x, residual, out=y)
+            ref = x[:8].float() + residual[:8].float()
+        elif name == "attn_gate":
+            x, gate = randn(m, n), randn(m, n)
+            call = partial(fused, x, gate=gate, out=y)
+            ref = x[:8].float() * gate[:8].float().sigmoid()
+        else:
+            x = randn(m, 2 * n if name == "swiglu" else n)
+            gate, up = x[:8].float().chunk(2, dim=-1)
+            silu = gate * gate.sigmoid()
+            if name == "swiglu":
+                call = partial(fused, x, out=y)
+                ref = silu * up
+            else:
+                dy = randn(m, n // 2)
+                call = partial(fused, x, dy=dy, out=y)
+                grad = dy[:8].float()
+                d_gate = torch.ops.aten.silu_backward(grad * up, gate)
+                ref = torch.cat((d_gate, grad * silu), dim=-1)
+        calls.append(call)
+        checks.append((y[:8], ref.to(y.dtype)))
+    return calls, checks
+
+
+def _workload(cfg: dict[str, Any], device: torch.device | str) -> Workload:
+    name = cfg["variant"].removesuffix("_recv_only")
+    if name in POINTWISE:
+        return _pointwise_workload(name, cfg, device)
+
     import torch
     import transformer_engine_torch as tex
     from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 
     m, n, k = cfg["shape"]
-    wgrad = cfg["variant"].removesuffix("_recv_only") == "gemm_dw"
+    wgrad = name == "gemm_dw"
     input_shape = (k, m) if wgrad else (m, k or n)
-    calls, checks = [], []
+    calls: list[Callable[[], object]] = []
+    checks = []
     for _ in range(cfg["kernels"]):
         x = torch.randn(input_shape, dtype=torch.bfloat16, device=device)
         y = torch.empty((m, n), dtype=x.dtype, device=device)
@@ -165,8 +265,9 @@ def _run(args, cfg, device, cleanup):
     local_passive = cfg["recv_only"] and rank == 0
 
     def validate(op: str) -> None:
-        for actual, expected in checks:
-            torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.02)
+        exact = cfg["variant"].removesuffix("_recv_only") in ("q_copy", "residual_add")
+        for actual, reference in checks:
+            torch.testing.assert_close(actual, reference, rtol=0 if exact else 0.015, atol=0 if exact else 0.02)
         if op in buffers:
             recv = buffers[op][1]
             parts = enumerate(recv.chunk(world)) if op == "ag" else [(rank, recv)]
