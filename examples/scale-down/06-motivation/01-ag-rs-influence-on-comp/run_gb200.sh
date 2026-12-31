@@ -112,7 +112,6 @@ for v in "${variants[@]}"; do
     export NCCL_DEBUG_FILE="$out/nccl-%h-%p.log"
     {
         printf '%q ' "${command[@]}"; echo
-        git rev-parse HEAD
         sha256sum "$NCCL_SWEEP_LIB" "$metrics" "$dir"/*.py "$dir/run_gb200.sh" "$root/install/patches/nccl-2.32.3-sym-cta-warp.patch"
     } > "$out/command.txt"
     plan="$MASTER_ADDR $MASTER_PORT $nodes $variant $v ${args[*]} $SWEEP_NCCL_SHA256"
