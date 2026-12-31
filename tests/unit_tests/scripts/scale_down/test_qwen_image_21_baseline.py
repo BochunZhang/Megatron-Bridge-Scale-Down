@@ -39,7 +39,7 @@ def test_matrix(tmp_path, monkeypatch, dp):
             "--cuda-graph-trace=node",
             "CUDA_DEVICE_MAX_CONNECTIONS=32",
             "CUDA_DEVICE_MAX_COPY_CONNECTIONS=32",
-            f"NCCL_SYM_CTAS={16 // dp}",
+            f"MCORE_FSDP_PERSISTENT_CTAS={16 // dp}",
             f"NVTE_BWD_LAYERNORM_SM_MARGIN={16 // dp}",
             "model.cuda_graph_impl=full_iteration",
             "model.gradient_accumulation_fusion=true",
@@ -142,14 +142,18 @@ def test_max_visible_and_ctas(tmp_path, monkeypatch, model, dp, ctas):
     args = ["bash", str(BASELINE), "--resolution", "512", "--dry-run"]
     result = subprocess.run(args, check=True, capture_output=True, text=True)
     cmd = shlex.split(next(line for line in result.stderr.splitlines() if line.startswith("command:")))
-    assert {f"--nproc_per_node={dp}", f"NCCL_SYM_CTAS={ctas}", f"train.global_batch_size={4 * dp}"} <= set(cmd)
+    assert {
+        f"--nproc_per_node={dp}",
+        f"MCORE_FSDP_PERSISTENT_CTAS={ctas}",
+        f"train.global_batch_size={4 * dp}",
+    } <= set(cmd)
     assert f"dp={dp}" in result.stderr.split()
     assert any(arg.startswith("NVTE_BWD_LAYERNORM_SM_MARGIN=") for arg in cmd) == model.startswith("H")
     if dp == 4:
         monkeypatch.setenv("NCCL_SYM_CTAS", "1")
         monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "12")
         custom = subprocess.run(args, check=True, capture_output=True, text=True)
-        assert "NCCL_SYM_CTAS=1" in custom.stderr and "CUDA_DEVICE_MAX_CONNECTIONS=12" in custom.stderr
+        assert "MCORE_FSDP_PERSISTENT_CTAS=1" in custom.stderr and "CUDA_DEVICE_MAX_CONNECTIONS=12" in custom.stderr
 
 
 @pytest.mark.parametrize("visible,requested", [(2, None), (4, "8")])
@@ -189,7 +193,7 @@ def test_hopper_overlap(tmp_path, monkeypatch, dp, script):
     outputs = set()
     for cmd, (pause, size) in zip(commands, expected, strict=True):
         assert {
-            f"NCCL_SYM_CTAS={16 // dp}",
+            f"MCORE_FSDP_PERSISTENT_CTAS={16 // dp}",
             f"NVTE_BWD_LAYERNORM_SM_MARGIN={32 // dp}",
             f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={pause}",
             "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",

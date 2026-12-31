@@ -1,6 +1,6 @@
 # Qwen3.5 27B 通信干扰实验
 
-沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 e41927b00 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。00 组仍由 persistent NCCL 负责 AG/RS，已有支持图启动等待的 v4-wait 库可以直接复用。占位操作由 MCore 的独立 PyTorch CUDA Extension 执行。首次开启占位时，在捕获前通过 `torch.utils.cpp_extension.load` 编译，需要 CUDA Toolkit、Ninja、C++ 编译器和可写的扩展缓存。无占位的 case 不加载扩展。
+沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 e41927b00 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。00 组的层间 AG/RS 由 persistent NCCL 负责，已有支持图启动等待的 v4-wait 库可以直接复用。占位操作由 MCore 的独立 PyTorch CUDA Extension 执行。首次开启占位时，在捕获前通过 `torch.utils.cpp_extension.load` 编译，需要 CUDA Toolkit、Ninja、C++ 编译器和可写的扩展缓存。无占位的 case 不加载扩展。
 
 每个占位 CTA 使用 512 个线程和 128 KiB 动态共享内存。计算流先清零计数和退出标志，独立流发射占位 kernel。所有 CTA 到达后计算流才能继续。前向和反向各自在层计算结束时写退出标志并等待占位 kernel 退出。每个 SM 最多驻留一个占位 CTA，其他资源需求较小的 kernel 仍可能与它共享 SM。验证时在 Nsys 中检查 `fsdpPlaceholder` 的时序和驻留，确认没有跨层残留。
 
@@ -22,6 +22,14 @@ bash run_gb200_01_fsdp_ag_rs_overlap_benefit.sh --gpu 16 --nnode 4 --dry-run
 bash run_gb200_03_fsdp_rs_slow_down_benefit.sh --gpu 32 --nnode 8
 bash run_h800_00_fsdp_no_overlap_baseline.sh --gpu 4 --placeholder-sms 1
 ```
+
+### 入口 AG 和反向末尾 RS
+
+配套使用 `core_v0.19.0_scale_down` 中支持 `MCORE_FSDP_PERSISTENT_CTAS` 和 `launch_standard` 的版本。每个微批次按本地 FSDP unit 的顺序选择前向入口和反向入口。以 8 层为例，L1 前向和 L8 反向的参数使用标准 `ncclAllGather`。同一 hook 的下一层预取单独记录完成事件，继续使用原有策略。L1 的梯度和随后排空的非层梯度使用标准 `ncclReduceScatter`，完成后累加。与 L1 计算重叠的上一层 RS 保留原有策略。AG-only 组保持本地梯度累加，ZeRO-2 不增加参数 AG。
+
+`--persistent` 启动时把外层 `NCCL_SYM_CTAS` 转为 worker 的 `MCORE_FSDP_PERSISTENT_CTAS`，让 NCCL 自行选择独立调用的算法和 CTA 数。标准调用不生成 persistent 队列、图描述符或搜索目标。直接启动 MCore 时请使用新变量并取消全局 NCCL 选核和 CTA 限制。
+
+在 Nsys 中按首层权重的就绪事件区分入口 AG 和同一 hook 的预取。用最后一个反向层的计算结束时间区分上一层 RS 和末尾 RS。比较各档时固定 CTA、margin 和同步配置，分别检查入口等待、内层通信暴露、末尾完成和梯度一致性。历史的首层 Plan 可能合并了两个层的 AG，不能直接与新的单次标准 AG 比较。
 
 所有组开启 full_iteration、逐层强同步和 comm-first。强同步包含小型 all-reduce。下表 C 为每方向 CTA 数，margin 按计算期间并发的通信或占位 CTA 设置。
 
@@ -60,7 +68,7 @@ TE 的 `NVTE_EXT_MARGIN_SM` 对整个训练进程生效，每个 case 取上表�
 
 两组都启用参数、梯度、优化器分片，BF16 梯度通信，persistent multimem，反向 AG/RS 分 CTA 并发，full_iteration、comm-first、逐层 strong sync。沿用 8 层配置。前向只有 AG，反向混合批次 AG 和 RS 各用 B 个 CTA。RMSNorm 的前向和反向 margin 分别为 F 和 2B。CTA 数是启动配置，实际驻留以时间线为准。
 
-使用包含本次前向配置改动的 MCore `core_v0.19.0_scale_down`，显式设置 `MEGATRON_LM_DIR`。原版 e41927b00 不够。启动前检查 `fsdp3_communication.py` 中的 `MCORE_FSDP_FWD_CTAS` 和 `MCORE_FSDP_FWD_AG_PAUSE_CYCLES`。前者控制纯前向 AG 宽度，后者允许它单独限速。原有 overlap 路径只对混合批次的 AG 应用 pause。反向仍使用 `NCCL_SYM_CTAS` 和 NCCL 两个方向的 pause。尾部独立 RS 沿用 B 和 RS pause，独立反向 AG 沿用 B 和零 pause。6+6 仍需支持 split 6 的 NCCL。
+使用包含本次前向配置改动的 MCore `core_v0.19.0_scale_down`，显式设置 `MEGATRON_LM_DIR`。原版 e41927b00 不够。启动前检查 `fsdp3_communication.py` 中的 `MCORE_FSDP_FWD_CTAS` 和 `MCORE_FSDP_FWD_AG_PAUSE_CYCLES`。前者控制纯前向 AG 宽度，后者允许它单独限速。原有 overlap 路径只对混合批次的 AG 应用 pause。反向仍使用 `NCCL_SYM_CTAS` 和 NCCL 两个方向的 pause。末层计算期间的上一层独立 RS 沿用 B 和 RS pause，入口 AG 和末尾梯度 RS 使用上文的标准调用。6+6 仍需支持 split 6 的 NCCL。
 
 | DP | 07 零 pause 顺序 F / (AG+RS) | 08 默认 F / (AG+RS) | RMSNorm F/B（08） | 08 前向 AG、反向 AG、反向 RS（SM cycles） |
 |---:|---|---|---|---|

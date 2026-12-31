@@ -90,7 +90,7 @@ def test_h800_matched_sweep(tmp_path: Path) -> None:
         assert ("MCORE_FSDP_FWD_CTAS=2" in command) == overlap
         assert ("MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0" in command) == overlap
         assert {
-            f"NCCL_SYM_CTAS={width}",
+            f"MCORE_FSDP_PERSISTENT_CTAS={width}",
             f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={pause}",
             "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
             f"NVTE_FWD_LAYERNORM_SM_MARGIN={fwd}",
@@ -344,7 +344,7 @@ def test_suite_gb200_dp32_rs_pause(tmp_path: Path, suite: str, args: list[str], 
     assert len(workers) == len(periods)
     for worker, rs in zip(workers, periods):
         assert {
-            "NCCL_SYM_CTAS=1",
+            "MCORE_FSDP_PERSISTENT_CTAS=1",
             "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
             f"NCCL_SYM_RS_LDMC_PAUSE_CYCLES={rs}",
         } <= set(worker)
@@ -441,7 +441,7 @@ def test_suite_h800_full_overlap(tmp_path: Path, gpu: int, widths: list[tuple[in
             f"NVTE_FWD_LAYERNORM_SM_MARGIN={f}",
             f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * b}",
             f"MCORE_FSDP_FWD_CTAS={f}",
-            f"NCCL_SYM_CTAS={b}",
+            f"MCORE_FSDP_PERSISTENT_CTAS={b}",
             "MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0",
             "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
             "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
@@ -482,7 +482,7 @@ def test_suite_gb200_full_overlap(
                 f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * b}",
                 f"MCORE_FSDP_FWD_CTAS={f}",
                 f"MCORE_FSDP_FWD_AG_PAUSE_CYCLES={af}",
-                f"NCCL_SYM_CTAS={b}",
+                f"MCORE_FSDP_PERSISTENT_CTAS={b}",
                 f"NCCL_SYM_AG_STMC_PAUSE_CYCLES={ab}",
                 f"NCCL_SYM_RS_LDMC_PAUSE_CYCLES={rs}",
             } <= set(line.split())
@@ -552,7 +552,7 @@ def test_end_to_end_baseline_and_split(tmp_path: Path, gpu: int, widths: list[in
             else:
                 assert {
                     "ddp.fsdp3_ag_rs_overlap=true",
-                    f"NCCL_SYM_CTAS={count}",
+                    f"MCORE_FSDP_PERSISTENT_CTAS={count}",
                     f"MCORE_FSDP_FWD_CTAS={forward}",
                     "MCORE_FSDP_FWD_AG_PAUSE_CYCLES=0",
                     "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
@@ -644,4 +644,4 @@ def test_h800_end_to_end(tmp_path: Path, gpu: int, layers: int, widths: list[int
                 assert f"ddp.fsdp3_placeholder_sms={fwd}" in worker
             if group in ("07", "08"):
                 assert f"MCORE_FSDP_FWD_CTAS={fwd}" in worker
-                assert f"NCCL_SYM_CTAS={bwd // 2}" in worker
+                assert f"MCORE_FSDP_PERSISTENT_CTAS={bwd // 2}" in worker

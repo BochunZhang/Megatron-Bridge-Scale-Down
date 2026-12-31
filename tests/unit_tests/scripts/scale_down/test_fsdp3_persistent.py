@@ -139,9 +139,9 @@ def test_hopper_bf16_rs_matrix(tmp_path, monkeypatch, gpus, tp, override):
         expected = override or (4 if gpus // tp == 4 else 2)
         assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={expected}" in command
         if override is None:
-            assert not any(arg.startswith("NCCL_SYM_CTAS=") for arg in command)
+            assert not any(arg.startswith("MCORE_FSDP_PERSISTENT_CTAS=") for arg in command)
         else:
-            assert f"NCCL_SYM_CTAS={override}" in command
+            assert f"MCORE_FSDP_PERSISTENT_CTAS={override}" in command
         assert next(arg for arg in command if arg.startswith("ddp.megatron_fsdp_grad_comm_dtype=")).endswith(
             "name:bf16}"
         )
@@ -187,7 +187,9 @@ def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos, warp):
         assert "model.cuda_graph_impl=full_iteration" in args
         assert ("ddp.fsdp3_enable_qos_tensor_parallel_awareness=true" in args) == qos
         assert ("comm_overlap.tp_comm_overlap=true" in args) == (tp == 2)
-        assert f"NCCL_SYM_CTAS={ctas}" in args
+        assert f"MCORE_FSDP_PERSISTENT_CTAS={ctas}" in args
+        assert not any(arg.startswith(("NCCL_SYM_CTAS=", "NCCL_SYM_KERNEL=", "NCCL_ALGO=")) for arg in args)
+        assert "fsdp_edge_collectives=nccl" in run.stderr
         assert f"NVTE_BWD_LAYERNORM_SM_MARGIN={ctas if warp else 2 * ctas}" in args
         if warp:
             assert "ddp.fsdp3_ag_warps=8" in args and "ddp.fsdp3_rs_warps=8" in args
@@ -197,6 +199,68 @@ def test_dual_hopper_qos_cli(tmp_path, monkeypatch, tp, gpus, ctas, qos, warp):
         assert f"--gpu-metrics-set=file:{SCRIPTS}/nvlink.config" in args
         assert "dist.create_all_gather_group=false" in args
         assert all(len(part) <= 255 for arg in args if arg.startswith("--output=") for part in arg.split("/"))
+
+
+def test_edge_collectives_keep_nccl_defaults(tmp_path, monkeypatch):
+    """Check the environment reaching the actual worker, including inherited settings."""
+    env_probe = tmp_path / "uv"
+    env_probe.write_text(
+        """#!/bin/bash
+set -eu
+if [[ " $* " == *" torch.distributed.run "* ]]; then
+    while [[ $1 != env ]]; do shift; done
+    exec "$@"
+fi
+[[ $MCORE_FSDP_PERSISTENT_CTAS == 2 ]]
+keys=(NCCL_SYM_CTAS NCCL_ALGO NCCL_SYM_KERNEL NCCL_SYM_CE_THRESHOLD NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS)
+for key in "${keys[@]}"; do
+    [[ -z ${!key+x} ]] || exit 5
+done
+echo 'verified stock boundary environment'
+"""
+    )
+    env_probe.chmod(0o755)
+    (tmp_path / "ip").write_text("#!/bin/bash\necho '1: lo inet 127.0.0.1/8'\n")
+    (tmp_path / "ip").chmod(0o755)
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
+    monkeypatch.delenv("NCCL_ALGO", raising=False)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("FSDP3_PERSISTENT_NCCL_LIB", str(tmp_path / "libnccl.so.2"))
+    (tmp_path / "libnccl.so.2").touch()
+    monkeypatch.setenv("NCCL_SYM_CTAS", "2")
+    monkeypatch.setenv("NCCL_SYM_KERNEL", "AllGather:AllGather_STMC")
+    monkeypatch.setenv("NCCL_SYM_AG_STMC_CHANNELS", "1")
+    monkeypatch.setenv("NCCL_SYM_RS_LDMC_CHANNELS", "1")
+    monkeypatch.setenv("NCCL_SYM_CE_THRESHOLD", "1000")
+    run = subprocess.run(
+        [
+            "bash",
+            str(SCRIPTS.parent / "run_pretrain_fsdp3.sh"),
+            "--model",
+            "27b",
+            "--seq-length",
+            "4096",
+            "--fsdp",
+            "3",
+            "--symmetric",
+            "--multimem",
+            "--persistent",
+            "--cuda-graph",
+            "on",
+            "--launch-comm-first",
+            "--fsdp3-strong-sync",
+            "--profile",
+            "none",
+            "--results-root",
+            str(tmp_path),
+            "--keep-gpu-clocks",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "verified stock boundary environment" in run.stdout + run.stderr
 
 
 def test_nvlink_metrics_alias_matches_profile_filename():
