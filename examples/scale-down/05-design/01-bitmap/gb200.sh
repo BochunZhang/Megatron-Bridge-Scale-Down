@@ -7,7 +7,11 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
 source "$root/scripts/scale-down/common/launch_barrier.sh"
 usage() {
-    echo "Usage: bash gb200.sh BRIDGE_SHA [NEW_RUN] [--gpu 2|4|8|16|32|64] [--nnode N] [--base SDK_RUN] [--dry-run]"
+    echo "Usage: bash gb200.sh [BRIDGE_SHA [NEW_RUN]] [--gpu 2|4|8|16|32|64] [--nnode N] [--base SDK_RUN] [--dry-run]"
+    echo "BRIDGE_SHA defaults to the current Git HEAD. All hosts must use the same commit."
+    echo "Run once per host. For multiple hosts, set NODE_RANK (or RANK) to the zero-based host index."
+    echo "Pass the same unused shared directory after BRIDGE_SHA or set NEW_RUN on every host."
+    echo "Multi-host runs without a directory use a shared RUN_TIME or synchronize via MASTER_ADDR and MASTER_PORT."
 }
 fail() { echo "$*" >&2; exit 2; }
 gpus=4 nodes=${NNODES:-1} rank=${NODE_RANK:-${RANK:-0}} dry=false
@@ -29,18 +33,45 @@ done
     (( gpus % nodes == 0 && rank < nodes )) || fail "Invalid --gpu, --nnode or NODE_RANK"
 local_gpus=$((gpus/nodes))
 (( local_gpus <= 8 )) || fail "Set --nnode for the number of allocated hosts"
-if (( nodes > 1 )) && ! $dry; then
-    [[ -n ${NODE_RANK:-${RANK:-}} && ${#args[@]} == 2 ]] || fail "Set NODE_RANK and pass the same fresh shared NEW_RUN"
-fi
-if $dry && (( ${#args[@]} == 0 )); then args=("$(git -C "$root" rev-parse HEAD)"); fi
-(( ${#args[@]} == 1 || ${#args[@]} == 2 )) || { usage >&2; exit 2; }
+if (( ${#args[@]} == 0 )); then args=("$(git -C "$root" rev-parse HEAD)"); fi
+(( ${#args[@]} <= 2 )) || { usage >&2; exit 2; }
+[[ ${args[0]:-} =~ ^[0-9a-f]{40}$ ]] ||
+    fail 'Pass the full BRIDGE_SHA as the first argument, e.g. bash gb200.sh "$(git rev-parse HEAD)" ...'
 export EXPECTED_BRIDGE_SHA=${args[0]} BITMAP_GPUS=$gpus BITMAP_NODES=$nodes BITMAP_NODE=$rank
-[[ $EXPECTED_BRIDGE_SHA =~ ^[0-9a-f]{40}$ ]] || fail "Expected a full Bridge SHA"
-run=${args[1]:-results/scale-down/05-design/01-bitmap/gb200-dp$gpus-$(date +%Y%m%d-%H%M%S)}
+if (( nodes > 1 )) && [[ -z ${NODE_RANK:-${RANK:-}} ]]; then
+    $dry || fail "Set NODE_RANK (or RANK) to a different host index on each node (0..$((nodes-1)))"
+    echo "Dry run assumes node 0. Set NODE_RANK (or RANK) on each host for a real launch." >&2
+fi
+run=${args[1]-${NEW_RUN:-}}
+if (( ${#args[@]} == 2 )) && [[ -z $run ]]; then fail "NEW_RUN must not be empty"; fi
+if ! $dry; then
+    [[ $(git -C "$root" rev-parse HEAD) == "$EXPECTED_BRIDGE_SHA" ]] || fail "Bridge SHA mismatch"
+fi
+if [[ -z $run ]]; then
+    # Never use independent host clocks for the directory containing the barriers.
+    if (( nodes == 1 )); then
+        stamp=$(date +%Y%m%d-%H%M%S)
+    elif [[ -n ${RUN_TIME:-} ]]; then
+        stamp=$RUN_TIME
+    elif $dry; then
+        stamp='<shared-timestamp>'
+        echo "Dry run skips synchronization. Supply NEW_RUN or set MASTER_ADDR and MASTER_PORT for a real launch." >&2
+    else
+        [[ -n ${MASTER_ADDR:-} && -n ${MASTER_PORT:-} ]] ||
+            fail "Set NEW_RUN to the same fresh shared path on every node or set MASTER_ADDR and MASTER_PORT"
+        source "$root/scripts/scale-down/common/gloo_socket_ifname.sh"
+        source "$root/scripts/scale-down/common/run_timestamp_and_logs.sh"
+        export NNODES=$nodes NODE_RANK=$rank
+        resolve_gloo_socket_ifname "$nodes"
+        resolve_run_time false >/dev/null
+        stamp=$RUN_TIME
+    fi
+    run=results/scale-down/05-design/01-bitmap/gb200-dp$gpus-$stamp
+fi
 echo "GB200 GPUs=$gpus nodes=$nodes GPU/node=$local_gpus node=$rank ranks=$((rank*local_gpus))..$(((rank+1)*local_gpus-1))"
+echo "Bridge SHA=$EXPECTED_BRIDGE_SHA"
 echo "Shared15 V5 AG, rank 0 publisher, C T N D + A K L, workers=$((gpus*60)), shard=128 MiB, run=$run base=$base"
 $dry && exit 0
-[[ $(git -C "$root" rev-parse HEAD) == "$EXPECTED_BRIDGE_SHA" ]] || fail "Bridge SHA mismatch"
 timeout=${BITMAP_SYNC_TIMEOUT:-1800}
 [[ $timeout =~ ^[1-9][0-9]*$ ]] || fail "Invalid BITMAP_SYNC_TIMEOUT"
 plan="$EXPECTED_BRIDGE_SHA $nodes $gpus"

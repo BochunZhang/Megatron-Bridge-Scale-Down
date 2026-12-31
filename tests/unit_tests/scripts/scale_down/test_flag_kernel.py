@@ -152,7 +152,7 @@ def test_fallback_scoped_to_unsupported_hopper(bench):
     assert not bench._unsupported("h800", "injected", f"PLACEHOLDER_VERIFIED\n{marker}")
 
 
-@pytest.mark.parametrize("gpus,nodes", [(2, 1), (4, 1), (8, 2), (16, 4), (32, 8), (64, 16)])
+@pytest.mark.parametrize("gpus,nodes", [(2, 1), (4, 1), (8, 1), (8, 2), (16, 4), (32, 8), (64, 16)])
 def test_topology_dry_run(gpus, nodes, tmp_path):
     run = tmp_path / "probe"
     result = subprocess.run(
@@ -165,6 +165,94 @@ def test_topology_dry_run(gpus, nodes, tmp_path):
     assert f"ranks={gpus - gpus // nodes}..{gpus - 1}" in result.stdout
     assert f"workers={gpus * 60}" in result.stdout
     assert not run.exists()
+
+
+@pytest.mark.parametrize(
+    "env,args,expected",
+    [
+        ({}, ["shared"], "Set NODE_RANK"),
+        ({"RANK": "1"}, [], "Set NEW_RUN"),
+        ({"NODE_RANK": "0"}, [""], "NEW_RUN must not be empty"),
+    ],
+)
+def test_multi_host_launch_errors(tmp_path: Path, env: dict[str, str], args: list[str], expected: str) -> None:
+    sha = subprocess.check_output(["git", "-C", SUITE, "rev-parse", "HEAD"], text=True).strip()
+    result = subprocess.run(
+        ["bash", SUITE / "gb200.sh", sha, *args, "--gpu", "8", "--nnode", "2"],
+        env={"PATH": os.environ["PATH"], **env},
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 2
+    assert expected in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+def test_explicit_sha_mismatch_stops_before_sync(tmp_path: Path) -> None:
+    result = subprocess.run(
+        ["bash", SUITE / "gb200.sh", "0" * 40, "--gpu", "8", "--nnode", "2"],
+        env={"PATH": os.environ["PATH"], "RANK": "1", "NEW_RUN": "shared"},
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 2
+    assert "Bridge SHA mismatch" in result.stderr
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "env,args,expected",
+    [
+        ({"NEW_RUN": "env-dir"}, ["shared"], "shared"),
+        ({"NEW_RUN": "env-dir"}, [], "env-dir"),
+        ({"RUN_TIME": "20261231-103000"}, [], "results/scale-down/05-design/01-bitmap/gb200-dp8-20261231-103000"),
+        ({}, [], "results/scale-down/05-design/01-bitmap/gb200-dp8-<shared-timestamp>"),
+    ],
+)
+def test_two_host_run_directory(tmp_path: Path, env: dict[str, str], args: list[str], expected: str) -> None:
+    for rank, ranks in enumerate(("0..3", "4..7")):
+        result = subprocess.run(
+            ["bash", SUITE / "gb200.sh", "a" * 40, *args, "--gpu", "8", "--nnode", "2", "--dry-run"],
+            env={"PATH": os.environ["PATH"], "RANK": str(rank), **env},
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert f"GPU/node=4 node={rank} ranks={ranks}" in result.stdout
+        assert f"run={expected} " in result.stdout
+    assert not list(tmp_path.iterdir())
+
+
+def test_synchronized_run_refuses_existing_directory(tmp_path: Path) -> None:
+    # Stub only the network probes. The launcher must pass the DLC host index and
+    # the explicit node count to the timestamp helper before checking freshness.
+    for name, body in {
+        "ip": "echo '1: eth0 inet 192.0.2.1/24'",
+        "uv": "[[ $SYNC_RANK == 0 && $SYNC_NNODES == 2 ]] && echo 20261231-103000",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        stub.chmod(0o755)
+    run = tmp_path / "results/scale-down/05-design/01-bitmap/gb200-dp8-20261231-103000"
+    run.mkdir(parents=True)
+    sha = subprocess.check_output(["git", "-C", SUITE, "rev-parse", "HEAD"], text=True).strip()
+    result = subprocess.run(
+        ["bash", SUITE / "gb200.sh", "--gpu", "8", "--nnode", "2"],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "RANK": "0", "MASTER_ADDR": "head", "MASTER_PORT": "29500"},
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 2
+    assert f"Bridge SHA={sha}" in result.stdout
+    assert "Choose a new run directory" in result.stderr
+    assert not list(run.iterdir())
 
 
 @pytest.mark.parametrize("gpus,nodes,rank", [(1, 1, 0), (8, 3, 0), (8, 2, 2), (32, 1, 0), (128, 32, 0)])

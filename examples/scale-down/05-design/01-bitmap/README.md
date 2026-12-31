@@ -13,27 +13,47 @@
 
 ## GB200 启动
 
-在 Bridge 根目录运行。使用 CUDA 13.0、nvdisasm、Python 3.10+、Git、GNU Make 和支持 multicast 的 GB200。需要已有的 [Shared15 SDK 构建目录](../../04-motivation/06-ag-rs-pause/README.md)，只依赖 build 阶段。默认读 `results/gb200-pause-01`，可用 `--base` 改路径。若已有 SDK，跳过第一条构建命令。
+### 两节点各四卡
+
+在 Bridge 根目录运行。DLC 已提供每台的 `NODE_RANK` 或 `RANK`（0、1）和相同的 `MASTER_ADDR`、`MASTER_PORT` 时，两台各执行一次同一条命令，无需 torchrun。
+
+```bash
+bash examples/scale-down/05-design/01-bitmap/gb200.sh --gpu 8 --nnode 2
+```
+
+脚本自动读取本机 Bridge 的 Git HEAD，各节点必须使用同一提交。节点 0 通过项目的 [时间戳同步脚本](../../../../scripts/scale-down/common/README.md#run-id-and-log-location) 分发时间戳，结果写入 `results/scale-down/05-design/01-bitmap/gb200-dp8-<时间>`。自动同步需要 `ip`、`uv` 和可运行 `torch.distributed` 的项目环境。加 `--dry-run` 只预览拓扑，不连接其他节点或创建目录。
+
+每台需可见 4 张 GPU，使用共享 SDK 和支持硬链接的共享结果目录。跨主机要求 IMEX 可用，所有 GPU 都能经 NCCL LSA 访问 rank 0。使用 CUDA 13.0、nvdisasm、Python 3.10+、Git、GNU Make 和支持 multicast 的 GB200。
+
+默认复用 [Shared15 SDK 构建目录](../../04-motivation/06-ag-rs-pause/README.md) `results/gb200-pause-01`，可用 `--base` 改路径。若还没有 SDK，先在节点 0 构建一次。
 
 ```bash
 bash examples/scale-down/04-motivation/06-ag-rs-pause/gb200.sh build results/gb200-pause-01
-d=examples/scale-down/05-design/01-bitmap
-bash "$d/gb200.sh" --gpu 8 --nnode 2 --dry-run
-sha=$(git rev-parse HEAD)
-bash "$d/gb200.sh" "$sha" --gpu 4
 ```
 
-单节点默认四卡。两卡时在已分配 GPU 中选两张可见卡，例如 `CUDA_VISIBLE_DEVICES=0,1 bash "$d/gb200.sh" "$sha" --gpu 2`。总卡数可设 2、4、8、16、32、64，必须能均分到各节点。每个节点启动一次脚本，进程管理本机所有可见 GPU，可见数量必须等于总卡数除以节点数。单机默认结果在 `results/scale-down/05-design/01-bitmap/gb200-dp<卡数>-<时间>`。
+### 没有调度器时手动启动
 
-### 两节点各四卡
-
-所有节点使用同一提交、共享 SDK、新的共享结果目录和支持硬链接的文件系统。跨主机要求 IMEX 可用，所有 GPU 都能经 NCCL LSA 访问 rank 0。以下命令在两个节点分别执行，第二个节点用 `NODE_RANK=1`。调度器已提供节点编号时直接使用 `NODE_RANK` 或 `RANK`。不需要额外的 torchrun。
+在两台主机上分别执行以下准备命令。`NEW_RUN` 必须是同一个尚未创建的共享路径，重试时两台一起换名字。不要在每台机器上分别用 `date` 生成目录名。
 
 ```bash
 d=examples/scale-down/05-design/01-bitmap
-run=results/scale-down/05-design/01-bitmap/gb200-dp8-01
-NODE_RANK=0 bash "$d/gb200.sh" "$(git rev-parse HEAD)" "$run" --gpu 8 --nnode 2
+export NEW_RUN=results/scale-down/05-design/01-bitmap/gb200-dp8-01
 ```
+
+每台只执行下面对应的一行。节点 0 会等待节点 1 加入。
+
+```bash
+# 节点 0，管理 GPU rank 0–3
+NODE_RANK=0 bash "$d/gb200.sh" --gpu 8 --nnode 2
+# 节点 1，管理 GPU rank 4–7
+NODE_RANK=1 bash "$d/gb200.sh" --gpu 8 --nnode 2
+```
+
+仍支持 `bash "$d/gb200.sh" "$sha" "$run" --gpu 8 --nnode 2` 显式指定完整提交和目录。第二个位置参数优先于环境变量 `NEW_RUN`。两者都省略时，多机启动优先使用各节点统一设置的 `RUN_TIME`，否则同步时间戳。
+
+### 其他卡数
+
+单节点默认四卡。8 卡都在一台主机上时用 `--gpu 8 --nnode 1`。两卡可用 `CUDA_VISIBLE_DEVICES=0,1 bash examples/scale-down/05-design/01-bitmap/gb200.sh --gpu 2 --nnode 1`。总卡数可设 2、4、8、16、32、64，必须能均分到各节点。节点数默认读取 `NNODES`，显式指定的 `--nnode` 优先。每个节点管理本机所有可见 GPU，可见数量必须等于总卡数除以节点数。单机默认结果在 `results/scale-down/05-design/01-bitmap/gb200-dp<卡数>-<时间>`。
 
 按每机四卡扩展时，16、32、64 卡分别用 `--nnode 4`、`--nnode 8`、`--nnode 16`。每次更换运行目录。节点 0 构建并校验共享二进制，各节点在启动前核对版本、哈希和计划。每阶段仅节点 0 加载所需的 NVBit 工具。节点 0 汇总各节点日志、全局 rank 与 UUID，采集结束后复算并生成 ZIP。只在全部阶段成功且 `status.txt` 为 `complete` 时使用整组结果。
 
