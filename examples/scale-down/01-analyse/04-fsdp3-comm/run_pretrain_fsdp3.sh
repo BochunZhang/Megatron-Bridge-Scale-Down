@@ -1153,7 +1153,7 @@ if [[ "${SYMMETRIC_KERNEL_FLAG}" == --multimem ]]; then
     for setting in MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES MCORE_FSDP_BWD_AG_PAUSE_CYCLES \
         NCCL_SYM_CTAS NCCL_SYM_AG_STMC_CHANNELS NCCL_SYM_RS_LDMC_CHANNELS \
         NCCL_MEM_SYNC_DOMAIN NCCL_MULTIMEM_CLUSTER_SPREAD NCCL_MULTIMEM_PDL NCCL_MULTIMEM_SPECIALIZE \
-        NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE \
+        NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE NCCL_MULTIMEM_MBARRIER \
         NCCL_SYM_AG_STMC_PAUSE_CYCLES NCCL_SYM_RS_LDMC_PAUSE_CYCLES; do
         [[ -z "${!setting:-}" ]] || WORKER_ENV+=("${setting}=${!setting}")
     done
@@ -1214,6 +1214,7 @@ INFO+=("fsdp3_ag_rs_overlap=$FSDP3_AG_RS_OVERLAP" "fsdp3_tp_qos=$FSDP3_TP_QOS" "
 [[ -n "${TORCH_THREAD}" ]] && INFO+=("torch_thread=${TORCH_THREAD}")
 [[ -n "${GRAD_COMM_DTYPE}" ]] && INFO+=("fsdp_grad_comm_dtype=${GRAD_COMM_DTYPE}")
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
+    INFO+=("fsdp3_warp_mbarrier=${NCCL_MULTIMEM_MBARRIER:-0}")
     INFO+=("fsdp_edge_collectives=nccl" "fsdp_persistent_ctas=${MCORE_FSDP_PERSISTENT_CTAS:-auto}")
 fi
 if [[ -n "${NCCL_ALGO:-}${NCCL_SYM_KERNEL:-}" ]]; then
@@ -1259,7 +1260,7 @@ printf '\n' >>"${RESULT_DIR}/command.txt"
 cat >"${RESULT_DIR}/launch.json" <<JSON
 {"torch_thread":${TORCH_THREAD:-null},"model":"${MODEL_ID}","recipe":"${RECIPE}","run_name":"${RUN_NAME}","dtype":"${DTYPE}","fsdp":${FSDP_JSON},"fsdp_cpu_offload":${OFFLOAD_JSON},"fsdp_cpu_grad_accumulation":${CPU_GRAD_ACCUMULATION},"fsdp_cpu_optimizer":${CPU_OPTIMIZER},"fsdp_nvme":$([[ -n ${NVME_PATH} ]] && echo true || echo false),"data_parallel":"${DP_TAG}","create_all_gather_group":${OVERLAP},"create_reduce_scatter_group":${SEPARATE_RS},"nccl_ub":${SYMMETRIC},"num_layers":"${LAYERS_TAG}","attention":"${ATTENTION}","linear_attention_freq":"${LINEAR_ATTENTION_FREQ}","mtp_num_layers":${MTP_TAG},"num_moe_experts":"${EXPERTS_TAG}","force_balance":${FORCE_BALANCE},"cuda_graph":"${CUDA_GRAPH}","cuda_graph_impl":"${GRAPH_IMPL}","cuda_graph_modules":"${GRAPH_MODULES}","cuda_graph_trace":"${GRAPH_TRACE}","seq_length":${SEQ_LENGTH},"tensor_model_parallel_size":${TENSOR_PARALLEL},"sequence_parallel":${SEQUENCE_PARALLEL},"context_parallel_size":${CONTEXT_PARALLEL},"data_parallel_size":${DATA_PARALLEL},"expert_model_parallel_size":${EXPERT_PARALLEL},"dispatcher":"${DISPATCHER}","micro_batch_size":${MICRO_BATCH_SIZE},"global_batch_size":${GLOBAL_BATCH_SIZE},"num_microbatches":${NUM_MICROBATCHES},"gpu_count":${GPU_COUNT},"gpu_clocks":"${GPU_CLOCK_MODE}","nnodes":${NNODES},"node_rank":${NODE_RANK},"numa_mode":"${NUMA_MODE}","pytorch_cuda_alloc_conf":"${PYTORCH_CUDA_ALLOC_CONF:-}","nccl_graph_register":"${NCCL_GRAPH_REGISTER:-}","nccl_nvls_enable":"${NCCL_NVLS_ENABLE:-}","nvte_cutedsl_fused_grouped_mlp":"${NVTE_CUTEDSL_FUSED_GROUPED_MLP:-}","run_date":"${RUN_DATE}",
 "nccl_sym_ctas":"${NCCL_SYM_CTAS:-}","cuda_device_max_connections":"${CUDA_DEVICE_MAX_CONNECTIONS:-}","cuda_device_max_copy_connections":"${CUDA_DEVICE_MAX_COPY_CONNECTIONS:-}",
-"fsdp_persistent_ctas":"${MCORE_FSDP_PERSISTENT_CTAS:-}",
+"fsdp_persistent_ctas":"${MCORE_FSDP_PERSISTENT_CTAS:-}","fsdp3_warp_mbarrier":"${NCCL_MULTIMEM_MBARRIER:-0}",
 "fsdp3_ag_warps":$AG_WARPS,"fsdp3_rs_warps":$RS_WARPS,
 "fsdp3_enable_copy_engine_multimem_allgather":$CE_MC,"fsdp3_enable_copy_engine_multimem_allgather_granularity":$CE_SIZE,
 "fsdp3_ag_rs_overlap":$FSDP3_AG_RS_OVERLAP,"fsdp3_enable_qos_tensor_parallel_awareness":$FSDP3_TP_QOS,

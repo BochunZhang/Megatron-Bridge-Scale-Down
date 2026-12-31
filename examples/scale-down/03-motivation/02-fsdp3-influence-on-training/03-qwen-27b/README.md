@@ -1,5 +1,7 @@
 # Qwen3.5 27B 通信干扰实验
 
+[09 · AG/RS mbarrier 对照](mbarrier.md) 使用独立 NCCL 构建，固定 strong sync 和零 pause，比较串行、分 CTA 并发、同 CTA 8+8 warp 独立推进和读后同步。
+
 沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 e41927b00 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。00 组的层间 AG/RS 由 persistent NCCL 负责，已有支持图启动等待的 v4-wait 库可以直接复用。占位操作由 MCore 的独立 PyTorch CUDA Extension 执行。首次开启占位时，在捕获前通过 `torch.utils.cpp_extension.load` 编译，需要 CUDA Toolkit、Ninja、C++ 编译器和可写的扩展缓存。无占位的 case 不加载扩展。
 
 每个占位 CTA 使用 512 个线程和 128 KiB 动态共享内存。计算流先清零计数和退出标志，独立流发射占位 kernel。所有 CTA 到达后计算流才能继续。前向和反向各自在层计算结束时写退出标志并等待占位 kernel 退出。每个 SM 最多驻留一个占位 CTA，其他资源需求较小的 kernel 仍可能与它共享 SM。验证时在 Nsys 中检查 `fsdpPlaceholder` 的时序和驻留，确认没有跨层残留。

@@ -9,6 +9,12 @@ if [[ $1 == end-to-end ]]; then
 fi
 platform=$1 experiment=$2
 shift 2
+# Always compare paired and independent warps under identical layer boundaries.
+if [[ $experiment == 09 ]]; then
+    strong_sync=true
+    unset MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES MCORE_FSDP_BWD_AG_PAUSE_CYCLES
+fi
+unset NCCL_MULTIMEM_MBARRIER
 fail() { echo "$*" >&2; exit 2; }
 case $platform in
     gb200) device=GB200 ;;
@@ -22,6 +28,10 @@ extra=()
 while (( $# )); do
     case $1 in
         --help|-h)
+            if [[ $experiment == 09 ]]; then
+                echo "09: serial, split, warp 8+8, mbarrier 8+8 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                exit 0
+            fi
             if [[ $end_to_end == true ]]; then
                 if [[ $device == H800 ]]; then
                     echo "H800 (DP4: 6 layers, DP8: 10 layers): --gpu 4|8 [--sync] [--dry-run] [--results-root DIR] [--nsys all]"
@@ -93,7 +103,7 @@ case $device/$gpu in
     *) fail "Expected --gpu 4/8 on H800 or 4/8/16/32/64 on GB200" ;;
 esac
 if [[ -n $cta ]]; then
-    [[ $experiment =~ ^0[012478]$ && $cta =~ ^(1|2|4|6)$ ]] || fail "Invalid --cta for $experiment"
+    [[ $experiment =~ ^0[0124789]$ && $cta =~ ^(1|2|4|6)$ ]] || fail "Invalid --cta for $experiment"
     widths=("$cta")
 fi
 if [[ -n $pause ]]; then
@@ -122,7 +132,7 @@ if [[ $experiment =~ ^0[356]$ ]]; then
     widths=(1)
 elif [[ $experiment == 00 ]]; then
     widths=("${cta:-1}")
-elif [[ $experiment == 01 ]]; then
+elif [[ $experiment == 01 || $experiment == 09 ]]; then
     widths=("${widths[0]}")
 fi
 
@@ -167,6 +177,7 @@ case $experiment in
             echo "Running baseline only. Use --sync for the matched baseline and SM placeholder control."
         fi ;;
     01) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 "03-overlap-ag-pause:$period:0:0:0") ;;
+    09) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 warp:0:0:8:0 mbarrier:0:0:8:0) ;;
     02) schedule=(rs-only:0:0:0:0) ;;
     04) schedule=(ag-only:0:0:0:0) ;;
     03|05)
@@ -213,6 +224,10 @@ configure_qwen_case() {
     local warps rs_warps idle forward_pause fwd=$ctas bwd=$ctas
     IFS=: read -r mode cycles rs warps idle forward_pause <<< "$1"
     level=3
+    if [[ $experiment == 09 ]]; then
+        export NCCL_MULTIMEM_MBARRIER=0
+        if [[ $mode == mbarrier ]]; then export NCCL_MULTIMEM_MBARRIER=1; fi
+    fi
     flags=(--grad-comm-dtype bf16 --symmetric --multimem --persistent --launch-comm-first
         --fsdp3-ag-pause-cycles "$cycles" --fsdp3-rs-pause-cycles "$rs")
     if [[ $strong_sync == true ]]; then
@@ -247,7 +262,7 @@ configure_qwen_case() {
             mode="split-f${fwd}ag${forward_pause:-0}-b${ctas}x2" ;;
         rs-only) level=2; fwd=0 ;;
         ag-only) flags+=(--override ddp.fsdp_all_gather_only=true) ;;
-        warp)
+        warp|mbarrier)
             rs_warps=$((16 - warps))
             flags+=(--fsdp3-warp-specialization "$warps" "$rs_warps")
             mode+="-$warps-$rs_warps" ;;
@@ -267,9 +282,11 @@ configure_qwen_case() {
 }
 # v4-wait builds share a version string but differ in split CTA support.
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
-if [[ $dry_run == false && $experiment =~ ^0[78]$ ]]; then
+if [[ $dry_run == false && $experiment =~ ^0[789]$ ]]; then
     comm="${MEGATRON_LM_DIR:-$root/../megatron-lm}/megatron/core/distributed/fsdp/src/megatron_fsdp/fsdp3_communication.py"
-    for key in MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES; do
+    keys=(MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES)
+    if [[ $experiment == 09 ]]; then keys=(MCORE_FSDP_PERSISTENT_CTAS launch_standard); fi
+    for key in "${keys[@]}"; do
         grep -q "$key" "$comm" || fail "Set MEGATRON_LM_DIR to MCore supporting $key"
     done
 fi
@@ -278,16 +295,21 @@ build=build
 sdk="$root/nccl/nccl-2.32.3-persistent-multimem-ag-rs"
 lib="${sdk}-qwen03/$build/lib/libnccl.so.2"
 if [[ ! -f $lib ]]; then lib="$sdk/$build/lib/libnccl.so.2"; fi
+if [[ $experiment == 09 ]]; then lib="${sdk}-mbarrier/$build/lib/libnccl.so.2"; fi
 export FSDP3_PERSISTENT_NCCL_LIB="${FSDP3_PERSISTENT_NCCL_LIB:-$lib}"
-if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 ||
+if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 || $experiment == 09 ||
       ( $experiment =~ ^0[178]$ && ${widths[0]} == 6 ) ) ]]; then
     lib=$FSDP3_PERSISTENT_NCCL_LIB
-    hint="Run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh --qwen03 from the repo root and check FSDP3_PERSISTENT_NCCL_LIB"
+    variant=--qwen03
+    if [[ $experiment == 09 ]]; then variant=--mbarrier; fi
+    hint="Run bash install/install-nccl-2.32.3-persistent-multimem-ag-rs.sh $variant from the repo root and check FSDP3_PERSISTENT_NCCL_LIB"
     [[ -r $lib ]] || fail "Cannot read $lib. $hint"
     symbols=$(nm -D --defined-only "$lib") || fail "Cannot inspect $lib with nm. $hint"
     # The original v4-wait library already supports 16-warp mixed batches.
     required=(ncclMultimemStartEx ncclMultimemPlanRecordFirst)
-    if [[ $experiment == 06 ]]; then
+    if [[ $experiment == 09 ]]; then
+        required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp ncclMultimemWarpMbarrier ncclMultimemMaxSplitCtas)
+    elif [[ $experiment == 06 ]]; then
         required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp)
     elif [[ ${widths[0]} == 6 ]]; then
         required=(ncclMultimemMaxSplitCtas "${required[@]}")

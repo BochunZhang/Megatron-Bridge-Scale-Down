@@ -1,0 +1,381 @@
+diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
+index 88034a09..94509f06 100644
+--- a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
++++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
+@@ -86,6 +86,9 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+   const char* rsLayout = std::getenv("NCCL_MULTIMEM_SMOKE_RS_WARPS");
+   unsigned rw = rsLayout ? std::atoi(rsLayout) : 16 - aw;
+   REQUIRE(!layout || (split && aw > 0 && aw < 16 && rw > 0 && rw < 16 && (aw + rw == 8 || aw + rw == 16)));
++  const char* pairedEnv = std::getenv("NCCL_MULTIMEM_MBARRIER");
++  const bool paired = pairedEnv && !std::strcmp(pairedEnv, "1");
++  REQUIRE(!paired || (aw == 8 && rw == 8));
+   const bool chain = std::getenv("NCCL_MULTIMEM_SMOKE_CHAIN") != nullptr;
+   const char* homogeneous = std::getenv("NCCL_MULTIMEM_SMOKE_BF16");
+   const bool agOnly = homogeneous && !std::strcmp(homogeneous, "ag");
+@@ -99,7 +102,10 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+   // Four separate buffers per operation. The fixed second RS and AG exercise
+   // a change of type and reduction inside one already running kernel.
+   const size_t off = id % 2 ? 4 : 0;
+-  const size_t a = 256 * 1024 + (off ? 12 : 0), b = 320 * 1024 + (off ? 4 : 0);
++  // On the second shape RS stays vectorizable when AG cannot vectorize
++  // on some ranks. Also leave the second RS unpaired in the graph.
++  const bool rsTail = paired && off && std::getenv("NCCL_MULTIMEM_SMOKE_GRAPH");
++  const size_t a = 256 * 1024 + (off ? 12 : 0), b = 320 * 1024 + (off ? (paired ? 16 : 4) : 0);
+   const size_t small = 5248;
+   std::vector<unsigned char> input(n * Capacity), actual(n * Capacity), expected(n * Capacity);
+   std::vector<std::vector<ncclMultimemTask_t>> tasks(n);
+@@ -155,7 +161,8 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+       }
+       if (!rsOnly) {
+         for (size_t i = 0; i < n * a; ++i) expected[off + i] = agValue(i / a, i % a, id);
+-        for (size_t i = 0; i < n * small; ++i) expected[off + n * a + i] = agValue(i / small, a + i % small, id);
++        if (!rsTail)
++          for (size_t i = 0; i < n * small; ++i) expected[off + n * a + i] = agValue(i / small, a + i % small, id);
+       }
+       REQUIRE(actual == expected);
+       CUDA_OK(cudaMemcpy(actual.data(), r.rsRecv, Capacity, cudaMemcpyDeviceToHost));
+@@ -184,7 +191,7 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+     // Alternate prebuilt plans and the capture-time encoding used by FSDP.
+     const bool first = std::getenv("NCCL_MULTIMEM_SMOKE_COMM_FIRST") != nullptr;
+     const bool record = first || aw || (id & 1);
+-    const unsigned taskCount = homogeneous ? 2 : 4;
++    const unsigned taskCount = homogeneous ? 2 : (rsTail ? 3 : 4);
+     size_t bytes = taskCount * ncclMultimemPlanEntrySize();
+     std::vector<void*> device(n);
+     std::vector<ncclMultimemPlan_t> plans(n);
+@@ -195,7 +202,7 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+       CUDA_OK(cudaStreamSynchronize(r.stream));
+       ncclMultimemPlanTask_t batch[4]{};
+       for (unsigned t = 0; t < taskCount; ++t) {
+-        unsigned policy = (t + (id & 1) * 2) % taskCount;
++        unsigned policy = paired ? 0 : (t + (id & 1) * 2) % taskCount;
+         batch[t] = {tasks[i][t + (agOnly ? 2 : 0)], (policy & 1) ? 64u : 0u, policy >> 1};
+       }
+       const auto* dev = n == 2 ? &r.dev : nullptr;
+@@ -231,7 +238,7 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+         CUDA_OK(cudaEventRecord(r.launched, r.compute));
+         CUDA_OK(cudaStreamWaitEvent(r.stream, r.launched));
+       } else if (aw) {
+-        NCCL_OK(ncclMultimemPlanRecordWarp(r.comm, dev, ctas, 2, batch, 4,
++        NCCL_OK(ncclMultimemPlanRecordWarp(r.comm, dev, ctas, 2, batch, taskCount,
+                                           host, device[i], bytes, r.stream, aw, rw));
+       } else if (record) {
+         NCCL_OK(ncclMultimemPlanRecord(r.comm, dev, ctas, split ? 2 : 0, batch, taskCount,
+@@ -284,6 +291,13 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+       auto getParams = reinterpret_cast<PFN_cuGraphKernelNodeGetParams_v12000>(symbol);
+       CUDA_KERNEL_NODE_PARAMS_v2 params{};
+       REQUIRE(getParams && getParams(reinterpret_cast<CUgraphNode>(node), &params) == CUDA_SUCCESS);
++      if (paired) {
++        CUDA_OK(cudaGetDriverEntryPointByVersion("cuFuncGetName", &symbol, 12030, cudaEnableDefault));
++        auto getName = reinterpret_cast<PFN_cuFuncGetName_v12030>(symbol);
++        const char* name = nullptr;
++        REQUIRE(getName && getName(&name, params.func) == CUDA_SUCCESS);
++        REQUIRE(name && std::strstr(name, "_warp_mbarrier"));
++      }
+       REQUIRE(params.sharedMemBytes == 0);
+       REQUIRE(params.blockDimX == (aw ? 32 * (aw + rw) : 512) && params.blockDimY == 1 && params.blockDimZ == 1);
+       REQUIRE(params.gridDimX == (split && !aw ? 2u : 1u) * ctas);
+@@ -291,7 +305,7 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+       cudaKernelNodeAttrValue value{};
+       CUDA_OK(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeMemSyncDomain, &value));
+       const char* domain = std::getenv("NCCL_MEM_SYNC_DOMAIN");
+-      const int expectedDomain = homogeneous ? (domain ? std::atoi(domain) : 1) : 0;
++      const int expectedDomain = (homogeneous || paired) ? (domain ? std::atoi(domain) : 1) : 0;
+       REQUIRE(int(value.memSyncDomain) == expectedDomain);
+       CUDA_OK(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeClusterDimension, &value));
+       REQUIRE(value.clusterDim.x == params.gridDimX && value.clusterDim.y == 1 && value.clusterDim.z == 1);
+@@ -331,7 +345,7 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+   }
+   if (split) {
+     REQUIRE(rsFirst && ctas <= 6 && !out);
+-    for (int mode = 0; mode < 4; ++mode) {
++    for (int mode = 0; mode < (paired ? 1 : 4); ++mode) {
+       for (int i = 0; i < n; ++i) {
+         auto& r = ranks[i];
+         CUDA_OK(cudaSetDevice(i));
+@@ -510,7 +524,7 @@ int main(int argc, char** argv) {
+     if (std::strcmp(orderArg, "both") && std::strcmp(orderArg, rsFirst ? "rs-ag" : "ag-rs"))
+       continue;
+     for (int ctas : {1, 2, 4, 6, 8}) {
+-      if (std::getenv("NCCL_MULTIMEM_SMOKE_AG_WARPS") && ctas > 4) continue;
++      if (std::getenv("NCCL_MULTIMEM_SMOKE_AG_WARPS") && ctas > 6) continue;
+       if (ctasArg && ctas != ctasArg) continue;
+       for (auto op : {ncclSum, ncclAvg, ncclMin, ncclMax}) {
+         const char* opName = op == ncclSum ? "sum" : op == ncclAvg ? "avg" : op == ncclMin ? "min" : "max";
+diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
+index 3904490b..e5269417 100644
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -75,6 +75,8 @@ __device__ __forceinline__ void splitBoundary(const ncclDevComm_t& dev) {
+ // keep the next round of multimem instructions behind the flag check.
+ template<bool Pause, bool Qos>
+ struct Pace {
++  __device__ __forceinline__ void beginTiles(int, int) {}
++  __device__ __forceinline__ void afterLoads() {}
+   unsigned* state;
+   unsigned cycles, holds;
+
+@@ -300,7 +302,65 @@ extern "C" __global__ __launch_bounds__(Threads, 1) void ncclSymkDevKernel_Persi
+ #if __CUDA_ARCH__ >= 900
+ namespace {
+ // The entire cluster opens and closes a round together. Inside the divergent
+-// region only warp-local primitives are allowed. No CTA or LSA barriers here.
++// region only warp-local and paired-warp operations are allowed.
++// Each leader publishes its actual deep-loop bound after alignment and
++// channel striping. A peer with no vector path still joins phase zero.
++// Both directions then rendezvous only for their common full 4 KiB tiles.
++struct alignas(8) WarpPair {
++  uint64_t barrier;
++  int bound[2];
++
++  __device__ __forceinline__ unsigned address() {
++    return static_cast<unsigned>(__cvta_generic_to_shared(&barrier));
++  }
++
++  __device__ __forceinline__ void init() {
++    asm volatile("mbarrier.init.shared.b64 [%0], 2;" :: "r"(address()) : "memory");
++  }
++
++  __device__ __forceinline__ void invalidate() {
++    asm volatile("mbarrier.inval.shared.b64 [%0];" :: "r"(address()) : "memory");
++  }
++
++  __device__ __forceinline__ void meet(unsigned phase) {
++    unsigned addr = address(), ready;
++    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(addr) : "memory");
++    do {
++      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p,[%1],%2;"
++                   " selp.u32 %0,1,0,p; }" : "=r"(ready) : "r"(addr), "r"(phase) : "memory");
++    } while (!ready);
++  }
++};
++
++struct PairedLoads : SymkUnpaced {
++  WarpPair* pair;
++  unsigned direction;
++  unsigned phase = 1;
++  int remaining = 0, stride = 0;
++
++  __device__ __forceinline__ PairedLoads(WarpPair* p, unsigned d) : pair(p), direction(d) {}
++
++  __device__ __forceinline__ void beginTiles(int bound, int step) {
++    if (!pair) return;  // Unpaired task at the end of a mixed batch.
++    if (threadIdx.x % WARP_SIZE == 0) {
++      pair->bound[direction] = bound;
++      pair->meet(0);
++      remaining = min(bound, pair->bound[1 - direction]);
++    }
++    remaining = __shfl_sync(0xffffffff, remaining, 0);
++    stride = step;
++  }
++
++  __device__ __forceinline__ void afterLoads() {
++    if (remaining <= 0) return;
++    __syncwarp();
++    if (threadIdx.x % WARP_SIZE == 0) pair->meet(phase);
++    __syncwarp();
++    phase ^= 1;
++    remaining -= stride;
++  }
++};
++
+ struct WarpSlice { int tid, size; };
+ template <bool EnableProfiler, bool EnableTma, typename Pace>
+ __device__ __forceinline__ void warpAllGather_STMC_impl(ncclSymkDevWorkArgs const* args, unsigned channel, Pace pace, WarpSlice slice) {
+@@ -383,12 +443,13 @@ __device__ __forceinline__ void warpWork(Phase& phase, const MultimemTask& task,
+
+ // A captured launch uses only immutable HBM entries. A FIFO launch waits for
+ // close once, then follows the same schedule, including unpaired tail rounds.
+-extern "C" __global__ __launch_bounds__(Threads, 1)
+-void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
+-    NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue, uint32_t count, MultimemOptions opts) {
++template<bool Paired>
++__device__ __forceinline__ void runWarpBatch(const Phase& initial, MultimemQueue* queue,
++                                             uint32_t count, MultimemOptions opts) {
+ #if __CUDA_ARCH__ >= 900
+   publishClusterReady(opts.ready);
+   __shared__ Phase phase[2];
++  __shared__ WarpPair pairs[8];
+   __shared__ MultimemTask task[2];
+   __shared__ uint32_t tail;
+   if (threadIdx.x == 0) {
+@@ -410,6 +471,10 @@ void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
+   splitBoundary(initial.args.kcomm.devComm);
+   NVCC_PRAGMA_UNROLL_DISABLED
+   for (unsigned i = 0; i < max(nr, na); ++i) {
++    const bool both = i < nr && i < na;
++    if constexpr (Paired) {
++      if (both && threadIdx.x < 8) pairs[threadIdx.x].init();
++    }
+     unsigned idx = lane ? i : nr + i;
+     bool active = i < (lane ? nr : na);
+     if (threadIdx.x < 2) {
+@@ -428,9 +493,17 @@ void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
+       unsigned cycles = opts.plan ? opts.plan[idx].pauseCycles : (lane ? opts.rsCycles : opts.agCycles);
+       bool qos = opts.plan ? opts.plan[idx].qos != 0 : (opts.qosMask & (1u << lane)) != 0;
+       if (!opts.plan && !slice.tid) start = stamp();
+-      warpWork(phase[lane], task[lane], slice, cycles, qos, opts.qos);
++      if constexpr (Paired) {
++        auto* pair = both ? &pairs[slice.tid / WARP_SIZE] : nullptr;
++        warpDispatch(phase[lane], task[lane], blockIdx.x, PairedLoads(pair, lane), slice);
++      } else {
++        warpWork(phase[lane], task[lane], slice, cycles, qos, opts.qos);
++      }
+     }
+     __syncthreads();
++    if constexpr (Paired) {
++      if (both && threadIdx.x < 8) pairs[threadIdx.x].invalidate();
++    }
+     if (!opts.plan && active && threadIdx.x == lane * opts.warps.ag * WARP_SIZE)
+       queue->slots()[idx].rows[blockIdx.x] = {start, stamp(), idx + 1, smId()};
+     splitBoundary(initial.args.kcomm.devComm);
+@@ -442,6 +515,18 @@ void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
+ #endif
+ }
+
++extern "C" __global__ __launch_bounds__(Threads, 1)
++void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization(
++    NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue, uint32_t count, MultimemOptions opts) {
++  runWarpBatch<false>(initial, queue, count, opts);
++}
++
++extern "C" __global__ __launch_bounds__(Threads, 1)
++void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_mbarrier(
++    NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue, uint32_t count, MultimemOptions opts) {
++  runWarpBatch<true>(initial, queue, count, opts);
++}
++
+ #ifdef NCCL_MULTIMEM_BF16_PLAN
+ // Only real, homogeneous, serial batches. Preserve the HBM descriptor read,
+ // per-channel LSA barriers and the exact pause site selected by V4/V5.
+@@ -487,6 +572,7 @@ void** ncclMultimemKernels(int* count) {
+     (void*)ncclSymkDevKernel_Persistent_Multimem_Kernel,
+     (void*)ncclSymkDevKernel_Persistent_Multimem_Plan,
+     (void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization,
++    (void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_mbarrier,
+ #ifdef NCCL_MULTIMEM_BF16_PLAN
+     (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::AgBf16>,
+     (void*)ncclSymkDevKernel_Persistent_Multimem_Plan_BF16<MultimemPlanKind::RsSumBf16>,
+@@ -580,6 +666,11 @@ extern "C" __attribute__((visibility("default"))) int ncclMultimemMaxSplitCtas()
+ int64_t ncclParamMemSyncDomain();
+ NCCL_PARAM(MultimemClusterSpread, "MULTIMEM_CLUSTER_SPREAD", 1);
+ NCCL_PARAM(MultimemPdl, "MULTIMEM_PDL", 1);
++NCCL_PARAM(MultimemMbarrier, "MULTIMEM_MBARRIER", 0);
++
++extern "C" __attribute__((visibility("default"))) int ncclMultimemWarpMbarrier() {
++  return ncclParamMultimemMbarrier() == 1;
++}
+
+ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
+                                 cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
+@@ -589,7 +680,9 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+                                     : (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel;
+   if (options.warps.ag) {
+     blocks = ctas;
+-    kernel = (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization;
++    kernel = ncclMultimemWarpMbarrier()
++               ? (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_mbarrier
++               : (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_specialization;
+   }
+ #ifdef NCCL_MULTIMEM_BF16_PLAN
+   switch (policy.kind) {
+diff --git a/src/device/symmetric/primitives.cuh b/src/device/symmetric/primitives.cuh
+index 9a7d834a..48cad717 100644
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -344,6 +344,8 @@ static __device__ __forceinline__ void tmaLoadStoreMc(char* dest, char* smem, ch
+ // A zero-cost default for ordinary symmetric kernels. Persistent queues
+ // specialize each warp's issue loop, keeping the payload and tail code shared.
+ struct SymkUnpaced {
++  __device__ __forceinline__ void beginTiles(int, int) {}
++  __device__ __forceinline__ void afterLoads() {}
+   __device__ __forceinline__ void before() const {}
+   __device__ __forceinline__ void after() const {}
+ };
+@@ -401,6 +403,7 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+     cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
++    pace.beginTiles(nIters, tn / WARP_SIZE);
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -417,6 +420,7 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+         for (int u = 0; u < UnrollPacks; u++) {
+           tmp[u] = *reinterpret_cast<BytePack<BytePerPack>*>(inputUptr + cursor + u * WARP_SIZE * BytePerPack);
+         }
++        pace.afterLoads();
+         NVCC_PRAGMA_UNROLL_AUTO
+         for (int u = 0; u < UnrollPacks; u++) {
+           multimem_st_global(outputUptr + cursor + u * WARP_SIZE * BytePerPack, tmp[u]);
+@@ -427,6 +431,7 @@ static __device__ void bcastMultimem(ncclSymkArgsHandler& handler, int tn, int t
+       nIters -= tn / WARP_SIZE;
+     }
+   } else {
++    pace.beginTiles(0, tn / WARP_SIZE);
+     nPreBytes = 0;
+     nSufBytes = nBytes;
+   }
+diff --git a/src/device/symmetric/reduce_scatter.cuh b/src/device/symmetric/reduce_scatter.cuh
+index 3d36aa9d..1d179d58 100644
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -428,6 +428,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+     cursor += (t / WARP_SIZE) * UnrollPacks * WARP_SIZE * BytePerPack;
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
++    pace.beginTiles(nIters, tn / WARP_SIZE);
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -438,6 +439,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+           applyPostOp(red, applyLoadMultimem<Red, BytePerPack>(red, inputUptr + cursor + u * WARP_SIZE * BytePerPack));
+         if ((u & 7) == 7) pace.after();
+       }
++      pace.afterLoads();
+       NVCC_PRAGMA_UNROLL_AUTO
+       for (int u = 0; u < UnrollPacks; u++) {
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+@@ -446,6 +448,7 @@ static __device__ void reduceMultimem(int tn, int t, Red red, T* input, T* outpu
+       nIters -= tn / WARP_SIZE;
+     }
+   } else {
++    pace.beginTiles(0, tn / WARP_SIZE);
+     nPreBytes = 0;
+     nSufBytes = nBytes;
+   }
+diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
+index be415994..11c75a84 100644
+--- a/src/enqueue/enqueue.cc
++++ b/src/enqueue/enqueue.cc
+@@ -2810,6 +2810,11 @@ static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevCom
+   CUDACHECK(cudaStreamIsCapturing(stream, &capture));
+   if (capture != cudaStreamCaptureStatusActive) return ncclInvalidUsage;
+   NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
++  if (warps.ag && ncclMultimemWarpMbarrier()) {
++    if (warps.ag != 8 || warps.rs != 8) return ncclInvalidArgument;
++    for (uint32_t i = 0; i < count; ++i)
++      if (tasks[i].pauseCycles || tasks[i].qos) return ncclInvalidArgument;
++  }
+   NCCLCHECK(encodePlan(comm, ctas, rsPrefix, tasks, count, static_cast<MultimemPlanEntry*>(host)));
+   for (uint32_t i = 0; i < count; ++i) static_cast<MultimemPlanEntry*>(host)[i].task.warps = warps;
+   return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, started,
+@@ -2915,6 +2920,9 @@ ncclResult_t ncclMultimemPlanDestroy(ncclMultimemPlan_t plan) {
+ static ncclResult_t ncclMultimemStartExImpl(void* storage, uint32_t capacity, ncclComm_t comm,
+     const ncclDevComm_t* dev, int ctas, cudaStream_t stream, cudaEvent_t started,
+     uint32_t rsPrefix, uint32_t agCycles, uint32_t rsCycles, uint32_t qosMask, WarpLayout warps) {
++  if (warps.ag && ncclMultimemWarpMbarrier() &&
++      (warps.ag != 8 || warps.rs != 8 || agCycles || rsCycles || qosMask))
++    return ncclInvalidArgument;
+   if (qosMask > 3 || rsPrefix >= capacity || (rsPrefix && ctas > 6))
+     return ncclInvalidArgument;
+   if (!storage || (uintptr_t)storage % alignof(MultimemQueue) || !ncclMultimemQueueSize(capacity) ||
+diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
+index 46817b97..5afc813d 100644
+--- a/src/include/multimem_queue.h
++++ b/src/include/multimem_queue.h
+@@ -55,3 +55,4 @@ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue,
+                                 cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
+                                 MultimemLaunchPolicy policy);
+ bool ncclMultimemHasFp8();
++extern "C" __attribute__((visibility("default"))) int ncclMultimemWarpMbarrier();

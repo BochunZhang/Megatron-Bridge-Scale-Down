@@ -26,6 +26,7 @@ patches=("$script_dir/patches/$name.patch")
 rs_pause_position=
 fake_comm=false
 legacy_launch=false
+mbarrier=false
 dest=
 suffix=
 cuda_home="${CUDA_HOME:-/usr/local/cuda}"
@@ -51,6 +52,7 @@ Build current persistent NCCL 2.32.3 with aligned launches and BF16 HBM plans.
   --fake-comm             V6 benchmark only, implies after-stg. No AG input load or RS result store.
   --legacy-launch         Compatibility option. Prefer the -v4.sh installer for the original launch.
   --qwen03               Use a separate checkout with the -qwen03 suffix
+  --mbarrier             Separate -mbarrier build for Qwen 09 (8+8 warp loads, no pause or QoS)
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
@@ -77,6 +79,7 @@ while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --qwen03) suffix=-qwen03 ;;
+        --mbarrier) mbarrier=true ;;
         --fake-comm) fake_comm=true ;;
         --legacy-launch) legacy_launch=true ;;
         --rs-pause-position) rs_pause_position=${2:?Expected before-stg or after-stg}; shift ;;
@@ -199,6 +202,16 @@ if $legacy_launch; then
 elif ! $fake_comm; then
     pair_flags+=" -DNCCL_MULTIMEM_BF16_PLAN"
 fi
+if $mbarrier; then
+    [[ -z $suffix ]] || die "--mbarrier requires the default aligned v4-wait build without --qwen03"
+    patches+=("$script_dir/patches/$name-mbarrier.patch")
+    suffix=-mbarrier
+    if [[ $test_mode =~ ^(2|4)$ ]]; then
+        [[ ${NCCL_MULTIMEM_SMOKE_AG_WARPS:-} == 8 && ${NCCL_MULTIMEM_SMOKE_RS_WARPS:-} == 8 ]] ||
+            die "--mbarrier tests require --warp-specialization 8 8"
+        export NCCL_MULTIMEM_MBARRIER=1 NCCL_MULTIMEM_SMOKE_COMM_FIRST=1
+    fi
+fi
 dest=${dest:-"$script_dir/../nccl/$name$suffix"}
 for patch in "${patches[@]}"; do [[ -f "$patch" ]] || die "missing $patch"; done
 echo "=== Persistent NCCL $version rs_pause_position=$rs_pause_position legacy_launch=$legacy_launch"
@@ -264,7 +277,12 @@ if ! $legacy_launch && ! $fake_comm; then
     [[ $(grep -c 'Function .*Persistent_Multimem_Plan_BF16' <<<"$resources") -ge 3 ]] ||
         die "missing BF16 AG/RS specializations in $lib"
 fi
-for kernel in "$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan; do
+kernels=("$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan)
+if $mbarrier; then
+    grep -qw ncclMultimemWarpMbarrier <<<"$exports" || die "missing mbarrier support in $lib"
+    kernels+=("${kernel}_warp_mbarrier")
+fi
+for kernel in "${kernels[@]}"; do
     info="$(awk -v fn="$kernel" '$1 == "Function" {show = $2 == fn ":"} show && /REG:/ {print; exit}' <<<"$resources")"
     [[ -n "$info" ]] || die "missing $pair_arch kernel $kernel"
     echo "$kernel $info"

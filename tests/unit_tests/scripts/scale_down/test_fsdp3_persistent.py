@@ -332,4 +332,4 @@ def test_warp_specialization(tmp_path, monkeypatch, graph, impl):
     ):
         assert flag in output
     invalid = subprocess.run([*args, "8", "9"], cwd=ROOT, capture_output=True, text=True)
-    assert invalid.returncode == 2 and "summing to 16" in invalid.stderr
+    assert invalid.returncode == 2 and "summing to 8 or 16" in invalid.stderr
