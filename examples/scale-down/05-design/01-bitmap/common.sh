@@ -45,15 +45,22 @@ measure() {
 }
 if [[ $phase == gpu ]]; then
     verify
-    nvcc --version | cmp - toolkit.log
-    nvidia-smi -q > "inventory$suffix.txt"
-    command -v nvdisasm
-    ldd u8/latency > "linked-gpu$suffix.txt"
-    grep -F "libnccl.so.2 => $dir/libnccl.so.2 " "linked-gpu$suffix.txt"
+    toolkit_rc=0
+    if nvcc --version > "toolkit-gpu$suffix.log" && cmp -s toolkit.log "toolkit-gpu$suffix.log"; then
+        nvidia-smi -q > "inventory$suffix.txt"
+        command -v nvdisasm
+        ldd u8/latency > "linked-gpu$suffix.txt"
+        grep -F "libnccl.so.2 => $dir/libnccl.so.2 " "linked-gpu$suffix.txt"
+    else
+        toolkit_rc=1
+        echo "Node $rank nvcc differs from the bitmap build. Check CUDA_HOME=$CUDA_HOME on all hosts." >&2
+        diff -u toolkit.log "toolkit-gpu$suffix.log" >&2 || true
+    fi
     if (( nodes > 1 )); then
         source "$here/../../../../scripts/scale-down/common/launch_barrier.sh"
-        scale_down_barrier "$run/.sync/ready" "$rank" "$nodes" 0 "${BITMAP_SYNC_TIMEOUT:-1800}" "$gpus $nodes" bitmap
+        scale_down_barrier "$run/.sync/ready" "$rank" "$nodes" "$toolkit_rc" "${BITMAP_SYNC_TIMEOUT:-1800}" "$gpus $nodes" bitmap
     fi
+    (( toolkit_rc == 0 )) || exit "$toolkit_rc"
     measure 2>&1 | tee "measure$suffix.log"
     verify
     if (( rank == 0 )); then
@@ -82,6 +89,19 @@ nvcc --version > toolkit.log
         "$pause"/{latency.cu,t50.py,response.py,analyze.py}
 ) > sources.sha256
 if [[ $device == gb200 ]]; then
+    if ! cmp -s "$base/toolkit.log" toolkit.log; then
+        echo "Shared15 SDK and node 0 have different nvcc versions (CUDA_HOME=$CUDA_HOME)." >&2
+        diff -u "$base/toolkit.log" toolkit.log >&2 || true
+        if [[ ${BITMAP_AUTO_SDK:-0} != 1 || ! -s $base/toolkit.log || ! -s toolkit.log ]]; then
+            echo "Use the SDK's CUDA_HOME or pass --base pointing to an SDK built with this nvcc." >&2
+            exit 1
+        fi
+        # Clone the pinned tag from the old checkout, never reuse or replace its objects.
+        echo "Building a fresh Shared15 SDK in $run/shared15 with $(command -v nvcc)"
+        NCCL_SOURCE="$base/sdk" bash "$here/$pause/gb200.sh" build "$run/shared15" 2>&1 | tee sdk-build.log
+        base="$run/shared15"
+    fi
+    echo "Using Shared15 SDK at $base" | tee sdk-base.txt
     build="$base/sdk/build-bitmap-probe"
     arch=sm_100
     dev_flags=(-gencode=arch=compute_100a,code=sm_100a -DNCCL_PERSISTENT_FP8)
@@ -149,5 +169,5 @@ cuobjdump --dump-sass placeholder.o > placeholder.sass
 grep -F 'Function : pausePlaceholder' placeholder.sass
 grep -F 'independentFlag' latency.sass
 cat keep/*.ptx > latency.ptx
-sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt topology.txt > build.sha256
+sha256sum u8/{latency,libnccl.so.2} pause.so placeholder.o *.sass latency.ptx nvbit.txt topology.txt toolkit.log > build.sha256
 verify

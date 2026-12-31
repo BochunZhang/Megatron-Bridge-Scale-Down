@@ -12,16 +12,17 @@ usage() {
     echo "Run once per host. For multiple hosts, set NODE_RANK (or RANK) to the zero-based host index."
     echo "Pass the same unused shared directory after BRIDGE_SHA or set NEW_RUN on every host."
     echo "Multi-host runs without a directory use a shared RUN_TIME or synchronize via MASTER_ADDR and MASTER_PORT."
+    echo "If the default SDK uses another nvcc, node 0 rebuilds it in NEW_RUN/shared15. --base requires an exact match."
 }
 fail() { echo "$*" >&2; exit 2; }
 gpus=4 nodes=${NNODES:-1} rank=${NODE_RANK:-${RANK:-0}} dry=false
-base=results/gb200-pause-01
+base=results/gb200-pause-01 auto_sdk=1
 args=()
 while (( $# )); do
     case "$1" in
         --gpu) gpus=${2:?}; shift ;;
         --nnode) nodes=${2:?}; shift ;;
-        --base) base=${2:?}; shift ;;
+        --base) base=${2:?}; auto_sdk=0; shift ;;
         --dry-run) dry=true ;;
         -h|--help) usage; exit 0 ;;
         -*) fail "Unknown option $1" ;;
@@ -86,7 +87,7 @@ if (( rank == 0 )); then
     mkdir -p "$(dirname "$run")"
     [[ ! -e $run ]] || fail "Choose a new run directory"
     rc=0
-    bash "$here/common.sh" gb200 build "$base" "$run" || rc=$?
+    BITMAP_AUTO_SDK=$auto_sdk bash "$here/common.sh" gb200 build "$base" "$run" || rc=$?
 else
     rc=0
 fi

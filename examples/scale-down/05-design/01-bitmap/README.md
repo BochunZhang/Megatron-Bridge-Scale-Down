@@ -31,6 +31,14 @@ bash examples/scale-down/05-design/01-bitmap/gb200.sh --gpu 8 --nnode 2
 bash examples/scale-down/04-motivation/06-ag-rs-pause/gb200.sh build results/gb200-pause-01
 ```
 
+### CUDA 工具链与 SDK 复用
+
+所有节点应使用同一版 NVCC，含补丁版本。脚本优先使用 `$CUDA_HOME/bin`，默认 `CUDA_HOME=/usr/local/cuda`。节点 0 会逐字节比较 SDK 与本次 `nvcc --version` 的输出。出现差异时会打印两份日志的 diff。
+
+- 使用默认目录时，节点 0 从旧 SDK 的 Git 仓库检出固定版本的 NCCL，在本次运行目录的 `shared15/` 里重新构建并校验 SDK。其他节点等待构建结束。原 SDK 保持不变。重建日志为 `sdk-build.log`，实际使用的目录见 `sdk-base.txt`。
+- 指定 `--base` 时只使用指定的 SDK。工具链不匹配会停止。要复用上次重建的 SDK，可在所有节点的命令后追加 `--base <上次运行目录>/shared15`。
+- 测量前，各节点再次与本次构建的 `toolkit.log` 比较。若仍有差异，检查对应节点的 `toolkit-gpu*.log` 和 `CUDA_HOME`。保留原日志，修正环境后用新目录重试。
+
 ### 没有调度器时手动启动
 
 在两台主机上分别执行以下准备命令。`NEW_RUN` 必须是同一个尚未创建的共享路径，重试时两台一起换名字。不要在每台机器上分别用 `date` 生成目录名。

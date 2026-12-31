@@ -3,6 +3,7 @@
 """Host validation for standalone and dynamic GPU pause markers."""
 
 import csv
+import hashlib
 import importlib.util
 import os
 import subprocess
@@ -253,6 +254,75 @@ def test_synchronized_run_refuses_existing_directory(tmp_path: Path) -> None:
     assert f"Bridge SHA={sha}" in result.stdout
     assert "Choose a new run directory" in result.stderr
     assert not list(run.iterdir())
+
+
+@pytest.mark.parametrize(
+    "old_version,pinned,rebuild,expected_rc",
+    [
+        ("13.0.88", False, "unused", 42),
+        ("13.0.48", False, "13.0.88", 42),
+        ("13.0.48", True, "unused", 1),
+        ("13.0.48", False, "13.0.48", 1),
+        ("13.0.48", False, "failed", 17),
+    ],
+)
+def test_gb200_sdk_toolkit(tmp_path: Path, old_version: str, pinned: bool, rebuild: str, expected_rc: int) -> None:
+    base = tmp_path / "results/gb200-pause-01"
+    build = base / "sdk/build-bitmap-probe"
+    for item in ("lib/libnccl_static.a", "lib/libnccl.so.2", "include/nccl.h"):
+        (build / item).parent.mkdir(parents=True, exist_ok=True)
+        (build / item).touch()
+    (base / "toolkit.log").write_text(f"{old_version}\n")
+    pin = b"12df1a11afad322be5a204a2db890161cbf8131d\n"
+    (base / "nccl.txt").write_bytes(pin)
+    (base / "build.sha256").write_text(f"{hashlib.sha256(pin).hexdigest()}  nccl.txt\n")
+
+    # Stop at the NVBit build with a sentinel status after the real SDK checks.
+    tools = tmp_path / "cuda/bin"
+    tools.mkdir(parents=True)
+    (tools / "nvcc").write_text("#!/bin/bash\necho 13.0.88\n")
+    (tools / "bash").write_text(
+        """#!/bin/bash
+set -eu
+case "$1" in
+    */06-ag-rs-pause/gb200.sh)
+        [[ $2 == build && $3 == "$PWD/shared15" && $NCCL_SOURCE == "$OLD_SDK/sdk" ]]
+        [[ $REBUILD != failed ]] || exit 17
+        cp -R "$OLD_SDK" "$3"
+        echo "$REBUILD" > "$3/toolkit.log"
+        ;;
+    */nvbit.sh) exit 42 ;;
+    *) exit 99 ;;
+esac
+"""
+    )
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    run = tmp_path / "run"
+    args = ["--base", str(base)] if pinned else []
+    result = subprocess.run(
+        ["bash", SUITE / "gb200.sh", "--gpu", "4", *args],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "CUDA_HOME": str(tools.parent),
+            "NEW_RUN": str(run),
+            "OLD_SDK": str(base),
+            "REBUILD": rebuild,
+        },
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    assert (base / "toolkit.log").read_text() == f"{old_version}\n"
+    assert (run / "sdk-build.log").exists() == (rebuild != "unused")
+    if expected_rc == 42:
+        selected = base if rebuild == "unused" else run / "shared15"
+        assert str(selected / "sdk/build-bitmap-probe") in (run / "sdk.sha256").read_text()
+    else:
+        assert not (run / "sdk.sha256").exists()
+        assert "-13.0.48" in result.stderr and "+13.0.88" in result.stderr
 
 
 @pytest.mark.parametrize("gpus,nodes,rank", [(1, 1, 0), (8, 3, 0), (8, 2, 2), (32, 1, 0), (128, 32, 0)])
