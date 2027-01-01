@@ -1,0 +1,81 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU checks for pause decisions, striped restart and GPU launch entry points."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[4] / "examples/scale-down"
+DESIGN = ROOT / "05-design"
+SCENARIOS = ROOT / "05-desgin-scenario"
+pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("case", ["latency", "01-local-pause", "02-global-pause", "03-sm-checkpoint"])
+def test_launch(case, tmp_path):
+    path = DESIGN / "02-sm-checkpoint" if case == "latency" else SCENARIOS / case
+    env = dict(os.environ, DRY_RUN="1", GPUS="4", REPEATS="3", DELAY_NS="5000", ARCH="sm_100")
+    command = ["bash", str(path / "run.sh")]
+    result = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True, check=True)
+    assert f"case={case} gpus=4 repeats=3 delay_ns=5000" in result.stdout
+    assert subprocess.run(command, env={**env, "GPUS": "1"}, cwd=tmp_path, check=False).returncode == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_counter_and_resume(tmp_path):
+    code = r"""
+#include "state.h"
+#include <cassert>
+#include <vector>
+using namespace persistent_pause;
+int main() {
+  unsigned local = 0, global = 0;
+  assert(decide(local, global, 0) == Run);
+  local += 2;
+  --local;
+  assert(decide(local, global, 0) == Pause);
+  ++global;
+  local |= Yield;
+  assert(decide(local, global, 3) == Exit);
+  local &= LocalMask;
+  assert(local == 1 && decide(local, global, 0) == Pause);
+  --local;
+  assert(decide(local, global, 0) == Pause);
+  --global;
+  assert(decide(local, global, 1ull << 63) == Pause);
+  assert(decide(local, global, 0) == Run);
+
+  using L = Stripe<224, 8>;
+  for (unsigned blocks : {1, 2, 4, 6}) {
+    for (unsigned packs : {1, 1791, 1792, 1793, 3584, 50001}) {
+      std::vector<int> visits(packs);
+      for (unsigned b = 0; b < blocks; ++b) {
+        auto total = L::rounds(packs, b, blocks);
+        auto checkpoint = total / 2;
+        uint64_t next = 0;
+        for (auto stop : {checkpoint, total}) {
+          for (; next < stop; ++next) {
+            auto base = L::offset(next, b, blocks);
+            assert(base < packs);
+            for (unsigned lane = 0; lane < 224; ++lane)
+              for (unsigned k = 0; k < 8; ++k) {
+                auto index = base + lane + k * 224;
+                if (index < packs) ++visits[index];
+              }
+          }
+        }
+      }
+      for (auto v : visits) assert(v == 1);
+    }
+  }
+}
+"""
+    binary = tmp_path / "state"
+    command = ["c++", "-std=c++17", "-I", str(DESIGN / "persistent-kernel-with-pause"), "-x", "c++", "-"]
+    subprocess.run([*command, "-o", str(binary)], input=code, text=True, check=True)
+    subprocess.run([str(binary)], check=True)
