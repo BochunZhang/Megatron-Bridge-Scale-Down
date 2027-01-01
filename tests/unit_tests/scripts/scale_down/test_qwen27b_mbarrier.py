@@ -85,10 +85,15 @@ def test_mbarrier_workers(tmp_path: Path, device: str, gpu: int, suite: str, dep
     output = run.stdout + run.stderr
     assert run.returncode == 0, output
     workers = [shlex.split(line) for line in output.splitlines() if line.startswith("command:")]
-    assert len(workers) == len(_CASES)
+    widths = [ctas] if ctas == 2 else [ctas, 2]
+    assert len(workers) == len(_CASES) * len(widths)
+    assert output.count("gpu_clocks=system") == len(workers)
     if suite == _END:
         assert f"{_END}-sync/" in output
-    for case, worker in zip(_CASES, workers, strict=True):
+    for index, worker in enumerate(workers):
+        case = _CASES[index % len(_CASES)]
+        ctas = widths[index // len(_CASES)]
+        assert any(f"/dp{gpu}-cta{ctas}-09-" in arg for arg in worker)
         assert any(f"/{case}-ag0-rs0/" in arg for arg in worker)
         assert {
             f"model.num_layers={depth}",
@@ -193,3 +198,36 @@ def test_mbarrier_summary(tmp_path: Path) -> None:
     assert subprocess.run(cmd, capture_output=True).returncode != 0
     (node / "train.log").write_text("CUDA graph capture done for training!!!\n")
     assert subprocess.run(cmd[:-2], capture_output=True).returncode != 0
+
+
+@pytest.mark.parametrize("cta", [1, 2])
+def test_explicit_cta_and_lock(tmp_path: Path, cta: int) -> None:
+    run = _launch(tmp_path, device="gb200", gpu=32, args=("--lock", "--dry-run", "--cta", str(cta)))
+    output = run.stdout + run.stderr
+    assert run.returncode == 0, output
+    assert output.count("gpu_clocks=1800,1800") == len(_CASES)
+    assert output.count(f"MCORE_FSDP_PERSISTENT_CTAS={cta} ") == len(_CASES)
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_lock_visible_gpus_and_reset(tmp_path: Path, status: int) -> None:
+    _tool(tmp_path / "uv", "cat >/dev/null; echo GPU-aaa,GPU-bbb")
+    _tool(tmp_path / "nvidia-smi", f'echo "$*"; if [[ $* == *--lock-* ]]; then exit {status}; fi')
+    run = subprocess.run(
+        [
+            "bash",
+            "-ec",
+            'source "$1"; lock_fsdp3_clocks 2; echo training',
+            "bash",
+            str(_BASE / "script/profile_fsdp3.sh"),
+        ],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == status
+    assert run.stdout.splitlines() == [
+        "-i GPU-aaa,GPU-bbb --lock-gpu-clocks=1800,1800",
+        *(["training"] if status == 0 else []),
+        "-i GPU-aaa,GPU-bbb --reset-gpu-clocks",
+    ]

@@ -1179,7 +1179,7 @@ if (( ${#WORKER_ENV[@]} > 0 )); then
 fi
 COMMAND+=(uv run --no-sync python "${TRAIN_ARGS[@]}")
 if [[ "${KEEP_GPU_CLOCKS}" == true ]]; then
-    GPU_CLOCK_MODE=system
+    GPU_CLOCK_MODE=${FSDP3_SUITE_CLOCKS:-system}
 else
     GPU_CLOCK_MODE=$(gpu_clock_mode "${UNLOCK_GPU_CLOCKS}")
 fi

@@ -35,6 +35,25 @@ collect_fsdp3_results() {
     echo "Download: $dest"
 }
 
+# Resolve CUDA ordinals to physical UUIDs before invoking nvidia-smi.
+lock_fsdp3_clocks() {
+    local ids
+    ids=$(uv run --no-sync python - "$1" <<'PYTHON'
+import sys
+import torch
+
+ids = [str(torch.cuda.get_device_properties(i).uuid).removeprefix("GPU-") for i in range(torch.cuda.device_count())]
+if len(ids) != int(sys.argv[1]) or len(set(ids)) != len(ids):
+    sys.exit("Expected one distinct visible GPU per local worker")
+sys.stdout.write(",".join("GPU-" + uuid for uuid in ids))
+PYTHON
+    ) || return 1
+    [[ -n $ids ]] || return 1
+    fsdp3_locked_ids=$ids
+    trap 'nvidia-smi -i "$fsdp3_locked_ids" --reset-gpu-clocks || exit 1' EXIT
+    nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800 || return 1
+}
+
 profile_fsdp3() {
     local device=$1 dp=$2 ctas=$3 pair root inventory gpu visible mode cycles failed=0
     shift 3
@@ -112,11 +131,19 @@ profile_fsdp3() {
         set -- --nsys all "$@"
     fi
     local cuda_graph=on
+    local clock_status=0
+    local -x FSDP3_SUITE_CLOCKS=system
+    if [[ ${lock_gpu_1800:-false} == true ]]; then
+        FSDP3_SUITE_CLOCKS=1800,1800
+        if [[ $dry == false && -z ${fsdp3_locked_ids:-} ]]; then
+            lock_fsdp3_clocks "$per_node" || clock_status=$?
+        fi
+    fi
     local sync="" timeout=${FSDP3_SYNC_TIMEOUT_SECONDS:-1800} status index=0 plan
     if (( nodes > 1 )) && [[ $dry == false ]]; then
         source "$root/scripts/scale-down/common/launch_barrier.sh" || return 1
         [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "Invalid FSDP3_SYNC_TIMEOUT_SECONDS" >&2; return 2; }
-        plan="$nodes $device $scope $cuda_graph $launch_comm_first $strong_sync ${schedule[*]}"
+        plan="$nodes $device $scope $cuda_graph $launch_comm_first $strong_sync $FSDP3_SUITE_CLOCKS ${schedule[*]}"
         sync="$out/.sync"
     fi
     local -a artifacts=()
@@ -181,7 +208,7 @@ profile_fsdp3() {
             --override ddp.gradient_reduce_div_fusion=false --override dataset.create_attention_mask=false \
             --keep-gpu-clocks --profile nsys --train-iters 10 --profile-start 7 --profile-end 8 \
             --nsys-name "$report" --results-root "$out/$label" --stable-result-dir "$@")
-        status=0
+        status=$clock_status
         result=$("${command[@]}" --print-result-dir) || status=$?
         if [[ -n $sync ]]; then
             # Node 0 has returned from the timestamp TCPStore before it can

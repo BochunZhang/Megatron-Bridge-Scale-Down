@@ -1,6 +1,8 @@
 # 09 · Qwen3.5 27B 的 AG / RS mbarrier 对照
 
-原 01 和 06 的入口及默认库保留。09 同时提供 03 的 8 层实验和 05 的端到端实验。默认共 8 组。每档 W 依次运行关闭和开启 mbarrier 两组，固定每个 CTA 的 warp 划分和计算侧 SM 预留。C 默认取同平台、同 DP 的 01 首档，可用 `--cta 1|2|4|6` 指定。
+原 01 和 06 的入口及默认库保留。09 同时提供 03 的 8 层实验和 05 的端到端实验。每档 CTA 运行 8 组。每档 W 依次运行关闭和开启 mbarrier 两组，固定每个 CTA 的 warp 划分和计算侧 SM 预留。C 默认先取同平台、同 DP 的 01 首档，再运行 C=2，自动去重。GB200 DP32/64 默认共 16 组。指定 `--cta 1|2|4|6` 时仅运行指定档。
+
+默认沿用系统时钟策略。加 `--lock` 时，每个节点对训练可见的 GPU 设置 1800 MHz 核心频率，所有档位共享，HBM 不变。需要调频权限，设置失败时停止。退出时重置为自动调频，不会恢复此前的自定义锁频。记录的 `gpu_clocks=1800,1800` 为请求值，功耗或温度限制仍可能影响实际频率。
 
 | 顺序 | 反向混合批次 | 物理 CTA 数 | 前向 / 反向 RMSNorm margin |
 |---|---|---:|---:|
@@ -42,7 +44,7 @@ done
 
 ```bash
 suite=examples/scale-down/03-motivation/02-fsdp3-influence-on-training
-bash "$suite/05-qwen-27b-end-to-end/run_gb200_09_fsdp_ag_rs_overlap_mbarrier.sh" --gpu 8 --nnode 2 --cta 2
+bash "$suite/05-qwen-27b-end-to-end/run_gb200_09_fsdp_ag_rs_overlap_mbarrier.sh" --gpu 32 --nnode 8 --lock
 bash "$suite/05-qwen-27b-end-to-end/run_h800_09_fsdp_ag_rs_overlap_mbarrier.sh" --gpu 4 --cta 2
 ```
 
