@@ -24,3 +24,5 @@
 5. 计数器为电平信号。需保证暂停生效时保持到收到 ACK。只向仍在运行的任务发请求，尾部已经完成的 CTA 不再响应。外部引擎负责所有 rank 完成后的同步和窗口回收。
 
 [测试和实机验收](../02-sm-checkpoint/README.md)
+
+默认启用批量读取、双槽控制和并行轮询。原版对照需同时使用 `persistentKernelWithPause<false, false>` 和 `MultimemTransfer<threads, 8, false>`。各配置见[版本对照](../02-sm-checkpoint/README.md#优化版本对照)。

@@ -16,7 +16,7 @@ gpus=${GPUS:-2}
 repeats=${REPEATS:-30}
 delay=${DELAY_NS:-20000}
 arch=${ARCH:-sm_100}
-variant=${VARIANT:-fast8}
+variant=${VARIANT:-parallel8}
 parallel=0
 case "$variant" in
     base8) fast=0; unroll=8 ;;

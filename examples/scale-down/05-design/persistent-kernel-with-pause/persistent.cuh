@@ -90,7 +90,7 @@ __device__ inline Action poll(Control c, bool& published, bool parked) {
 // Task is immutable across launches. A round belongs to exactly one CTA.
 // Warp zero polls concurrently with the other warps' current transfer.
 // Hooks are called by the controller only and may be empty in production.
-template<bool Fast = true, bool Parallel = false, class Task, class Hooks>
+template<bool Fast = true, bool Parallel = true, class Task, class Hooks>
 __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
   __shared__ Action slots[Fast ? 2 : 1];
   unsigned phase = 0;
