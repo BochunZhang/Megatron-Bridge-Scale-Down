@@ -2,7 +2,7 @@
 
 [09 · AG/RS mbarrier 对照](mbarrier.md) 使用独立 NCCL 构建，固定 strong sync 和零 pause，比较串行、分 CTA 并发、同 CTA 8+8 warp 独立推进和读后同步。
 
-沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 e41927b00 或兼容版本。设置 MEGATRON_LM_DIR 指向该 checkout。00 组的层间 AG/RS 由 persistent NCCL 负责，已有支持图启动等待的 v4-wait 库可以直接复用。占位操作由 MCore 的独立 PyTorch CUDA Extension 执行。首次开启占位时，在捕获前通过 `torch.utils.cpp_extension.load` 编译，需要 CUDA Toolkit、Ninja、C++ 编译器和可写的扩展缓存。无占位的 case 不加载扩展。
+沿用 02 的 8 层、全注意力、BF16、序列 4096、MBS 1、GBS 4×DP 和第 7–8 步 Nsys 窗口。需要 Megatron-LM core_v0.19.0_scale_down 的 e41927b00 或兼容版本。默认使用训练环境安装的 Megatron-LM，可显式设置 `MEGATRON_LM_DIR` 指定源码目录。00 组的层间 AG/RS 由 persistent NCCL 负责，已有支持图启动等待的 v4-wait 库可以直接复用。占位操作由 MCore 的独立 PyTorch CUDA Extension 执行。首次开启占位时，在捕获前通过 `torch.utils.cpp_extension.load` 编译，需要 CUDA Toolkit、Ninja、C++ 编译器和可写的扩展缓存。无占位的 case 不加载扩展。
 
 每个占位 CTA 使用 512 个线程和 128 KiB 动态共享内存。计算流先清零计数和退出标志，独立流发射占位 kernel。所有 CTA 到达后计算流才能继续。前向和反向各自在层计算结束时写退出标志并等待占位 kernel 退出。每个 SM 最多驻留一个占位 CTA，其他资源需求较小的 kernel 仍可能与它共享 SM。验证时在 Nsys 中检查 `fsdpPlaceholder` 的时序和驻留，确认没有跨层残留。
 
@@ -70,7 +70,7 @@ TE 的 `NVTE_EXT_MARGIN_SM` 对整个训练进程生效，每个 case 取上表�
 
 两组都启用参数、梯度、优化器分片，BF16 梯度通信，persistent multimem，反向 AG/RS 分 CTA 并发，full_iteration、comm-first、逐层 strong sync。沿用 8 层配置。前向只有 AG，反向混合批次 AG 和 RS 各用 B 个 CTA。RMSNorm 的前向和反向 margin 分别为 F 和 2B。CTA 数是启动配置，实际驻留以时间线为准。
 
-使用包含本次前向配置改动的 MCore `core_v0.19.0_scale_down`，显式设置 `MEGATRON_LM_DIR`。原版 e41927b00 不够。启动前检查 `fsdp3_communication.py` 中的 `MCORE_FSDP_FWD_CTAS` 和 `MCORE_FSDP_FWD_AG_PAUSE_CYCLES`。前者控制纯前向 AG 宽度，后者允许它单独限速。原有 overlap 路径只对混合批次的 AG 应用 pause。反向仍使用 `NCCL_SYM_CTAS` 和 NCCL 两个方向的 pause。末层计算期间的上一层独立 RS 沿用 B 和 RS pause，入口 AG 和末尾梯度 RS 使用上文的标准调用。6+6 仍需支持 split 6 的 NCCL。
+使用包含本次前向配置改动的 MCore `core_v0.19.0_scale_down`，预检和训练使用同一 Python 环境。原版 e41927b00 不够。启动前检查 `fsdp3_communication.py` 中的 `MCORE_FSDP_FWD_CTAS` 和 `MCORE_FSDP_FWD_AG_PAUSE_CYCLES`。前者控制纯前向 AG 宽度，后者允许它单独限速。原有 overlap 路径只对混合批次的 AG 应用 pause。反向仍使用 `NCCL_SYM_CTAS` 和 NCCL 两个方向的 pause。末层计算期间的上一层独立 RS 沿用 B 和 RS pause，入口 AG 和末尾梯度 RS 使用上文的标准调用。6+6 仍需支持 split 6 的 NCCL。
 
 | DP | 07 零 pause 顺序 F / (AG+RS) | 08 默认 F / (AG+RS) | RMSNorm F/B（08） | 08 前向 AG、反向 AG、反向 RS（SM cycles） |
 |---:|---|---|---|---|

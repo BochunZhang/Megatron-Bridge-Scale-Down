@@ -283,11 +283,27 @@ configure_qwen_case() {
 # v4-wait builds share a version string but differ in split CTA support.
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
 if [[ $dry_run == false && $experiment =~ ^0[789]$ ]]; then
-    comm="${MEGATRON_LM_DIR:-$root/../megatron-lm}/megatron/core/distributed/fsdp/src/megatron_fsdp/fsdp3_communication.py"
+    # Match the worker's import path, including editable installs and explicit overrides.
+    comm=$(
+        if [[ -n "${MEGATRON_LM_DIR:-}" ]]; then
+            export PYTHONPATH="${MEGATRON_LM_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+        fi
+        uv run --no-sync python - <<'PYTHON'
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+
+if find_spec("megatron") is None or (core := find_spec("megatron.core")) is None or not core.origin:
+    sys.exit(f"Cannot locate megatron.core in {sys.executable}")
+sys.stdout.write(str(Path(core.origin).parent / "distributed/fsdp/src/megatron_fsdp/fsdp3_communication.py"))
+PYTHON
+    ) || fail "Cannot resolve Megatron-LM in the training environment"
+    [[ -r "$comm" ]] || fail "Cannot read MCore FSDP3 source: $comm"
+    echo "MCore FSDP3: $comm"
     keys=(MCORE_FSDP_FWD_CTAS MCORE_FSDP_FWD_AG_PAUSE_CYCLES)
     if [[ $experiment == 09 ]]; then keys=(MCORE_FSDP_PERSISTENT_CTAS launch_standard); fi
     for key in "${keys[@]}"; do
-        grep -q "$key" "$comm" || fail "Set MEGATRON_LM_DIR to MCore supporting $key"
+        grep -q "$key" "$comm" || fail "MCore source $comm lacks $key"
     done
 fi
 build=build

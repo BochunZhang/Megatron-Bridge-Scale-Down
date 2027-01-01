@@ -15,7 +15,7 @@
 
 ## 构建与正确性
 
-设置 `MEGATRON_LM_DIR` 指向 `core_v0.19.0_scale_down` 的 `fa657bea642803ce973884cb17dd44b302717e3c` 或兼容版本。每个微批的前向入口 AG、反向入口 AG 和反向末尾排空 RS 使用标准 NCCL，参见[入口和尾部规则](README.md#入口-ag-和反向末尾-rs)。只有同时包含 RS 和 AG 的批次进入 warp kernel。单方向批次仍用原有 16 warp 路径。
+默认从 `uv run --no-sync python` 的导入路径定位已安装的 Megatron-LM，包括可编辑安装。仅需覆盖安装版本时才设置 `MEGATRON_LM_DIR`。请使用 `core_v0.19.0_scale_down` 的 `fa657bea642803ce973884cb17dd44b302717e3c` 或兼容版本。每个微批的前向入口 AG、反向入口 AG 和反向末尾排空 RS 使用标准 NCCL，参见[入口和尾部规则](README.md#入口-ag-和反向末尾-rs)。只有同时包含 RS 和 AG 的批次进入 warp kernel。单方向批次仍用原有 16 warp 路径。
 
 在 Bridge 根目录构建。GB200 选 sm_100，H800 选 sm_90。默认在独立的 `nccl/nccl-2.32.3-persistent-multimem-ag-rs-mbarrier` 下应用当前 persistent 补丁及增量补丁，NCCL 基线为 `12df1a11afad322be5a204a2db890161cbf8131d`。如显式设置了 `FSDP3_PERSISTENT_NCCL_LIB`，须指向该构建的 libnccl.so.2。旧库缺少必要符号会在训练前报错。
 

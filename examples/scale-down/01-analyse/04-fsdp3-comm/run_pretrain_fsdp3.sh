@@ -1003,9 +1003,6 @@ if [[ "$PERSISTENT_RS_AG" == true || "$LAUNCH_COMM_FIRST" == true ]]; then
         echo "Native FSDP3 communication requires --fsdp 2 or 3 and GPU-resident buffers" >&2
         exit 2
     fi
-    if [[ -z "${MEGATRON_LM_DIR:-}" && -d "$REPO_ROOT/../megatron-lm/megatron/core" ]]; then
-        MEGATRON_LM_DIR="$REPO_ROOT/../megatron-lm"
-    fi
 fi
 if [[ "$PERSISTENT_RS_AG" == true ]]; then
     if [[ "$SYMMETRIC_KERNEL_FLAG" != --multimem || "$OVERLAP" == true || "$SEPARATE_RS" == true ]]; then
