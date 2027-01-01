@@ -6,7 +6,8 @@
 
 namespace experiment {
 using namespace persistent_pause;
-constexpr int Blocks = 2, Threads = 256, Unroll = 8;
+constexpr int Blocks = 2, Threads = 256, Unroll = PAUSE_UNROLL;
+constexpr bool Fast = PAUSE_FAST;
 constexpr size_t Shard = 128ull << 20, Packs = Shard / sizeof(uint4);
 constexpr int Side = 2048, Count = Side * Side;
 enum Mode { Latency, Local, Global, Gemm };
@@ -15,7 +16,7 @@ struct alignas(128) Signals {
   Tick mask, ready, ack;
 };
 struct Trace {
-  Tick seen, stopped, resumed, done;
+  Tick started, seen, stopped, resumed, done;
   uint64_t checkpoint, restart, total;
   unsigned launches;
 };
@@ -45,6 +46,7 @@ struct Hooks {
       check(!next);
       publish(&mc->ready, bit(), true);
       waitBits(&signals->ready, all());
+      trace().started = timer();
     } else {
       resumed(next);
     }
@@ -70,7 +72,7 @@ struct Hooks {
   }
 };
 
-using Transfer = MultimemTransfer<Threads, Unroll>;
+using Transfer = MultimemTransfer<Threads, Unroll, Fast>;
 
 __global__ void spinAndSignal(Hooks h, Requests* r, unsigned delayNs) {
   waitBits(&h.signals->ready, h.all());

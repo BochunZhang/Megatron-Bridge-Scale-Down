@@ -78,9 +78,10 @@ __device__ inline Action poll(Control c, bool& published) {
 // Task is immutable across launches. A round belongs to exactly one CTA.
 // Warp zero polls concurrently with the other warps' current transfer.
 // Hooks are called by the controller only and may be empty in production.
-template<class Task, class Hooks>
+template<bool Fast = true, class Task, class Hooks>
 __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
-  __shared__ Action decision;
+  __shared__ Action slots[Fast ? 2 : 1];
+  unsigned phase = 0;
   auto& saved = c.cursors[blockIdx.x];
   uint64_t next = saved.next;
   bool published = false;
@@ -91,6 +92,7 @@ __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
   bool parked = false;
   bool issue = false;
   for (;;) {
+    Action& decision = slots[phase];
     if (!threadIdx.x) {
       decision = poll(c, published);
       if (decision == Exit || (decision == Pause && !parked)) hooks.seen(decision);
@@ -123,8 +125,9 @@ __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
       }
     }
     issue = action == Run;
-    // All threads must consume decision before warp zero overwrites it.
-    __syncthreads();
+    // The intervening round's barrier protects reuse even while parked.
+    if constexpr (Fast) phase ^= 1;
+    else __syncthreads();
   }
 }
 }  // namespace persistent_pause

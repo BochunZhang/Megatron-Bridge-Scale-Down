@@ -34,7 +34,7 @@ struct Rank {
   Transfer task(bool rs) const { return {Packs, local, reinterpret_cast<uint4*>(mc), hooks.rank, rs}; }
   void launch(bool rs) {
     Control c{requests, &hooks.signals->mask, &hooks.mc->mask, unsigned(hooks.rank), cursors};
-    persistentKernelWithPause<<<Blocks, Threads, 0, bg>>>(c, task(rs), hooks);
+    persistentKernelWithPause<Fast><<<Blocks, Threads, 0, bg>>>(c, task(rs), hooks);
   }
   void gemm(cudaStream_t stream) {
     BLAS(cublasSetStream(blas, stream));
@@ -197,6 +197,7 @@ void run(std::vector<Rank>& team, bool rs, int sample, FILE* traceFile) {
   }
   sync(team);
   Log main{};
+  Tick longest = 0;
   Tick first = ~0ull, last = 0;
   for (auto& r : team) {
     int i = r.hooks.rank;
@@ -212,8 +213,12 @@ void run(std::vector<Rank>& team, bool rs, int sample, FILE* traceFile) {
     REQUIRE(!req.local && !req.global && !signals.mask && !log.errors);
     r.result = log;
     if (!i) main = log;
+    Tick start = ~0ull, finish = 0;
     for (int b = 0; b < Blocks; ++b) {
       auto t = log.cta[b];
+      REQUIRE(t.started && t.done > t.started);
+      start = std::min(start, t.started);
+      finish = std::max(finish, t.done);
       REQUIRE(t.done && t.total == r.task(rs).rounds(b, Blocks) && saved[b].next == t.total && !saved[b].published);
       REQUIRE(t.launches == 1u + (!i && yields(mode)));
       if (i && mode != Global) {
@@ -228,6 +233,7 @@ void run(std::vector<Rank>& team, bool rs, int sample, FILE* traceFile) {
         last = std::max(last, t.stopped);
       }
     }
+    longest = std::max(longest, finish - start);
   }
   if (yields(mode)) REQUIRE(last <= main.retired && main.retired <= main.begin);
   if (sample >= 0) {
@@ -240,10 +246,10 @@ void run(std::vector<Rank>& team, bool rs, int sample, FILE* traceFile) {
       }
     }
     REQUIRE(!std::fflush(traceFile));
-    std::printf("%s,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", rs ? "rs" : "ag", sample, first - main.sent,
+    std::printf("%s,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", rs ? "rs" : "ag", sample, first - main.sent,
                 last - first, yields(mode) ? main.retired - first : 0, main.end - main.begin,
                 (Tick)main.cta[0].checkpoint, (Tick)main.cta[1].checkpoint,
-                (yields(mode) ? main.retired : main.begin) - main.sent);
+                (yields(mode) ? main.retired : main.begin) - main.sent, longest);
     std::fflush(stdout);
   }
 }
@@ -260,7 +266,7 @@ int main(int argc, char** argv) {
   REQUIRE(traceFile);
   std::fputs("op,sample,rank,cta,seen_ns,stopped_ns,resumed_ns,done_ns,next,restart,total,launches\n", traceFile);
   setup(team, mode);
-  std::puts("op,sample,signal_to_seen_ns,seen_to_saved_ns,seen_to_successor_ns,foreground_window_ns,cta0_next,cta1_next,signal_to_complete_ns");
+  std::puts("op,sample,signal_to_seen_ns,seen_to_saved_ns,seen_to_successor_ns,foreground_window_ns,cta0_next,cta1_next,signal_to_complete_ns,max_rank_span_ns");
   for (bool rs : {false, true}) {
     for (auto& r : team) {
       CUDA(cudaSetDevice(r.hooks.rank));

@@ -16,10 +16,16 @@ gpus=${GPUS:-2}
 repeats=${REPEATS:-30}
 delay=${DELAY_NS:-20000}
 arch=${ARCH:-sm_100}
+variant=${VARIANT:-fast8}
+case "$variant" in
+    base8) fast=0; unroll=8 ;;
+    fast[1248]) fast=1; unroll=${variant#fast} ;;
+    *) echo "Invalid VARIANT" >&2; exit 2 ;;
+esac
 [[ $# -le 1 && $gpus =~ ^[2-8]$ && $repeats =~ ^[1-9][0-9]{0,5}$ && $delay =~ ^[1-9][0-9]{0,8}$ && $arch =~ ^sm_(90|100)a?$ ]] ||
     { echo "Invalid GPUS/REPEATS/DELAY_NS/ARCH or extra arguments" >&2; exit 2; }
 sdk=${NCCL_HOME:-"$root/results/gb200-pause-01/sdk/build-bitmap-probe"}
-echo "persistent-kernel-with-pause case=$case_name gpus=$gpus repeats=$repeats delay_ns=$delay arch=$arch sdk=$sdk"
+echo "persistent-kernel-with-pause variant=$variant case=$case_name gpus=$gpus repeats=$repeats delay_ns=$delay arch=$arch sdk=$sdk"
 if [[ ${DRY_RUN:-0} == 1 ]]; then exit 0; fi
 sdk=$(cd "$sdk" && pwd -P)
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
@@ -33,15 +39,15 @@ mkdir "$out"
 echo "Results $out"
 trap 'echo $? > "$out/exit.rc"' EXIT
 {
-    echo "$case_name $gpus $repeats $delay $arch"
+    echo "$case_name $gpus $repeats $delay $arch $variant"
     nvcc --version
     nvidia-smi -L
     sha256sum "$here"/{benchmark.cu,experiment.cuh,run.sh} "$here"/../persistent-kernel-with-pause/*.{h,cuh} "$sdk/lib/libnccl.so.2"
 } > "$out/inputs.txt"
-nvcc -std=c++17 -O3 -arch="$arch" -I"$sdk/include" "$here/benchmark.cu" -L"$sdk/lib" -lnccl -lcublas -o "$out/bench" 2>&1 | tee "$out/build.log"
+nvcc -DPAUSE_FAST="$fast" -DPAUSE_UNROLL="$unroll" -std=c++17 -O3 -arch="$arch" -I"$sdk/include" "$here/benchmark.cu" -L"$sdk/lib" -lnccl -lcublas -o "$out/bench" 2>&1 | tee "$out/build.log"
 ldd "$out/bench" > "$out/linked.txt"
 grep -F "libnccl.so.2 => $sdk/lib/libnccl.so.2 " "$out/linked.txt"
-"$out/bench" "$id" "$gpus" "$repeats" "$delay" "$out/cta.csv" 2> >(tee "$out/stderr.log" >&2) | tee "$out/samples.csv"
+"$out/bench" "$id" "$gpus" "$repeats" "$delay" "$out/cta.csv" 2> >(tee "$out/stderr.log" >&2) | tee "$out/stdout.log" | awk -F, '$1=="op" || $1=="ag" || $1=="rs"' | tee "$out/samples.csv"
 awk -F, '$1=="ag" || $1=="rs" {print $1,$9}' "$out/samples.csv" | sort -k1,1 -k2,2n |
 awk -v n="$repeats" '{v[$1,++k[$1]]=$2} END {
     for (op in k) {
