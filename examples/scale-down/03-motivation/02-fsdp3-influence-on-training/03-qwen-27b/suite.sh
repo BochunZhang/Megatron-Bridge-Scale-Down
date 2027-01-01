@@ -23,13 +23,14 @@ case $platform in
 esac
 gpu= pauses= pause= cta= sms= legacy=false launch_comm_first=true
 kv_channels=256 dry_run=false gemm_margin= gemm_backend=te
+reverse_09=false
 compare_clusters=false lock_gpu_1800=false fsdp3_locked_ids=
 extra=()
 while (( $# )); do
     case $1 in
         --help|-h)
             if [[ $experiment == 09 ]]; then
-                echo "09: serial, split, warp and mbarrier 8+8, 6+6, 4+4 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--lock (1800 MHz)] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                echo "09: serial, split, warp and mbarrier 8+8, 6+6, 4+4 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--lock (1800 MHz)] [--reverse] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
                 exit 0
             fi
             if [[ $end_to_end == true ]]; then
@@ -51,6 +52,7 @@ while (( $# )); do
             [[ $end_to_end == true ]] || fail "--sync requires the end-to-end suite"
             strong_sync=true; shift; continue ;;
         --compare-clusters) compare_clusters=true; shift; continue ;;
+        --reverse) [[ $experiment == 09 ]] || fail "--reverse requires 09"; reverse_09=true; shift; continue ;;
         --lock) [[ $experiment == 09 ]] || fail "--lock requires 09"; lock_gpu_1800=true; shift; continue ;;
         --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
     esac
@@ -185,7 +187,16 @@ case $experiment in
         schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0)
         for w in 8 6 4; do
             schedule+=("warp:0:0:$w:0" "mbarrier:0:0:$w:0")
-        done ;;
+        done
+        if [[ $reverse_09 == true ]]; then
+            # Reverse the entire run, including the outer CTA sweep.
+            reversed=()
+            for ((i=${#widths[@]}-1; i>=0; i--)); do reversed+=("${widths[i]}"); done
+            widths=("${reversed[@]}")
+            reversed=()
+            for ((i=${#schedule[@]}-1; i>=0; i--)); do reversed+=("${schedule[i]}"); done
+            schedule=("${reversed[@]}")
+        fi ;;
     02) schedule=(rs-only:0:0:0:0) ;;
     04) schedule=(ag-only:0:0:0:0) ;;
     03|05)

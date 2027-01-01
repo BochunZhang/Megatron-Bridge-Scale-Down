@@ -118,7 +118,31 @@ def test_mbarrier_workers(tmp_path: Path, device: str, gpu: int, suite: str, dep
         assert any(x.endswith(f"-mbarrier/{build}/lib/libnccl.so.2") for x in worker)
 
 
+@pytest.mark.parametrize(
+    "device,gpu,suite,extra,count",
+    [
+        ("gb200", 32, _END, ("--lock",), 16),
+        ("h800", 8, "03-qwen-27b", ("--cta", "1", "--lock"), 8),
+    ],
+)
+def test_reverse_preserves_commands(
+    tmp_path: Path, device: str, gpu: int, suite: str, extra: tuple[str, ...], count: int
+) -> None:
+    def commands(*options: str) -> list[str]:
+        run = _launch(tmp_path, device=device, gpu=gpu, suite=suite, args=("--dry-run", *extra, *options))
+        output = run.stdout + run.stderr
+        assert run.returncode == 0, output
+        assert output.count("gpu_clocks=1800,1800") == count
+        return [line for line in output.splitlines() if line.startswith("command:")]
+
+    forward = commands()
+    assert len(forward) == count
+    assert commands("--reverse") == forward[::-1]
+
+
 def test_original_overlap_and_rejections(tmp_path: Path) -> None:
+    rejected = _launch(tmp_path, device="gb200", gpu=8, experiment="01", args=("--dry-run", "--reverse"))
+    assert rejected.returncode == 2 and "--reverse requires 09" in rejected.stderr
     old = _launch(tmp_path, device="gb200", gpu=8, experiment="01")
     output = old.stdout + old.stderr
     assert old.returncode == 0 and output.count("command:") == 3
