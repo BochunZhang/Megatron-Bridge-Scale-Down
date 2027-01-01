@@ -31,6 +31,15 @@
 
 多节点运行需要所有节点能读写同一个支持硬链接的共享结果目录。时间戳同步服务与 `torchrun` 沿用同一个 `MASTER_PORT`。node0 退出时间戳同步后，在本轮目录的 `.sync/before` 核对所有节点的准备状态和实验参数。全部通过才启动 `torchrun`。退出时各节点先解除锁频，再在 `.sync/after` 汇总结果，任一节点失败则全组返回失败。
 
+GB200 锁频后、启动 torchrun 前，每个节点按 CUDA 可见 UUID 读取实际 SM 频率。最多查询 5 次，间隔 200 ms，每次查询限时 5 秒。只有同一次查询中所有参与卡均为 1800 MHz 才能通过。读数缺失、重复、无效或查询失败会立即停止。任一节点失败，整组退出并释放锁频。检查异常节点的 `benchmark.log`，搜索 `stage=clock-check` 和 `Clock diagnostics`，查看驱动报告的频率限制原因、功耗上限和温度。预热结束和正式采样结束时仍严格检查 1800 MHz，所有 rank 通过 Gloo 交换检查结果后共同决定是否继续。
+
+要在同一 DLC 任务中依次跑五个 persistent 和五个 stock 用例，在每个节点的 Bridge 根目录执行下方命令。不要预设 `RUN_TIME`，让每组单独同步时间戳。任一组失败即停止。独立逐行执行十条命令时，外层 Shell 仍需自行处理失败退出。
+
+```bash
+bash examples/scale-down/04-motivation/02-comm-influence-on-kernels/run_gb200_sweep.sh \
+    --gpu 32 --nnode 8 --ag-cta 1 --rs-cta 1
+```
+
 每次屏障等待默认最多 1800 秒，可用 `FSDP3_SYNC_TIMEOUT_SECONDS` 调整。这个值只限制节点间等待。即使指定了 `RUN_TIME`，多节点仍会同步。重试需使用新的时间戳或结果目录。单节点和 `--dry-run` 跳过屏障。
 
 ```bash

@@ -17,7 +17,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -238,6 +238,15 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         "nvidia-smi": """
             case $* in
                 *--query-gpu=index*) for i in 0 1 2 3; do echo "$i, GPU-$i, NVIDIA GB200"; done ;;
+                *--query-gpu=uuid,clocks.current.sm*)
+                    for i in 3 2 1 0; do
+                        if [[ $FAIL_CLOCK == "$NODE_RANK" && $i == 1 ]]; then
+                            echo "GPU-1, 1132"
+                        else
+                            echo "GPU-$i, 1800"
+                        fi
+                    done ;;
+                *"-q -d PERFORMANCE,POWER,TEMPERATURE,CLOCK"*) echo "Clocks Event Reasons: fixture" ;;
                 *--reset-gpu-clocks*) echo reset-clocks ;;
                 *--lock-gpu-clocks*)
                     touch "$RESULTS_ROOT/lock-$NODE_RANK"
@@ -249,7 +258,9 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         "git": "echo fixture-commit",
         "sha256sum": "echo fixture-checksums",
         "uv": """
-            if [[ -n $SYNC_RANK ]]; then
+            if [[ $4 == */gb200_clocks.py ]]; then
+                exec "$FIXTURE_PYTHON" "$4" "$5"
+            elif [[ -n $SYNC_RANK ]]; then
                 # Hold the timestamp service open until a peer has finished local setup.
                 if [[ $SYNC_RANK == 0 ]]; then
                     for ((i=0; i<100; i++)); do
@@ -313,6 +324,7 @@ def _startup_env(tmp_path: Path) -> dict[str, str]:
         RESULTS_ROOT=str(tmp_path / "results"),
         FSDP3_PERSISTENT_NCCL_LIB=str(library),
         NSYS_BIN=str(tools / "nsys"),
+        FIXTURE_PYTHON=sys.executable,
     )
 
 
@@ -343,7 +355,7 @@ def _startup(tmp_path: Path, *args: str, nodes: int = 1, **overrides: str) -> su
 
 @pytest.mark.parametrize(
     "scenario",
-    ["success", "latency", "setup", "mismatch", "fake_mismatch", "stock_mismatch", "worker"],
+    ["success", "latency", "setup", "clock", "mismatch", "fake_mismatch", "stock_mismatch", "worker"],
 )
 def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     """Run the actual launchers with staggered timestamp clients and a single shared port."""
@@ -366,7 +378,10 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         env["FAIL_SETUP"] = "1"
     if scenario == "worker":
         env["FAIL_RUN"] = "1"
-    nodes = 8 if scenario == "success" else 2
+    if scenario == "clock":
+        env["FAIL_CLOCK"] = "7"
+        entry = SUITE / "run_gb200_sweep.sh"
+    nodes = 8 if scenario in ("success", "clock") else 2
 
     def run(rank: int) -> subprocess.CompletedProcess[str]:
         args = ["--gpu", str(nodes * 4), "--nnode", str(nodes), "--report-only"]
@@ -384,7 +399,7 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         results = list(pool.map(run, range(nodes)))
     root = tmp_path / "results"
     (sync,) = root.glob("gb200/*/dp*/.sync")
-    started = scenario not in {"setup", "mismatch", "fake_mismatch", "stock_mismatch"}
+    started = scenario not in {"clock", "setup", "mismatch", "fake_mismatch", "stock_mismatch"}
     passed = scenario in {"success", "latency"}
     assert all((p.returncode == 0) == passed for p in results), results
     assert len(list(root.glob("launched-*"))) == (nodes if started else 0)
@@ -395,7 +410,15 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
     else:
         assert not (sync / "after").exists()
     if not passed:
-        assert all("node1" in p.stdout for p in results)
+        failed_node = "node7" if scenario == "clock" else "node1"
+        assert all(failed_node in p.stdout for p in results)
+    if scenario == "clock":
+        log = results[7].stdout
+        assert "stage=clock-check" in log and "1132" in log and "GPU-1" in log
+        assert log.index("Clocks Event Reasons") < log.index("reset-clocks")
+        assert not list(root.rglob("clocks.csv"))
+        assert not list(root.rglob("*.nsys-rep"))
+        assert len(list(root.rglob("benchmark.log"))) == nodes
     if scenario == "setup":
         assert results[1].returncode == 24 and "stage=clock-lock" in results[1].stdout
     if scenario == "worker":
@@ -403,6 +426,70 @@ def test_multinode_launch_sync(tmp_path: Path, scenario: str) -> None:
         assert "stage=exit-sync" in results[0].stdout
     for rank, result in enumerate(results):
         assert result.stdout.count("reset-clocks") == int(scenario != "setup" or rank != 1)
+
+
+def test_gb200_sweep_order() -> None:
+    result = subprocess.check_output(
+        ["bash", SUITE / "run_gb200_sweep.sh", "--dry-run", "--gpu", "32", "--nnode", "8"],
+        env=dict(os.environ, RUN_TIME="", NODE_RANK="0", MASTER_ADDR="localhost"),
+        text=True,
+    )
+    commands = [shlex.split(line) for line in result.splitlines() if "--variant " in line]
+    assert [cmd[cmd.index("--variant") + 1] for cmd in commands] == list(VARIANTS) * 2
+    assert ["--stock-nccl" in cmd for cmd in commands] == [False] * 5 + [True] * 5
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("local_failure", [True, False])
+def test_clock_failure_reaches_peers(
+    benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch, phase: str, local_failure: bool
+) -> None:
+    benchmark.dist.get_world_size.return_value = 2
+    benchmark.dist.get_rank.return_value = int(local_failure)
+    diagnostics = Mock()
+    monkeypatch.setattr(benchmark, "log_clock_diagnostics", diagnostics)
+    monkeypatch.setattr(benchmark.subprocess, "check_output", Mock(return_value="1132" if local_failure else "1800"))
+
+    def gather(errors: list[str | None], local: str | None) -> None:
+        assert bool(local) == local_failure
+        errors[:] = [None, local if local_failure else "rank 1 GPU-1: 1132 MHz"]
+
+    benchmark.dist.all_gather_object.side_effect = gather
+    with pytest.raises(RuntimeError, match=f"{phase} profiling failed.*rank 1.*1132"):
+        benchmark._checked_clock(str(int(local_failure)), platform="gb200", phase=phase)
+    assert diagnostics.call_count == int(local_failure)
+
+
+def test_clock_query_timeout_and_recovery(benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    benchmark.dist.get_world_size.return_value = 1
+    benchmark.dist.get_rank.return_value = 0
+
+    def gather(errors: list[str | None], local: str | None) -> None:
+        errors[0] = local
+
+    benchmark.dist.all_gather_object.side_effect = gather
+    timeout = subprocess.TimeoutExpired("nvidia-smi", 5)
+    query = Mock(side_effect=[timeout, "1800"])
+    monkeypatch.setattr(benchmark.subprocess, "check_output", query)
+    monkeypatch.setattr(benchmark.subprocess, "run", Mock(side_effect=timeout))
+    with pytest.raises(RuntimeError, match="rank 0 GPU-0.*timed out"):
+        benchmark._checked_clock("0", platform="gb200", phase="before")
+    assert benchmark._checked_clock("0", platform="gb200", phase="after") == 1800
+    assert query.call_args.kwargs["timeout"] == 5
+
+
+def test_clock_preflight_readings(benchmark: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gb200_clocks
+
+    monkeypatch.setattr("gb200_clocks.time.sleep", Mock())
+    query = Mock(side_effect=["GPU-0, 1132", "GPU-0, 1800"])
+    monkeypatch.setattr(subprocess, "check_output", query)
+    gb200_clocks._verify_clocks("GPU-0")
+    assert query.call_count == 2
+    for bad in ("", "GPU-0, 1800", "GPU-0, 1800\nGPU-0, 1800", "GPU-1, N/A", "GPU-2, 1800"):
+        query.side_effect = [bad]
+        with pytest.raises(ValueError):
+            gb200_clocks._verify_clocks("GPU-0,GPU-1")
 
 
 def test_pinned_run_missing_peer(tmp_path: Path) -> None:

@@ -32,6 +32,7 @@ sys.path[:0] = [
 ]
 from ce_graph import _bind_ce, _capture_ce, _ce_ag, _init_ce, _serial_calls  # noqa: E402, F401
 from ce_multicast import _loaded_nccl  # noqa: E402
+from gb200_clocks import log_clock_diagnostics  # noqa: E402
 from multimem import MultimemGraphBatch, MultimemOptions, MultimemTask, bind_multimem_plan  # noqa: E402
 from sm_placeholder import SMPlaceholder  # noqa: E402
 from stock_nccl import STOCK_SYNC_EVENTS, _bind_stock, _capture_stock  # noqa: E402
@@ -139,14 +140,34 @@ def _capture(*, calls, mode, pause, ctas, placeholder, lib, entry_bytes, group, 
     return graph, plan
 
 
-def _clock(uuid, *, platform="gb200"):
+def _clock(uuid: str, *, platform: str = "gb200") -> int:
     mhz = subprocess.check_output(
         ["nvidia-smi", "-i", f"GPU-{uuid}", "--query-gpu=clocks.current.sm", "--format=csv,noheader,nounits"],
         text=True,
+        timeout=5 if platform == "gb200" else None,
     ).strip()
     if int(mhz) <= 0 or (platform == "gb200" and mhz != "1800"):
         raise RuntimeError(f"Unexpected {platform} clock {mhz} MHz on GPU-{uuid}")
     return int(mhz)
+
+
+def _checked_clock(uuid: str, *, platform: str, phase: str) -> int:
+    # A unilateral exception here would leave peers waiting at the next Gloo barrier.
+    if platform != "gb200":
+        return _clock(uuid, platform=platform)
+    mhz = None
+    error = None
+    try:
+        mhz = _clock(uuid, platform=platform)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        error = f"rank {dist.get_rank()} GPU-{uuid}: {exc}"
+        log_clock_diagnostics(f"GPU-{uuid}")
+    errors: list[str | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    failures = [msg for msg in errors if msg is not None]
+    if failures or mhz is None:
+        raise RuntimeError(f"GB200 clock check {phase} profiling failed: " + " | ".join(failures))
+    return mhz
 
 
 def _validate_platform(args, props, world):
@@ -343,7 +364,9 @@ def _run(args, device, cleanup):
         if task is not None:
             check_collective(task, group)
 
-    cfg.update(rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_clock(uuid, platform=args.platform))
+    cfg.update(
+        rank=rank, uuid=uuid, shape=shape, sm_mhz_before=_checked_clock(uuid, platform=args.platform, phase="before")
+    )
     dist.barrier()
     torch.cuda.profiler.start()
     dist.barrier()
@@ -356,7 +379,7 @@ def _run(args, device, cleanup):
                 torch.cuda.synchronize()
     dist.barrier()
     torch.cuda.profiler.stop()
-    cfg["sm_mhz_after"] = _clock(uuid, platform=args.platform)
+    cfg["sm_mhz_after"] = _checked_clock(uuid, platform=args.platform, phase="after")
     for task in tasks.values():
         check_collective(task, group)
     for output, expected in checks:

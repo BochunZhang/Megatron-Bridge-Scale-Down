@@ -456,6 +456,10 @@ sys.stdout.write(",".join("GPU-" + u for u in uuids))
         nvidia-smi -i "$ids" --lock-gpu-clocks=1800,1800
     fi
     locked=true
+    if [[ $platform == gb200 ]]; then
+        stage=clock-check
+        uv run --no-sync python "$dir/gb200_clocks.py" "$ids"
+    fi
     wait_for_launch
     stdbuf -oL nvidia-smi -i "$ids" --format=csv,nounits -lms 100 \
         --query-gpu=timestamp,uuid,clocks.current.sm,clocks.current.memory,power.draw >"$out/clocks.csv" &
