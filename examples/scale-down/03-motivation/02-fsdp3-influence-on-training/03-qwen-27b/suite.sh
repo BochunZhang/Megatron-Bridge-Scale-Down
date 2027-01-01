@@ -29,7 +29,7 @@ while (( $# )); do
     case $1 in
         --help|-h)
             if [[ $experiment == 09 ]]; then
-                echo "09: serial, split, warp 8+8, mbarrier 8+8 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                echo "09: serial, split, warp and mbarrier 8+8, 6+6, 4+4 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
                 exit 0
             fi
             if [[ $end_to_end == true ]]; then
@@ -177,7 +177,11 @@ case $experiment in
             echo "Running baseline only. Use --sync for the matched baseline and SM placeholder control."
         fi ;;
     01) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 "03-overlap-ag-pause:$period:0:0:0") ;;
-    09) schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0 warp:0:0:8:0 mbarrier:0:0:8:0) ;;
+    09)
+        schedule=(01-serial:0:0:0:0 02-overlap:0:0:0:0)
+        for w in 8 6 4; do
+            schedule+=("warp:0:0:$w:0" "mbarrier:0:0:$w:0")
+        done ;;
     02) schedule=(rs-only:0:0:0:0) ;;
     04) schedule=(ag-only:0:0:0:0) ;;
     03|05)
@@ -264,6 +268,7 @@ configure_qwen_case() {
         ag-only) flags+=(--override ddp.fsdp_all_gather_only=true) ;;
         warp|mbarrier)
             rs_warps=$((16 - warps))
+            if [[ $experiment == 09 ]]; then rs_warps=$warps; fi
             flags+=(--fsdp3-warp-specialization "$warps" "$rs_warps")
             mode+="-$warps-$rs_warps" ;;
     esac
@@ -324,7 +329,7 @@ if [[ $dry_run == false && ( $experiment == 00 || $experiment == 06 || $experime
     # The original v4-wait library already supports 16-warp mixed batches.
     required=(ncclMultimemStartEx ncclMultimemPlanRecordFirst)
     if [[ $experiment == 09 ]]; then
-        required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp ncclMultimemWarpMbarrier ncclMultimemMaxSplitCtas)
+        required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp ncclMultimemWarpMbarrier ncclMultimemSupportsWarpPair ncclMultimemMaxSplitCtas)
     elif [[ $experiment == 06 ]]; then
         required+=(ncclMultimemStartWarp ncclMultimemPlanRecordWarp)
     elif [[ ${widths[0]} == 6 ]]; then

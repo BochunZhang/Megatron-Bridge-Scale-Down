@@ -14,7 +14,16 @@ from pathlib import Path
 
 
 _LOG = logging.getLogger(__name__)
-_CASES = ("01-serial", "02-overlap", "warp-8-8", "mbarrier-8-8")
+_CASES = (
+    "01-serial",
+    "02-overlap",
+    "warp-8-8",
+    "mbarrier-8-8",
+    "warp-6-6",
+    "mbarrier-6-6",
+    "warp-4-4",
+    "mbarrier-4-4",
+)
 _STEPS = (5, 6, 10)  # Three warmups, capture, then omit the profile window and profiler shutdown.
 _STEP = re.compile(r"\biteration\s+(\d+)/\s*10\s*\|.*?elapsed time per iteration \(ms\):\s*(\S+).*?lm loss:\s*(\S+)")
 
@@ -57,14 +66,16 @@ def summarize(run: Path, *, nsys: str | None) -> None:
     """Check matched cases and report median iteration time and relative throughput."""
     reference = None
     timings = {}
-    for case in _CASES:
+    # Original 09 archives have only the 8+8 pair. Reject partial sweeps.
+    cases = _CASES if any((run / f"{c}-ag0-rs0").exists() for c in _CASES[4:]) else _CASES[:4]
+    for case in cases:
         paths = list((run / f"{case}-ag0-rs0").glob("**/node0/launch.json"))
         if len(paths) != 1:
             raise ValueError(f"Expected one node0 launch for {case} in {run}")
         path = paths[0].parent
         meta = json.loads(paths[0].read_text())
-        paired = case == "mbarrier-8-8"
-        warps = 8 if case in _CASES[2:] else 0
+        paired = case.startswith("mbarrier-")
+        warps = int(case.split("-")[1]) if case in _CASES[2:] else 0
         ctas = int(meta["fsdp_persistent_ctas"])
         command = set(shlex.split((path / "command.txt").read_text()))
         required = {
@@ -95,21 +106,25 @@ def summarize(run: Path, *, nsys: str | None) -> None:
         reference = common
         if nsys and warps:
             _check_kernel(path, nsys, paired=paired)
-        timings[case] = _times(path)
+        # Multi-node Megatron logs iteration times on the last rank.
+        last = path.parent / f"node{int(meta.get('nnodes', 1)) - 1}"
+        timings[case] = _times(last if last.is_dir() else path)
 
     if not nsys:
-        _LOG.warning("Log timings only. Pass --nsys PATH to verify both warp kernels in the traces.")
+        _LOG.warning("Log timings only. Pass --nsys PATH to verify the warp kernels in the traces.")
     medians = {case: statistics.median(times[i - 1] for i in _STEPS) for case, times in timings.items()}
     for case, ms in medians.items():
         _LOG.info("%s  steps 5/6/10 median %.1f ms  all steps (ms) %s", case, ms, timings[case])
-    for case in _CASES[:-1]:
-        ratio = medians[case] / medians["mbarrier-8-8"]
-        _LOG.info(
-            "mbarrier vs %s  throughput %+.2f%%  time reduction %+.2f%%",
-            case,
-            100 * (ratio - 1),
-            100 * (1 - 1 / ratio),
-        )
+    for baseline, paired in zip(cases[2::2], cases[3::2], strict=True):
+        for case in (*cases[:2], baseline):
+            ratio = medians[case] / medians[paired]
+            _LOG.info(
+                "%s vs %s  throughput %+.2f%%  time reduction %+.2f%%",
+                paired,
+                case,
+                100 * (ratio - 1),
+                100 * (1 - 1 / ratio),
+            )
 
 
 if __name__ == "__main__":

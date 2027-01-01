@@ -137,7 +137,7 @@ Options:
   --symmetric-ldst               With --symmetric and NCCL 2.32.3, select ST
                                  AllGather and LD ReduceScatter, with Ring fallback
   --persistent                   Queue FSDP3 multimem tasks (RS before AG) with independent accumulation
-  --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 8 or 16 warps per CTA
+  --fsdp3-warp-specialization AG RS   Mixed batches use AG + RS = 8 or 16 (also 6+6 with the mbarrier build) warps per CTA
   --fsdp3-enable-copy-engine-multimem-allgather
                                  Persistent RS then a CE multicast AG (v4)
   --fsdp3-enable-copy-engine-multimem-allgather-granularity SIZE
@@ -290,8 +290,8 @@ while [[ $# -gt 0 ]]; do
         --symmetric) SYMMETRIC=true; shift;;
         --persistent) PERSISTENT_RS_AG=true; shift;;
         --fsdp3-warp-specialization)
-            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 && $2 + $3 != 8 )); then
-                echo "Expected positive AG and RS warp counts summing to 8 or 16" >&2
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 16 && $2 + $3 != 8 && ($2 != 6 || $3 != 6) )); then
+                echo "Expected positive AG and RS warp counts summing to 8 or 16 (also 6+6 with the mbarrier build)" >&2
                 exit 2
             fi
             AG_WARPS=$2

@@ -1,14 +1,16 @@
 diff --git a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-index 88034a09..94509f06 100644
+index 88034a09..9f2b992c 100644
 --- a/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
 +++ b/docs/examples/06_device_api/07_persistent_multimem_ag_rs/c/main.cu
-@@ -86,6 +86,9 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+@@ -85,7 +85,10 @@ static void run(std::vector<Rank>& ranks, const Type& ag, const Type& rs, ncclRe
+   unsigned aw = layout ? std::atoi(layout) : 0;
    const char* rsLayout = std::getenv("NCCL_MULTIMEM_SMOKE_RS_WARPS");
    unsigned rw = rsLayout ? std::atoi(rsLayout) : 16 - aw;
-   REQUIRE(!layout || (split && aw > 0 && aw < 16 && rw > 0 && rw < 16 && (aw + rw == 8 || aw + rw == 16)));
+-  REQUIRE(!layout || (split && aw > 0 && aw < 16 && rw > 0 && rw < 16 && (aw + rw == 8 || aw + rw == 16)));
++  REQUIRE(!layout || (split && aw > 0 && aw < 16 && rw > 0 && rw < 16 && (aw + rw == 8 || aw + rw == 16 || (aw == 6 && rw == 6))));
 +  const char* pairedEnv = std::getenv("NCCL_MULTIMEM_MBARRIER");
 +  const bool paired = pairedEnv && !std::strcmp(pairedEnv, "1");
-+  REQUIRE(!paired || (aw == 8 && rw == 8));
++  REQUIRE(!paired || (aw == rw && (aw == 4 || aw == 6 || aw == 8)));
    const bool chain = std::getenv("NCCL_MULTIMEM_SMOKE_CHAIN") != nullptr;
    const char* homogeneous = std::getenv("NCCL_MULTIMEM_SMOKE_BF16");
    const bool agOnly = homogeneous && !std::strcmp(homogeneous, "ag");
@@ -103,7 +105,7 @@ index 88034a09..94509f06 100644
        for (auto op : {ncclSum, ncclAvg, ncclMin, ncclMax}) {
          const char* opName = op == ncclSum ? "sum" : op == ncclAvg ? "avg" : op == ncclMin ? "min" : "max";
 diff --git a/src/device/persistent_multimem_ag_rs.cu b/src/device/persistent_multimem_ag_rs.cu
-index 3904490b..e5269417 100644
+index 3904490b..4fb03b24 100644
 --- a/src/device/persistent_multimem_ag_rs.cu
 +++ b/src/device/persistent_multimem_ag_rs.cu
 @@ -75,6 +75,8 @@ __device__ __forceinline__ void splitBoundary(const ncclDevComm_t& dev) {
@@ -205,7 +207,7 @@ index 3904490b..e5269417 100644
    for (unsigned i = 0; i < max(nr, na); ++i) {
 +    const bool both = i < nr && i < na;
 +    if constexpr (Paired) {
-+      if (both && threadIdx.x < 8) pairs[threadIdx.x].init();
++      if (both && threadIdx.x < opts.warps.ag) pairs[threadIdx.x].init();
 +    }
      unsigned idx = lane ? i : nr + i;
      bool active = i < (lane ? nr : na);
@@ -224,7 +226,7 @@ index 3904490b..e5269417 100644
      }
      __syncthreads();
 +    if constexpr (Paired) {
-+      if (both && threadIdx.x < 8) pairs[threadIdx.x].invalidate();
++      if (both && threadIdx.x < opts.warps.ag) pairs[threadIdx.x].invalidate();
 +    }
      if (!opts.plan && active && threadIdx.x == lane * opts.warps.ag * WARP_SIZE)
        queue->slots()[idx].rows[blockIdx.x] = {start, stamp(), idx + 1, smId()};
@@ -345,31 +347,69 @@ index 3d36aa9d..1d179d58 100644
      nSufBytes = nBytes;
    }
 diff --git a/src/enqueue/enqueue.cc b/src/enqueue/enqueue.cc
-index be415994..11c75a84 100644
+index be415994..fa1bf4de 100644
 --- a/src/enqueue/enqueue.cc
 +++ b/src/enqueue/enqueue.cc
-@@ -2810,6 +2810,11 @@ static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevCom
+@@ -2798,6 +2798,10 @@ static ncclResult_t encodePlan(ncclComm_t comm, int ctas, uint32_t rsPrefix,
+ NCCL_API(size_t, ncclMultimemPlanEntrySize, void);
+ size_t ncclMultimemPlanEntrySize(void) { return sizeof(MultimemPlanEntry); }
+
++extern "C" __attribute__((visibility("default"))) int ncclMultimemSupportsWarpPair(unsigned ag, unsigned rs) {
++  return ag == rs && (ag == 4 || ag == 6 || ag == 8);
++}
++
+ static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevComm_t* dev, int ctas,
+     uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
+     void* host, void* device, size_t bytes, cudaStream_t stream, WarpLayout warps, cudaEvent_t started = nullptr) {
+@@ -2810,6 +2814,11 @@ static ncclResult_t ncclMultimemPlanRecordImpl(ncclComm_t comm, const ncclDevCom
    CUDACHECK(cudaStreamIsCapturing(stream, &capture));
    if (capture != cudaStreamCaptureStatusActive) return ncclInvalidUsage;
    NCCLCHECK(multimemValidateDevice(comm, dev, ctas, rsPrefix));
 +  if (warps.ag && ncclMultimemWarpMbarrier()) {
-+    if (warps.ag != 8 || warps.rs != 8) return ncclInvalidArgument;
++    if (!ncclMultimemSupportsWarpPair(warps.ag, warps.rs)) return ncclInvalidArgument;
 +    for (uint32_t i = 0; i < count; ++i)
 +      if (tasks[i].pauseCycles || tasks[i].qos) return ncclInvalidArgument;
 +  }
    NCCLCHECK(encodePlan(comm, ctas, rsPrefix, tasks, count, static_cast<MultimemPlanEntry*>(host)));
    for (uint32_t i = 0; i < count; ++i) static_cast<MultimemPlanEntry*>(host)[i].task.warps = warps;
    return ncclLaunchMultimem(dev, nullptr, count, ctas, stream, started,
-@@ -2915,6 +2920,9 @@ ncclResult_t ncclMultimemPlanDestroy(ncclMultimemPlan_t plan) {
+@@ -2826,7 +2835,7 @@ ncclResult_t ncclMultimemPlanRecordFirst(ncclComm_t comm, const ncclDevComm_t* d
+     void* host, void* device, size_t bytes, cudaStream_t stream,
+     uint32_t agWarps, uint32_t rsWarps, cudaEvent_t started) {
+   if (!started || ((agWarps || rsWarps) &&
+-      (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)))) return ncclInvalidArgument;
++      (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8 && (agWarps != 6 || rsWarps != 6))))) return ncclInvalidArgument;
+   return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes,
+                                     stream, {uint8_t(agWarps), uint8_t(rsWarps)}, started);
+ }
+@@ -2848,7 +2857,7 @@ ncclResult_t ncclMultimemPlanRecordWarp(ncclComm_t comm, const ncclDevComm_t* de
+     uint32_t rsPrefix, const ncclMultimemPlanTask_t* tasks, uint32_t count,
+     void* host, void* device, size_t bytes, cudaStream_t stream,
+     uint32_t agWarps, uint32_t rsWarps) {
+-  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)) return ncclInvalidArgument;
++  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8 && (agWarps != 6 || rsWarps != 6))) return ncclInvalidArgument;
+   return ncclMultimemPlanRecordImpl(comm, dev, ctas, rsPrefix, tasks, count, host, device, bytes, stream, {uint8_t(agWarps), uint8_t(rsWarps)});
+ }
+
+@@ -2915,6 +2924,9 @@ ncclResult_t ncclMultimemPlanDestroy(ncclMultimemPlan_t plan) {
  static ncclResult_t ncclMultimemStartExImpl(void* storage, uint32_t capacity, ncclComm_t comm,
      const ncclDevComm_t* dev, int ctas, cudaStream_t stream, cudaEvent_t started,
      uint32_t rsPrefix, uint32_t agCycles, uint32_t rsCycles, uint32_t qosMask, WarpLayout warps) {
 +  if (warps.ag && ncclMultimemWarpMbarrier() &&
-+      (warps.ag != 8 || warps.rs != 8 || agCycles || rsCycles || qosMask))
++      (!ncclMultimemSupportsWarpPair(warps.ag, warps.rs) || agCycles || rsCycles || qosMask))
 +    return ncclInvalidArgument;
    if (qosMask > 3 || rsPrefix >= capacity || (rsPrefix && ctas > 6))
      return ncclInvalidArgument;
    if (!storage || (uintptr_t)storage % alignof(MultimemQueue) || !ncclMultimemQueueSize(capacity) ||
+@@ -2960,7 +2972,7 @@ ncclResult_t ncclMultimemStartWarp(void* storage, uint32_t capacity, ncclComm_t
+     const ncclDevComm_t* dev, int ctas, cudaStream_t stream, cudaEvent_t started,
+     uint32_t rsPrefix, uint32_t agCycles, uint32_t rsCycles, uint32_t qosMask,
+     uint32_t agWarps, uint32_t rsWarps) {
+-  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8)) return ncclInvalidArgument;
++  if (!rsPrefix || !agWarps || agWarps >= 16 || !rsWarps || rsWarps >= 16 || (agWarps + rsWarps != 16 && agWarps + rsWarps != 8 && (agWarps != 6 || rsWarps != 6))) return ncclInvalidArgument;
+   return ncclMultimemStartExImpl(storage, capacity, comm, dev, ctas, stream, started, rsPrefix, agCycles, rsCycles, qosMask, {uint8_t(agWarps), uint8_t(rsWarps)});
+ }
+
 diff --git a/src/include/multimem_queue.h b/src/include/multimem_queue.h
 index 46817b97..5afc813d 100644
 --- a/src/include/multimem_queue.h

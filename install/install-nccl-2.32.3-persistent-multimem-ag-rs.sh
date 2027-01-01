@@ -52,7 +52,7 @@ Build current persistent NCCL 2.32.3 with aligned launches and BF16 HBM plans.
   --fake-comm             V6 benchmark only, implies after-stg. No AG input load or RS result store.
   --legacy-launch         Compatibility option. Prefer the -v4.sh installer for the original launch.
   --qwen03               Use a separate checkout with the -qwen03 suffix
-  --mbarrier             Separate -mbarrier build for Qwen 09 (8+8 warp loads, no pause or QoS)
+  --mbarrier             Separate -mbarrier build for Qwen 09 (8+8, 6+6 or 4+4 warp loads, no pause or QoS)
   --dest DIR              Independent checkout, default nccl/nccl-2.32.3-persistent-multimem-ag-rs
   --cuda-home DIR         Default CUDA_HOME or /usr/local/cuda
   --jobs N                Number of make jobs
@@ -64,7 +64,7 @@ Build current persistent NCCL 2.32.3 with aligned launches and BF16 HBM plans.
   --graph-test 2|4        Capture one HBM plan and verify three replays per case
 
 Optional smoke test filters:
-  --warp-specialization AG RS   Use 8 or 16 total warps with --ctas 1|2|4 and rs-ag
+  --warp-specialization AG RS   Use 8 or 16 (also 6+6 with the mbarrier build) total warps with --ctas 1|2|4 and rs-ag
   --order rs-ag|ag-rs|both  Default rs-ag
   --ctas 1|2|4|6|8        Default all, shared by RS and AG
   --ag-type TYPE          Default bf16
@@ -89,8 +89,8 @@ while (( $# )); do
             mode=${1#--}
             ;;
         --warp-specialization)
-            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 8 && $2 + $3 != 16 )); then
-                die "expected positive AG and RS warp counts summing to 8 or 16"
+            if [[ ! "${2:-}" =~ ^([1-9]|1[0-5])$ || ! "${3:-}" =~ ^([1-9]|1[0-5])$ ]] || (( $2 + $3 != 8 && $2 + $3 != 16 && ($2 != 6 || $3 != 6) )); then
+                die "expected positive AG and RS warp counts summing to 8 or 16 (also 6+6 with the mbarrier build)"
             fi
             export NCCL_MULTIMEM_SMOKE_SPLIT=1 NCCL_MULTIMEM_SMOKE_AG_WARPS="$2" NCCL_MULTIMEM_SMOKE_RS_WARPS="$3"
             shift 2
@@ -128,6 +128,10 @@ while (( $# )); do
     esac
     shift
 done
+
+if ! $mbarrier && [[ ${NCCL_MULTIMEM_SMOKE_AG_WARPS:-} == 6 && ${NCCL_MULTIMEM_SMOKE_RS_WARPS:-} == 6 ]]; then
+    die "6+6 requires the --mbarrier build"
+fi
 
 detect_arch() {
     local caps cap selected="" id
@@ -207,8 +211,8 @@ if $mbarrier; then
     patches+=("$script_dir/patches/$name-mbarrier.patch")
     suffix=-mbarrier
     if [[ $test_mode =~ ^(2|4)$ ]]; then
-        [[ ${NCCL_MULTIMEM_SMOKE_AG_WARPS:-} == 8 && ${NCCL_MULTIMEM_SMOKE_RS_WARPS:-} == 8 ]] ||
-            die "--mbarrier tests require --warp-specialization 8 8"
+        [[ ${NCCL_MULTIMEM_SMOKE_AG_WARPS:-} =~ ^(4|6|8)$ && ${NCCL_MULTIMEM_SMOKE_RS_WARPS:-} == "$NCCL_MULTIMEM_SMOKE_AG_WARPS" ]] ||
+            die "--mbarrier tests require --warp-specialization 8 8, 6 6 or 4 4"
         export NCCL_MULTIMEM_MBARRIER=1 NCCL_MULTIMEM_SMOKE_COMM_FIRST=1
     fi
 fi
@@ -279,6 +283,7 @@ if ! $legacy_launch && ! $fake_comm; then
 fi
 kernels=("$kernel" "${kernel}_warp_specialization" ncclSymkDevKernel_Persistent_Multimem_Plan)
 if $mbarrier; then
+    grep -qw ncclMultimemSupportsWarpPair <<<"$exports" || die "missing warp pair support in $lib"
     grep -qw ncclMultimemWarpMbarrier <<<"$exports" || die "missing mbarrier support in $lib"
     kernels+=("${kernel}_warp_mbarrier")
 fi

@@ -1,6 +1,6 @@
 # Qwen3.5 27B · GB200 全注意力端到端测试
 
-[09 · AG/RS mbarrier 对照](../03-qwen-27b/mbarrier.md) 使用独立 NCCL 构建，固定 strong sync 和零 pause，比较串行、分 CTA 并发、同 CTA 8+8 warp 独立推进和读后同步。
+[09 · AG/RS mbarrier 对照](../03-qwen-27b/mbarrier.md) 使用独立 NCCL 构建，固定 strong sync 和零 pause，比较串行、分 CTA 并发、同 CTA 8+8、6+6、4+4 warp 各自独立推进和读后同步。
 
 在本目录执行。支持 8、16、32、64 张 GB200。多节点时每个节点运行相同命令，指定总卡数和 `--nnode`，设置各自的 `NODE_RANK`、共同的 `MASTER_ADDR` 和共享结果目录。所有 GPU 需在同一个 NVLS 域内。沿用 [03 的 NCCL 和 MCore 环境](../03-qwen-27b/README.md)。dry-run 也检查本机可见 GPU。
 
