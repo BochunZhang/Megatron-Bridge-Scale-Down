@@ -65,12 +65,24 @@ struct NoHooks {
   __device__ void resumed(uint64_t) const {}
   __device__ void finished(uint64_t) const {}
 };
-__device__ inline Action poll(Control c, bool& published) {
+template<bool Parallel>
+__device__ inline Action poll(Control c, bool& published, bool parked) {
+  // No payload is acquired on the running fast path. Read all three
+  // independent control words before branching. On a nonzero replica or
+  // while parked, take the original acquire path, including on resume.
+  Tick hint = 0;
+  if constexpr (Parallel) {
+    asm volatile("fence.proxy.alias;" ::: "memory");
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(hint) : "l"(c.mask) : "memory");
+  }
   const unsigned local = readCounter(&c.requests->local);
   const bool global = readCounter(&c.requests->global) != 0;
   if (blockIdx.x == 0 && published != global) {
     publish(c.multicast, 1ull << c.rank, global);
     published = global;
+  }
+  if constexpr (Parallel) {
+    if (!parked && !hint) return decide(local, global, 0);
   }
   return decide(local, global, (local || global) ? 0 : replica(c.mask));
 }
@@ -78,7 +90,7 @@ __device__ inline Action poll(Control c, bool& published) {
 // Task is immutable across launches. A round belongs to exactly one CTA.
 // Warp zero polls concurrently with the other warps' current transfer.
 // Hooks are called by the controller only and may be empty in production.
-template<bool Fast = true, class Task, class Hooks>
+template<bool Fast = true, bool Parallel = false, class Task, class Hooks>
 __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
   __shared__ Action slots[Fast ? 2 : 1];
   unsigned phase = 0;
@@ -94,7 +106,7 @@ __global__ void persistentKernelWithPause(Control c, Task task, Hooks hooks) {
   for (;;) {
     Action& decision = slots[phase];
     if (!threadIdx.x) {
-      decision = poll(c, published);
+      decision = poll<Parallel>(c, published, parked);
       if (decision == Exit || (decision == Pause && !parked)) hooks.seen(decision);
     } else if (threadIdx.x >= 32 && issue) {
       task.transfer(next, threadIdx.x - 32, blockDim.x - 32);

@@ -17,8 +17,10 @@ repeats=${REPEATS:-30}
 delay=${DELAY_NS:-20000}
 arch=${ARCH:-sm_100}
 variant=${VARIANT:-fast8}
+parallel=0
 case "$variant" in
     base8) fast=0; unroll=8 ;;
+    parallel[48]) fast=1; parallel=1; unroll=${variant#parallel} ;;
     fast[1248]) fast=1; unroll=${variant#fast} ;;
     *) echo "Invalid VARIANT" >&2; exit 2 ;;
 esac
@@ -44,7 +46,7 @@ trap 'echo $? > "$out/exit.rc"' EXIT
     nvidia-smi -L
     sha256sum "$here"/{benchmark.cu,experiment.cuh,run.sh} "$here"/../persistent-kernel-with-pause/*.{h,cuh} "$sdk/lib/libnccl.so.2"
 } > "$out/inputs.txt"
-nvcc -DPAUSE_FAST="$fast" -DPAUSE_UNROLL="$unroll" -std=c++17 -O3 -arch="$arch" -I"$sdk/include" "$here/benchmark.cu" -L"$sdk/lib" -lnccl -lcublas -o "$out/bench" 2>&1 | tee "$out/build.log"
+nvcc -DPAUSE_PARALLEL="$parallel" -DPAUSE_FAST="$fast" -DPAUSE_UNROLL="$unroll" -std=c++17 -O3 -arch="$arch" -I"$sdk/include" "$here/benchmark.cu" -L"$sdk/lib" -lnccl -lcublas -o "$out/bench" 2>&1 | tee "$out/build.log"
 ldd "$out/bench" > "$out/linked.txt"
 grep -F "libnccl.so.2 => $sdk/lib/libnccl.so.2 " "$out/linked.txt"
 "$out/bench" "$id" "$gpus" "$repeats" "$delay" "$out/cta.csv" 2> >(tee "$out/stderr.log" >&2) | tee "$out/stdout.log" | awk -F, '$1=="op" || $1=="ag" || $1=="rs"' | tee "$out/samples.csv"

@@ -34,7 +34,7 @@ struct Rank {
   Transfer task(bool rs) const { return {Packs, local, reinterpret_cast<uint4*>(mc), hooks.rank, rs}; }
   void launch(bool rs) {
     Control c{requests, &hooks.signals->mask, &hooks.mc->mask, unsigned(hooks.rank), cursors};
-    persistentKernelWithPause<Fast><<<Blocks, Threads, 0, bg>>>(c, task(rs), hooks);
+    persistentKernelWithPause<Fast, PAUSE_PARALLEL><<<Blocks, Threads, 0, bg>>>(c, task(rs), hooks);
   }
   void gemm(cudaStream_t stream) {
     BLAS(cublasSetStream(blas, stream));

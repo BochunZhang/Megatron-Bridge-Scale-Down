@@ -8,7 +8,9 @@ dir="results/scale-down/05-design/02-sm-checkpoint/compare-$(date +%Y%m%d-%H%M%S
 mkdir -p "$dir"
 echo "Results $dir"
 export GPUS=${GPUS:-4}
-for variant in ${VARIANTS:-base8 fast8 fast4}; do
+if (( $# == 0 )); then set -- base8 fast8 fast4; fi
+for variant in "$@"; do
+    [[ $variant =~ ^(base8|fast[1248]|parallel[48])$ ]] || exit 2
     for mode in latency 01-local-pause 02-global-pause 03-sm-checkpoint; do
         out="$dir/$variant/$mode"
         echo "$variant $mode"
