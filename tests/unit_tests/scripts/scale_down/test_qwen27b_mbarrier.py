@@ -69,23 +69,26 @@ def _launch(
 
 
 @pytest.mark.parametrize(
-    "device,gpu,suite,depth,ctas",
+    "device,gpu,suite,depth,widths",
     [
-        ("gb200", 8, _END, 48, 4),
-        ("gb200", 32, _END, 64, 1),
-        ("gb200", 64, _END, 64, 1),
-        ("h800", 4, _END, 6, 4),
-        ("h800", 8, _END, 10, 2),
-        ("gb200", 4, "03-qwen-27b", 8, 6),
-        ("h800", 8, "03-qwen-27b", 8, 2),
+        ("gb200", 8, _END, 48, (4, 2)),
+        ("gb200", 16, _END, 64, (2, 4)),
+        ("gb200", 16, "03-qwen-27b", 8, (2, 4)),
+        ("gb200", 32, _END, 64, (1, 2)),
+        ("gb200", 64, _END, 64, (1, 2)),
+        ("h800", 4, _END, 6, (4, 2)),
+        ("h800", 8, _END, 10, (2,)),
+        ("gb200", 4, "03-qwen-27b", 8, (6, 2)),
+        ("h800", 8, "03-qwen-27b", 8, (2,)),
     ],
 )
-def test_mbarrier_workers(tmp_path: Path, device: str, gpu: int, suite: str, depth: int, ctas: int) -> None:
+def test_mbarrier_workers(
+    tmp_path: Path, device: str, gpu: int, suite: str, depth: int, widths: tuple[int, ...]
+) -> None:
     run = _launch(tmp_path, device=device, gpu=gpu, suite=suite)
     output = run.stdout + run.stderr
     assert run.returncode == 0, output
     workers = [shlex.split(line) for line in output.splitlines() if line.startswith("command:")]
-    widths = [ctas] if ctas == 2 else [ctas, 2]
     assert len(workers) == len(_CASES) * len(widths)
     assert output.count("gpu_clocks=system") == len(workers)
     if suite == _END:
@@ -121,6 +124,8 @@ def test_mbarrier_workers(tmp_path: Path, device: str, gpu: int, suite: str, dep
 @pytest.mark.parametrize(
     "device,gpu,suite,extra,count",
     [
+        ("gb200", 16, _END, ("--lock",), 16),
+        ("gb200", 16, _END, ("--cta", "4", "--lock"), 8),
         ("gb200", 32, _END, ("--lock",), 16),
         ("h800", 8, "03-qwen-27b", ("--cta", "1", "--lock"), 8),
     ],

@@ -137,8 +137,12 @@ elif [[ $experiment == 00 ]]; then
     widths=("${cta:-1}")
 elif [[ $experiment == 01 || $experiment == 09 ]]; then
     widths=("${widths[0]}")
-    if [[ $experiment == 09 && -z $cta && ${widths[0]} != 2 ]]; then
-        widths+=(2)
+    if [[ $experiment == 09 && -z $cta ]]; then
+        if [[ $device/$gpu == GB200/16 ]]; then
+            widths+=(4)
+        elif [[ ${widths[0]} != 2 ]]; then
+            widths+=(2)
+        fi
     fi
 fi
 
