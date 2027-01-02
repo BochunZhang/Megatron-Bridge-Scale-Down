@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <vector>
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(2); } } while (0)
-#define CUDA(x) do { auto e = (x); if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", #x, cudaGetErrorString(e)); std::exit(3); } } while (0)
-#define NCCL(x) do { auto e = (x); if (e != ncclSuccess) { std::fprintf(stderr, "%s: %s\n", #x, ncclGetErrorString(e)); std::exit(4); } } while (0)
+#define CUDA(x) do { auto callStatus_ = (x); if (callStatus_ != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", #x, cudaGetErrorString(callStatus_)); std::exit(3); } } while (0)
+#define NCCL(x) do { auto callStatus_ = (x); if (callStatus_ != ncclSuccess) { std::fprintf(stderr, "%s: %s\n", #x, ncclGetErrorString(callStatus_)); std::exit(4); } } while (0)
 
 namespace experiment {
 struct Rank {

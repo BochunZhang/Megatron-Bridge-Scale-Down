@@ -48,6 +48,7 @@ Clocks clocks() {
   CUDA(cudaSetDevice(0));
   Clocks host{};
   CUDA(cudaMemset(extra[0].ping,0,sizeof(host)));
+  CUDA(cudaStreamSynchronize(nullptr));
   for (int i=1;i<N;++i) {
     CUDA(cudaSetDevice(i));
     echo<<<1,1,0,team[i].bg>>>(extra[i].ping+i);
