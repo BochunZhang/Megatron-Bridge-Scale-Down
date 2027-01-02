@@ -100,6 +100,7 @@ for case_name in "$@"; do
         cp4) cp=4 seq=16384 ;;
         moe)
             ep=4 avg=false
+            export NVTE_CUTEDSL_FUSED_GROUPED_MLP=1
             recipe=qwen35_text_35b_a3b_pretrain_4gpu_gb200_bf16_fsdp1_config
             extra=(model.num_moe_experts=8 model.moe_layer_freq=1 model.moe_router_topk=8
                 model.moe_token_dispatcher_type=flex model.moe_flex_dispatcher_backend=ncclep
