@@ -15,7 +15,7 @@ def select(directory: Path) -> int:
     with (directory / "sweep.csv").open("w") as output:
         writer = csv.writer(output)
         writer.writerow(["ctas", "variant", "rx_GBs", "tx_GBs", "min_GBs", "kernel_us"])
-        for count in (4, 8, 10, 12, 16, 20, 24, 32):
+        for count in (4, 8, 10, 12):
             (path,) = directory.glob(f"mbarrier-4-0-c{count}-*.zip")
             with ZipFile(path) as archive:
                 if archive.read("exit.rc").strip() != b"0":

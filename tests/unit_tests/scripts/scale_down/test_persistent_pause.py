@@ -109,3 +109,35 @@ def test_paired_matrix(tmp_path):
     assert result.stdout.count("mbarrier=1") == 5
     assert "case=bandwidth" in result.stdout
     assert subprocess.run([*command, "--mbarrier"], env=env, cwd=tmp_path, check=False).returncode == 2
+
+
+def test_mbarrier_tile_coverage(tmp_path):
+    source = r"""
+#include "sync_layout.h"
+#include <cassert>
+int main() {
+  for (unsigned rank=0; rank<4; ++rank) {
+    unsigned visits[Bytes/Tile]{};
+    for (unsigned block=0; block<Ctas; ++block)
+      for (unsigned pair=0; pair<Pairs; ++pair)
+        for (unsigned step=0; step<stepsForCta(block); ++step)
+          ++visits[tileIndex(rank,block,pair,step)];
+    for (unsigned n: visits) assert(n==1);
+  }
+}
+"""
+    binary = tmp_path / "coverage"
+    layout = ROOT / "04-motivation/07-ag-rs-sync"
+    for count in (4, 8, 10, 12):
+        command = ["c++", "-std=c++17", "-DUSE_MBARRIER=1", f"-DAGRS_SYNC_CTAS={count}", "-I", str(layout)]
+        subprocess.run([*command, "-x", "c++", "-", "-o", str(binary)], input=source, text=True, check=True)
+        subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize("count", [10, 12])
+def test_mbarrier_cta_propagation(count, tmp_path):
+    env = dict(os.environ, GPUS="4", NODE_RANK="0", DRY_RUN="1", MBARRIER_CTAS=str(count))
+    command = ["bash", str(SCENARIOS / "suite.sh"), "--mbarrier"]
+    result = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.count(f"ctas={count}\n") == 5
+    assert subprocess.run(command, env={**env, "MBARRIER_CTAS": "13"}, cwd=tmp_path, check=False).returncode == 2

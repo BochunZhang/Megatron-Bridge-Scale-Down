@@ -15,7 +15,7 @@ finish() {
     echo "Saved $name.zip"
 }
 trap finish EXIT
-for c in 4 8 10 12 16 20 24 32; do
+for c in 4 8 10 12; do
     echo "Measuring $c CTAs"
     log="$ARCHIVE_DIR/cta-$c.log"
     if ! MBARRIER_CTAS="$c" bash "$here/run.sh" bandwidth --mbarrier >"$log" 2>&1; then

@@ -6,4 +6,4 @@
 
 ### 可选的四卡融合测试
 
-GB200 入口加 `--mbarrier` 可切换到 4 CTA、每 CTA 8 对 AG/RS warp 和 1 个控制 warp 的融合测试。[命令、独立功能范围及带宽对照](../../05-desgin-scenario/README.md#融合-ag--rs-的---mbarrier-模式)。
+GB200 入口加 `--mbarrier` 可切换到默认 10 CTA、每 CTA 8 对 AG/RS warp 和 1 个控制 warp 的融合测试。[命令、独立功能范围及带宽对照](../../05-desgin-scenario/README.md#融合-ag--rs-的---mbarrier-模式)。

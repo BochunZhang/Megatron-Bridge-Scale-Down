@@ -12,11 +12,10 @@ constexpr unsigned Pairs = 8, Threads = Pairs * 64, Tile = 4096, Bytes = 128u <<
 constexpr unsigned Steps = Bytes / (Tile * Pairs * Ctas);
 constexpr unsigned Stride = 32, Points = Steps / Stride;
 #if defined(USE_MBARRIER) && USE_MBARRIER
-static_assert(Ctas >= 1 && Ctas <= 32);
+static_assert(Ctas >= 1 && Ctas <= 12);
 #else
 static_assert(Ctas == 1 || Ctas == 4);
 static_assert(Steps * Ctas * Pairs * Tile == Bytes && Steps % Stride == 0);
-
 #endif
 
 // Each CTA owns eight adjacent tiles per step. Distribute the final

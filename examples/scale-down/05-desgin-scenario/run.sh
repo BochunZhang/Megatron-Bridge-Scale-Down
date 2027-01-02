@@ -32,8 +32,8 @@ if (( isolated )); then
     stage="05-design/$label"
 fi
 if (( mb )); then layout=mbarrier; fi
-ctas=${MBARRIER_CTAS:-4}
-[[ $ctas =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || { echo "MBARRIER_CTAS must be 1..32" >&2; exit 2; }
+ctas=${MBARRIER_CTAS:-10}
+[[ $ctas =~ ^([1-9]|1[0-2])$ ]] || { echo "MBARRIER_CTAS must be 1..12" >&2; exit 2; }
 policy=${BITMAP_01:-1}
 [[ $policy =~ ^[01]$ ]] || exit 2
 mib=${BROADCAST_MIB:-128}

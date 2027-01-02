@@ -33,6 +33,8 @@ bash "$d/05-desgin-scenario/run.sh" bandwidth --mbarrier
 
 以上五步也可一次运行 `bash examples/scale-down/05-desgin-scenario/suite.sh --mbarrier`。三个场景子目录各自的 run.sh 和 compare.sh 也接受 --mbarrier。DRY_RUN=1 只预览。独立 01 测一次全局置位与恢复，采用 spin 末尾写入，不包含原 A–E 注入矩阵。独立 02 和 03 只轮询本地请求。独立测试用 100 µs 占位核且不等待停发 ACK，另采一轮带宽。三个前台场景共用三合一控制器。
 
-[配对实现](paired.cuh) 复用 07 的 tileIndex、读写和 release/acquire 指令，按 08 的布局使用 4 CTA，每 CTA 有 8 对 AG/RS warp 加 1 个控制 warp（544 线程）。每方向每卡 128 MiB 分片，两套独立输入输出。每对在 4 KiB tile 读后写前汇合，不做逐轮 CTA 同步。AG leader 将决定写入交替的两个共享槽，两个 leader 在同一 phase 取同一决定。普通暂停保留已读寄存器，恢复后继续写。让出时先写完当前 tile，再保存下一步，重新 launch 后重新初始化 mbarrier，按相对断点的步数从 parity 0 开始。每次验证两个方向完整输出、同对断点和续传步号一致、全部 64 个通信 warp 最终各完成 1024 步。停发时间不表示链路排空。
+[配对实现](paired.cuh) 复用 07 的 tileIndex、读写和 release/acquire 指令，默认 10 CTA，MBARRIER_CTAS 可指定 1–12，每 CTA 有 8 对 AG/RS warp 加 1 个控制 warp（544 线程）。每方向每卡 128 MiB 分片，两套独立输入输出。每对在 4 KiB tile 读后写前汇合，不做逐轮 CTA 同步。AG leader 将决定写入交替的两个共享槽，两个 leader 在同一 phase 取同一决定。普通暂停保留已读寄存器，恢复后继续写。让出时先写完当前 tile，再保存下一步，重新 launch 后重新初始化 mbarrier，按相对断点的步数从 parity 0 开始。每次验证两个方向完整输出、同对断点和续传步号一致、每个通信 warp 完成分配给所属 CTA 的步数。停发时间不表示链路排空。
 
 融合输出用 ag_rs 标识。独立模式 trial=2，start_ns 只有在 02 中才表示让出 SM 的时间上界。带宽采用同一采样口径，raw 和 loads 分别为 07 原始 512 线程无汇合与有汇合路径，quiet 和 trace 为 544 线程 mbarrier 控制器无探针与有探针。raw 对 loads 可看配对代价，loads 对 quiet 包含增加一个 warp 和轮询的综合影响。结果名以 mbarrier 开头，带有场景编号和独立模式编号，config.txt 记录实际开关。
+
+四卡用 `bash examples/scale-down/05-desgin-scenario/sweep.sh` 测 4、8、10、12 CTA，按 trace 两方向中位带宽的较小值选档，然后执行独立和场景测试。固定 128 MiB 分片，每 CTA 处理 floor(4096 / CTA 数) 步，前 4096 % CTA 数个 CTA 各多一步。同一对 warp 的步数始终相同。单独执行 `MBARRIER_CTAS=12 bash examples/scale-down/05-desgin-scenario/suite.sh --mbarrier` 可指定 12 CTA。
