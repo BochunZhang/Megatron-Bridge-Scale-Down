@@ -102,12 +102,11 @@ for case_name in "$@"; do
             # Top-8 of eight always routes every token to both local experts.
             # Four ranks x 4096 tokens x two experts = 32768 slots per rank.
             ep=4 avg=false
-            export NVTE_CUTEDSL_FUSED_GROUPED_MLP=1
             recipe=qwen35_text_35b_a3b_pretrain_4gpu_gb200_bf16_fsdp1_config
             extra=(model.num_moe_experts=8 model.moe_layer_freq=1 model.moe_router_topk=8
                 model.moe_token_dispatcher_type=flex model.moe_flex_dispatcher_backend=ncclep
                 model.moe_flex_dispatcher_num_sms=null model.moe_expert_rank_capacity_factor=1.0
-                model.moe_ncclep_static_shape=true model.use_transformer_engine_op_fuser=true
+                model.moe_ncclep_static_shape=true model.use_transformer_engine_op_fuser=false
                 model.moe_grouped_gemm=true model.moe_pad_expert_input_to_capacity=false) ;;
         *) exit 2 ;;
     esac
