@@ -21,6 +21,25 @@ struct Args {
   Control* log;
 };
 
+// Match the 01-bitmap controller experiment. The bit is a level signal only,
+// never a release/acquire transport for data or checkpoint metadata.
+__device__ inline unsigned observe(pp::Control c,bool& published,bool parked) {
+  if constexpr (!BITMAP_01) return pp::poll<true>(c,published,parked);
+  unsigned local=pp::readCounter(&c.requests->local);
+  bool global=pp::readCounter(&c.requests->global)!=0;
+  if (!blockIdx.x && global!=published) {
+    Time bit=1ull<<c.rank;
+    if (global)
+      asm volatile("multimem.red.relaxed.sys.global.or.b64 [%0],%1;" :: "l"(c.multicast),"l"(bit) : "memory");
+    else
+      asm volatile("multimem.red.relaxed.sys.global.and.b64 [%0],%1;" :: "l"(c.multicast),"l"(~bit) : "memory");
+    published=global;
+  }
+  Time mask;
+  asm volatile("ld.volatile.global.u64 %0,[%1];" : "=l"(mask) : "l"(c.mask) : "memory");
+  return pp::decide(local,global,mask);
+}
+
 // One controller per CTA. Only controller zero owns this rank's multicast bit.
 // A yield is latched until all workers have checkpointed and the launch exits.
 template<bool RS, bool Trace>
@@ -38,7 +57,7 @@ __global__ void unified(ncclDevComm_t dev, uint4* local, uint4* multi, Args args
       bool published=blockIdx.x==0 && s->published;
       unsigned prev=pp::Run;
       do {
-        unsigned current=pp::poll<true>(control,published,prev==pp::Pause);
+        unsigned current=observe(control,published,prev==pp::Pause);
         if (current!=prev) {
           Word(action).store(current,cuda::memory_order_release);
           prev=current;

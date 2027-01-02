@@ -12,6 +12,8 @@ case "$label" in
     03-sm-checkpoint) id=3 ;;
     *) exit 2 ;;
 esac
+policy=${BITMAP_01:-1}
+[[ $policy =~ ^[01]$ ]] || exit 2
 mib=${BROADCAST_MIB:-128}
 [[ $mib =~ ^(16|32|64|128|256)$ ]] || exit 2
 n=${REPEATS:-30}
@@ -35,8 +37,8 @@ cd "$out"
 echo "$out"
 trap 'echo $? >exit.rc' EXIT
 sha256sum "$here"/*.{cu,cuh,py,sh} "$here"/../05-design/{warp-control,persistent-kernel-with-pause}/*.cuh "$here"/../05-design/persistent-kernel-with-pause/state.h "$sdk/lib/libnccl.so.2" >inputs.txt
-echo "BROADCAST_MIB=$mib DELAY_NS=$delay REPEATS=$n" >config.txt
-nvcc -std=c++17 -O3 -arch=sm_100 -DBROADCAST_MIB="$mib" -DCHECKPOINT=0 -DDELAY_NS="$delay" -I"$sdk/include" "$here/scenario.cu" -L"$sdk/lib" -lnccl -L"$CUDA_HOME/lib64/stubs" -lcuda -lcublas -o bench 2>&1 | tee build.log
+echo "BITMAP_01=$policy BROADCAST_MIB=$mib DELAY_NS=$delay REPEATS=$n" >config.txt
+nvcc -std=c++17 -O3 -arch=sm_100 -DBITMAP_01="$policy" -DBROADCAST_MIB="$mib" -DCHECKPOINT=0 -DDELAY_NS="$delay" -I"$sdk/include" "$here/scenario.cu" -L"$sdk/lib" -lnccl -L"$CUDA_HOME/lib64/stubs" -lcuda -lcublas -o bench 2>&1 | tee build.log
 timeout 300 ./bench "$n" "$id" 2>&1 | tee timing.log
 python3 "$here/report.py" "$n" "$id" | tee summary.txt
 echo 0 >exit.rc
