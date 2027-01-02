@@ -69,8 +69,8 @@ stage() {
         "${extra[@]}"
     )
     printf '%q ' "${args[@]}" > "$dir/command.txt"
-    uv run --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
-        env LD_PRELOAD="$preload" "$root/.venv/bin/python" "${args[@]}" 2>&1 | tee "$dir/train.log"
+    uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
+        env LD_PRELOAD="$preload" "${VIRTUAL_ENV:?}/bin/python" "${args[@]}" 2>&1 | tee "$dir/train.log"
 }
 if (( ! $# )); then set -- dense cp2 moe; fi
 for case_name in "$@"; do
@@ -90,7 +90,7 @@ for case_name in "$@"; do
     esac
     case_dir="$out/$case_name"
     stage inventory 10 "inventory:$case_dir/r{rank}.json"
-    uv run --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
+    uv run --active --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
         --match 'gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|flash|fmha' --repeats 3 --threshold 0.05
     stage measure 24 "$case_dir/r{rank}.measure.json"
     stage apply 10 "$case_dir/r{rank}.measure.policy.json"
