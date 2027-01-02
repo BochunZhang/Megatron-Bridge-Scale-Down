@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 cd "$here/../../../.."
-dir="results/scale-down/05-design/02-sm-checkpoint/compare-$(date +%Y%m%d-%H%M%S)-$$"
+dir="results/scale-down/05-design/legacy-cta/compare-$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$dir"
 echo "Results $dir"
 export GPUS=${GPUS:-4}

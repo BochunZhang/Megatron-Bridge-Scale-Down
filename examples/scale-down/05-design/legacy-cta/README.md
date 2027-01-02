@@ -5,13 +5,13 @@
 ```bash
 export GPUS=2 REPEATS=30 DELAY_NS=20000 ARCH=sm_100
 d=examples/scale-down
-bash "$d/05-design/02-sm-checkpoint/run.sh"
+bash "$d/05-design/legacy-cta/run.sh"
 bash "$d/05-desgin-scenario/01-local-pause/run.sh"
 bash "$d/05-desgin-scenario/02-global-pause/run.sh"
 bash "$d/05-desgin-scenario/03-sm-checkpoint/run.sh"
 ```
 
-可加 DRY_RUN=1 预览，OUT 指定新的结果目录。默认目录为 results/scale-down/05-design/02-sm-checkpoint 下的独立子目录。每个操作预热一次，再重复采样。每卡 128 MiB 分片，分别执行 BF16 AG、RS，每卡 2 CTA，每 CTA 1 控制 warp 和 7 数据 warp，每轮每线程最多 8 个 16 B pack。布局固定，未使用 NCCL 自动选型。
+可加 DRY_RUN=1 预览，OUT 指定新的结果目录。默认目录为 results/scale-down/05-design/legacy-cta 下的独立子目录。每个操作预热一次，再重复采样。每卡 128 MiB 分片，分别执行 BF16 AG、RS，每卡 2 CTA，每 CTA 1 控制 warp 和 7 数据 warp，每轮每线程最多 8 个 16 B pack。布局固定，未使用 NCCL 自动选型。
 
 ## 时序与验收
 
@@ -44,7 +44,7 @@ samples.csv 每行对应一个通过校验的样本。只比较 rank 0 的 %glob
 单项脚本默认 VARIANT=parallel8。运行整组对照时，compare.sh 默认用四卡顺次执行五个版本，也可按参数挑选。每个版本执行上述四个场景，结果放到独立目录，最后在仓库根目录生成 ZIP。
 
 ```bash
-bash examples/scale-down/05-design/02-sm-checkpoint/compare.sh base8 fast8 parallel8
+bash examples/scale-down/05-design/legacy-cta/compare.sh base8 fast8 parallel8
 ```
 
 | VARIANT | 每线程每轮 pack 数 | 传输和控制 |
