@@ -189,20 +189,26 @@ template<bool RS> void sweep(int n,int selected,FILE* out) {
   }
   each([](Rank& r,int){ CUDA(cudaGraphExecDestroy(r.native)); });
 }
+#include "bandwidth.cuh"
 } // namespace experiment
 
 int main(int argc,char** argv) {
   using namespace experiment;
   REQUIRE(argc==3);
   int n=std::atoi(argv[1]),selected=std::atoi(argv[2]);
-  REQUIRE(n>0 && selected>=0 && selected<=3);
-  FILE* out=std::fopen("samples.csv","wx");
-  REQUIRE(out);
-  std::fputs("scenario,op,sample,ctas,trial,foreground_ns,start_ns,local_stop_ns,stop_lo_ns,stop_hi_ns,first_lo_ns,all_hi_ns,bg_cta0_ns\n",out);
+  REQUIRE(n>0 && selected>=0 && selected<=4);
   init();
-  sweep<false>(n,selected,out);
-  sweep<true>(n,selected,out);
-  REQUIRE(!std::fclose(out));
+  if (selected==4) {
+    bandwidth<false>(n);
+    bandwidth<true>(n);
+  } else {
+    FILE* out=std::fopen("samples.csv","wx");
+    REQUIRE(out);
+    std::fputs("scenario,op,sample,ctas,trial,foreground_ns,start_ns,local_stop_ns,stop_lo_ns,stop_hi_ns,first_lo_ns,all_hi_ns,bg_cta0_ns\n",out);
+    sweep<false>(n,selected,out);
+    sweep<true>(n,selected,out);
+    REQUIRE(!std::fclose(out));
+  }
   CUDA(cudaSetDevice(0));
   REQUIRE(cublasDestroy(blas)==CUBLAS_STATUS_SUCCESS);
   each([](Rank& r,int i){

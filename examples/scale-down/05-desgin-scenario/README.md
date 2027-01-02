@@ -13,3 +13,7 @@
 samples.csv 中 trial 0/1/2 对应独跑、并发、控制。foreground_ns 为前台前后两个打点的窗口，包含调度间隔。start_ns 自发信号前到前台前置打点，03 用它作为让出 SM 的上界。local_stop_ns 为本卡最后一个 warp 停发，不能证明链路排空。stop_lo_ns、stop_hi_ns 为所有目标 warp 停发估计区间。first_lo_ns 和 all_hi_ns 从清位前到恢复后首个和全部 warp 发完首块的估计下界和上界。02 用回放前后各 32 次握手的最小 RTT 区间包络估计跨卡偏移，其他场景使用本卡时间。bg_cta0_ns 仅为信号至本卡 CTA 0 数据结束的相对时间。所有时间字段以 ns 存储，summary.txt 按 µs 报中位数。ZIP 在仓库根目录，原始目录在 results/scale-down/05-desgin-scenario 下。
 
 默认 BITMAP_01=1 复用 01 的 relaxed.sys 组播与 volatile 副本读取，不使用显式 alias fence。这是电平控制实验，不提供对其他数据的发布保证，也未证明所有架构上的别名一致性。BITMAP_01=0 使用带 alias fence 的 release 组播路径。compare.sh 先运行默认全组，再以 16 MiB 前台广播单独复测全局暂停。若前台先结束、停发过晚或有 warp 漏看请求，保留失败目录，不算作通过。
+
+## 三合一带宽
+
+`bash examples/scale-down/05-desgin-scenario/run.sh bandwidth` 在同一进程内按 NCCL、quiet、trace 的顺序交替回放。quiet 关闭时间戳和就绪计数，trace 使用三个场景实际调用的内核。两者均保留全部控制逻辑，不发送请求，不启动前台负载。按 02/03 的口径统计 GPU 0 NVLink RX、TX 用户数据，保留原始 Nsight 报告于开发机。归档中 bandwidth.csv 每行对应一次回放，kernel_ns 为完整内核时长，带宽使用完整落入内核的采样区间。

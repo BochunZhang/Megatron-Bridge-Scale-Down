@@ -7,6 +7,7 @@ root=$(cd "$here/../../.." && pwd -P)
 label=${1:-all}
 case "$label" in
     all) id=0 ;;
+    bandwidth) id=4 ;;
     01-local-pause) id=1 ;;
     02-global-pause) id=2 ;;
     03-sm-checkpoint) id=3 ;;
@@ -39,8 +40,18 @@ trap 'echo $? >exit.rc' EXIT
 sha256sum "$here"/*.{cu,cuh,py,sh} "$here"/../05-design/{warp-control,persistent-kernel-with-pause}/*.cuh "$here"/../05-design/persistent-kernel-with-pause/state.h "$sdk/lib/libnccl.so.2" >inputs.txt
 echo "BITMAP_01=$policy BROADCAST_MIB=$mib DELAY_NS=$delay REPEATS=$n" >config.txt
 nvcc -std=c++17 -O3 -arch=sm_100 -DBITMAP_01="$policy" -DBROADCAST_MIB="$mib" -DCHECKPOINT=0 -DDELAY_NS="$delay" -I"$sdk/include" "$here/scenario.cu" -L"$sdk/lib" -lnccl -L"$CUDA_HOME/lib64/stubs" -lcuda -lcublas -o bench 2>&1 | tee build.log
-timeout 300 ./bench "$n" "$id" 2>&1 | tee timing.log
-python3 "$here/report.py" "$n" "$id" | tee summary.txt
+if [[ $id == 4 ]]; then
+    nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
+    [[ -x $nsys ]] || nsys=nsys
+    timeout 300 "$nsys" profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node \
+        --gpu-metrics-devices=0 --gpu-metrics-frequency=100000 \
+        --gpu-metrics-set="file:$root/examples/gb200/nvls-fused-ag-rs/gb200-nvlink-bytes.config" \
+        --export=sqlite --stats=false -o counters ./bench "$n" "$id" 2>&1 | tee profile.log
+    python3 "$here/../05-design/warp-control/report.py" counters.sqlite "$n" unified | tee summary.txt
+else
+    timeout 300 ./bench "$n" "$id" 2>&1 | tee timing.log
+    python3 "$here/report.py" "$n" "$id" | tee summary.txt
+fi
 echo 0 >exit.rc
 zip -q "$root/$name.zip" *.csv *.txt *.log exit.rc
 echo "Saved $name.zip"

@@ -17,10 +17,12 @@ def require(ok: bool, detail: object) -> None:
         raise ValueError(detail)
 
 
-def report(path: str, n: int) -> None:
+def report(path: str, n: int, unified: bool = False) -> None:
     """Compare matched NCCL and worker kernels on GPU zero."""
-    with open("timing.csv") as f:
-        timing = list(csv.DictReader(f))
+    variants = ("nccl", "quiet", "trace") if unified else ("nccl", "worker")
+    if not unified:
+        with open("timing.csv") as f:
+            timing = list(csv.DictReader(f))
     db = sqlite3.connect(path)
     names = {}
     for kind, metric, name in db.execute("SELECT typeId,metricId,metricName FROM TARGET_INFO_GPU_METRICS"):
@@ -37,26 +39,34 @@ def report(path: str, n: int) -> None:
                 )
             )
             counters[direction, packet] = times, values
-    kernels = db.execute("""
+    kernels = db.execute(
+        """
         SELECT k.start,k.end,k.gridX,k.blockX,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k
         JOIN StringIds s ON s.id=k.demangledName WHERE k.deviceId=0
-        AND (s.value LIKE '%warpCollective%' OR s.value LIKE '%ncclSymkDevKernel%') ORDER BY k.start
-    """).fetchall()
-    require(len(kernels) == 4 * (n + 1), (len(kernels), kernels[:4]))
+        AND (s.value LIKE ? OR s.value LIKE '%ncclSymkDevKernel%') ORDER BY k.start
+    """,
+        ("%unified%" if unified else "%warpCollective%",),
+    ).fetchall()
+    require(len(kernels) == 2 * len(variants) * (n + 1), (len(kernels), kernels[:4]))
     with open("bandwidth.csv", "w") as f:
         writer = csv.writer(f)
         writer.writerow(["op", "variant", "sample", "ctas", "kernel_ns", "rx_GBs", "tx_GBs", "samples"])
         for op, target in (("ag", "AllGather_STMC"), ("rs", "ReduceScatter_LDMC")):
-            rows = [r for r in timing if r["op"] == op]
-            require(len(rows) == n, op)
-            for col in ("stop_ns", "exit_ns", "first_issue_ns", "all_issue_ns"):
-                data = sorted(int(r[col]) for r in rows)
-                logging.info("%s %s p50=%s p95=%s", op, col, median(data), data[math.ceil(0.95 * n) - 1])
+            expected = kernels[0][2]
+            if not unified:
+                rows = [r for r in timing if r["op"] == op]
+                require(len(rows) == n, op)
+                for col in ("stop_ns", "exit_ns", "first_issue_ns", "all_issue_ns"):
+                    data = sorted(int(r[col]) for r in rows)
+                    logging.info("%s %s p50=%s p95=%s", op, col, median(data), data[math.ceil(0.95 * n) - 1])
+                expected = int(rows[0]["blocks"])
             for sample in range(-1, n):
-                for variant in ("nccl", "worker"):
+                for variant in variants:
                     start, end, blocks, threads, name = kernels.pop(0)
-                    require((target if variant == "nccl" else "warpCollective") in name, name)
-                    require(threads == 512 and blocks == int(rows[0]["blocks"]), (name, blocks, threads))
+                    require(
+                        (target if variant == "nccl" else "unified" if unified else "warpCollective") in name, name
+                    )
+                    require(threads == 512 and blocks == expected, (name, blocks, threads))
                     if sample < 0:
                         logging.info("%s %s CTA=%s", op, name[:120], blocks)
                         continue
@@ -75,7 +85,7 @@ def report(path: str, n: int) -> None:
     with open("bandwidth.csv") as f:
         results = list(csv.DictReader(f))
     for op in ("ag", "rs"):
-        for variant in ("nccl", "worker"):
+        for variant in variants:
             rows = [r for r in results if (r["op"], r["variant"]) == (op, variant)]
             rates = [median(float(r[c]) for r in rows) for c in ("rx_GBs", "tx_GBs")]
             logging.info("%s %s RX %.2f TX %.2f GB/s", op, variant, *rates)
@@ -83,4 +93,4 @@ def report(path: str, n: int) -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
-    report(sys.argv[1], int(sys.argv[2]))
+    report(sys.argv[1], int(sys.argv[2]), sys.argv[3:] == ["unified"])
