@@ -31,7 +31,7 @@ cd "$out"
 echo "$out"
 trap 'echo $? >exit.rc' EXIT
 sha256sum "$here"/*.{cu,cuh,py,sh} "$sdk/lib/libnccl.so.2" >inputs.txt
-nvcc -std=c++17 -O3 -arch=sm_100 -DCHECKPOINT="$checkpoint" -DDELAY_NS="$delay" -I"$sdk/include" "$here/bench.cu" -L"$sdk/lib" -lnccl -o bench 2>&1 | tee build.log
+nvcc -std=c++17 -O3 -arch=sm_100 -DCHECKPOINT="$checkpoint" -DDELAY_NS="$delay" -I"$sdk/include" "$here/bench.cu" -L"$sdk/lib" -lnccl -L"$CUDA_HOME/lib64/stubs" -lcuda -o bench 2>&1 | tee build.log
 timeout 180 ./bench "$n" 1 2>&1 | tee timing.log
 timeout 240 "$nsys" profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node \
     --gpu-metrics-devices=0 --gpu-metrics-frequency=100000 \

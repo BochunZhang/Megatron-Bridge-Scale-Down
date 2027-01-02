@@ -11,12 +11,14 @@ import sys
 from statistics import median
 
 
-def require(ok, detail):
+def require(ok: bool, detail: object) -> None:
+    """Reject incomplete measurements."""
     if not ok:
         raise ValueError(detail)
 
 
-def report(path, n):
+def report(path: str, n: int) -> None:
+    """Compare matched NCCL and worker kernels on GPU zero."""
     with open("timing.csv") as f:
         timing = list(csv.DictReader(f))
     db = sqlite3.connect(path)

@@ -16,9 +16,9 @@ SCENARIOS = ROOT / "05-desgin-scenario"
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("case", ["latency", "01-local-pause", "02-global-pause", "03-sm-checkpoint"])
+@pytest.mark.parametrize("case", ["latency", "local", "01-local-pause", "02-global-pause", "03-sm-checkpoint"])
 def test_launch(case, tmp_path):
-    path = DESIGN / "02-sm-checkpoint" if case == "latency" else SCENARIOS / case
+    path = {"latency": DESIGN / "02-sm-checkpoint", "local": DESIGN / "03-local-pause"}.get(case, SCENARIOS / case)
     env = dict(os.environ, DRY_RUN="1", GPUS="4", REPEATS="3", DELAY_NS="5000", ARCH="sm_100")
     command = ["bash", str(path / "run.sh")]
     result = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True, check=True)

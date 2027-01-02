@@ -1,5 +1,6 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+#include <cuda.h>
 #include "worker.cuh"
 #include <algorithm>
 #include <cstdio>
@@ -74,11 +75,11 @@ cudaGraphExec_t finish(cudaStream_t s, Control* ctrl, int* blocks=nullptr) {
     if (type != cudaGraphNodeTypeKernel) continue;
     ++kernels;
     if (blocks) {
-      cudaKernelNodeParams p{};
-      CUDA(cudaGraphKernelNodeGetParams(node, &p));
-      REQUIRE(p.blockDim.x==512 && p.gridDim.x>0 && p.gridDim.x<=MaxBlocks);
-      REQUIRE(!*blocks || *blocks==int(p.gridDim.x));
-      *blocks=p.gridDim.x;
+      CUDA_KERNEL_NODE_PARAMS p{};
+      REQUIRE(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &p)==CUDA_SUCCESS);
+      REQUIRE(p.blockDimX==512 && p.gridDimX>0 && p.gridDimX<=MaxBlocks);
+      REQUIRE(!*blocks || *blocks==int(p.gridDimX));
+      *blocks=p.gridDimX;
     } else {
       cudaKernelNodeAttrValue attr{};
       attr.accessPolicyWindow={ctrl,128,1.f,cudaAccessPropertyPersisting,cudaAccessPropertyNormal};
