@@ -72,6 +72,11 @@ stage() {
     uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
         env LD_PRELOAD="$preload" "${VIRTUAL_ENV:?}/bin/python" "${args[@]}" 2>&1 | tee "$dir/train.log"
 }
+if [[ ${1:-} == --reuse ]]; then
+    REUSE_RUN=${2:?prior run name}
+    [[ $REUSE_RUN =~ ^static-[0-9]+-[0-9]+-[0-9]+$ ]] || exit 2
+    shift 2
+fi
 if (( ! $# )); then set -- dense cp2 moe; fi
 for case_name in "$@"; do
     cp=1 ep=1 seq=4096 avg=true extra=()
