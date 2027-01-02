@@ -12,7 +12,7 @@ struct Extra {
   cudaGraphExec_t background[3]{}, foreground[3]{};
 };
 Extra extra[N];
-constexpr size_t Bytes=Count*sizeof(float), Window=Bytes+(2<<20);
+constexpr size_t Bytes=BroadcastCount*sizeof(float), Window=Bytes+(2<<20);
 cublasHandle_t blas;
 
 void syncAll() {
@@ -151,6 +151,9 @@ void run(bool rs,int blocks,Scenario op,Trial trial,int sample,FILE* out) {
       REQUIRE(p.stopped && p.stopped<p.issued && p.next>w && p.next<Tiles);
       REQUIRE(p.next==p.restart && (p.next-w)%stride==0);
       if (!i) {
+        if (!(sent<=p.stopped && p.stopped<resume && resume<=p.issued))
+          std::fprintf(stderr,"sample=%d warp=%d sent=%llu start=%llu stopped=%llu resume=%llu issue=%llu\n",
+                       sample,w,sent,beginAt,p.stopped,resume,p.issued);
         REQUIRE(sent<=p.stopped && p.stopped<resume && resume<=p.issued);
         localStop=std::max(localStop,p.stopped);
       }

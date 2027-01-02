@@ -9,7 +9,7 @@ namespace experiment {
 namespace pp = persistent_pause;
 enum Scenario { Local=1, Global, Yield };
 enum Trial { Solo, Concurrent, Controlled };
-constexpr int Side=2048, Count=Side*Side;
+constexpr int Side=2048, Count=Side*Side, BroadcastCount=BROADCAST_MIB*1024*1024/4;
 struct alignas(128) Shared {
   pp::Requests requests;
   Time mask;
@@ -125,7 +125,7 @@ __global__ void rmsNorm(const float* x, float* y) {
   for (int j = lane; j < Side; j += 256) y[base + j] = x[base + j] * scale;
 }
 __global__ void broadcast(const float* x, float* mc) {
-  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < Count / 4; j += gridDim.x * blockDim.x) {
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < BroadcastCount / 4; j += gridDim.x * blockDim.x) {
     uint4 v = reinterpret_cast<const uint4*>(x)[j];
     asm volatile("multimem.st.global.v4.f32 [%0], {%1,%2,%3,%4};"
                  :: "l"(mc + 4 * j), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -135,11 +135,11 @@ __global__ void broadcast(const float* x, float* mc) {
 __global__ void checkForeground(float* y,Scenario op,unsigned* errors) {
   asm volatile("fence.proxy.alias;" ::: "memory");
   float target=op==Global?2.f:op==Local?rsqrtf(1.f+2.5e-7f):4.f*Side;
-  for (int j=blockIdx.x*blockDim.x+threadIdx.x;j<Count;j+=gridDim.x*blockDim.x)
+  for (int j=blockIdx.x*blockDim.x+threadIdx.x;j<(op==Global?BroadcastCount:Count);j+=gridDim.x*blockDim.x)
     if (!(fabsf(y[j]-target)<1.e-5f)) atomicAdd(errors,1u);
 }
 __global__ void fill(float* x) {
-  for (int j=blockIdx.x*blockDim.x+threadIdx.x;j<Count;j+=gridDim.x*blockDim.x) x[j]=2.f;
+  for (int j=blockIdx.x*blockDim.x+threadIdx.x;j<BroadcastCount;j+=gridDim.x*blockDim.x) x[j]=2.f;
 }
 constexpr int Pings=32;
 constexpr uint64_t Timeout=2000000000ull;
