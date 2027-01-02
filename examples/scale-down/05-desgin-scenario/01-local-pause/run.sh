@@ -3,4 +3,4 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
-exec bash "$here/../../05-design/legacy-cta/run.sh" "${here##*/}" "$@"
+exec bash "$here/../run.sh" "${here##*/}" "$@"
