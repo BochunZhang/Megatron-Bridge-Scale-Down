@@ -79,3 +79,33 @@ int main() {
     command = ["c++", "-std=c++17", "-I", str(DESIGN / "persistent-kernel-with-pause"), "-x", "c++", "-"]
     subprocess.run([*command, "-o", str(binary)], input=code, text=True, check=True)
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize(
+    ("script", "isolated"),
+    [
+        (DESIGN / "01-bitmap/gb200.sh", 2),
+        (DESIGN / "02-sm-checkpoint/run.sh", 3),
+        (DESIGN / "03-local-pause/run.sh", 1),
+        (SCENARIOS / "01-local-pause/run.sh", 0),
+        (SCENARIOS / "02-global-pause/run.sh", 0),
+        (SCENARIOS / "03-sm-checkpoint/run.sh", 0),
+        (SCENARIOS / "run.sh", 0),
+    ],
+)
+def test_paired_route(script, isolated, tmp_path):
+    env = dict(os.environ, GPUS="4", NNODES="1", NODE_RANK="0", DRY_RUN="1")
+    result = subprocess.run(
+        ["bash", str(script), "--mbarrier"], env=env, cwd=tmp_path, capture_output=True, text=True, check=True
+    )
+    assert f"mbarrier=1 isolated={isolated}" in result.stdout
+    assert not list(tmp_path.iterdir())
+
+
+def test_paired_matrix(tmp_path):
+    env = dict(os.environ, GPUS="4", NODE_RANK="0", DRY_RUN="1")
+    command = ["bash", str(SCENARIOS / "suite.sh"), "--mbarrier"]
+    result = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.count("mbarrier=1") == 5
+    assert "case=bandwidth" in result.stdout
+    assert subprocess.run([*command, "--mbarrier"], env=env, cwd=tmp_path, check=False).returncode == 2

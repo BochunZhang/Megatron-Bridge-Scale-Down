@@ -119,3 +119,7 @@ bash examples/scale-down/05-design/01-bitmap/simplify.sh
 ## 复算
 
 解压 ZIP 后先在解压目录执行 `sha256sum -c contents.sha256`，再从 Bridge 根目录运行 `python3 examples/scale-down/05-design/01-bitmap/measure.py analyze /path/to/extracted-copy`。复算会重写副本的 `trials.csv`、`summary.csv` 和 `paired.csv`。新包的 `topology.txt` 依次记录总卡数与节点数。兼容此前没有该文件的四卡归档。逐 warp 的 `flag.csv`、每卡的 `events.csv`、计划、日志、SASS 和哈希保留在包内。
+
+### 可选的四卡融合测试
+
+GB200 入口加 `--mbarrier` 可切换到 4 CTA、每 CTA 8 对 AG/RS warp 和 1 个控制 warp 的融合测试。[命令、独立功能范围及带宽对照](../../05-desgin-scenario/README.md#融合-ag--rs-的---mbarrier-模式)。

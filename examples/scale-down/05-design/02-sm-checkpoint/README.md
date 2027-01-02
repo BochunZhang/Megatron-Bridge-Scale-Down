@@ -12,3 +12,7 @@ rank 0 等本卡所有数据 warp 发完第一块，延迟 DELAY_NS（默认 200
 - first_issue_ns 和 all_issue_ns 从清位前到首个和最后一个数据 warp 分别发完恢复后的第一块。02 含重新启动，03 为原地恢复。它们不测物理 SM 分配时刻。
 - bandwidth.csv 交替运行标准 NCCL 和无信号自定义 kernel。直接读取 NCCL Graph 中的 grid 并复用，要求 512 线程和相同 CTA 数。Nsight Systems 检查 STMC/LDMC 和实际 grid。按 GPU 0 的完整 kernel 内采样区间计算 NVLink RX、TX 各方向 Requests + Responses 用户字节除以时间，单位十进制 GB/s，不含协议字节。保留零流量区间，排除跨边界区间。
 - 默认各预热一次，REPEATS=30。原始文件在 results/scale-down/05-design 下对应目录，项目根目录生成仅含结果与日志的 ZIP。旧版 CTA 级实现见 ../legacy-cta。
+
+### 可选的四卡融合测试
+
+GB200 入口加 `--mbarrier` 可切换到 4 CTA、每 CTA 8 对 AG/RS warp 和 1 个控制 warp 的融合测试。[命令、独立功能范围及带宽对照](../../05-desgin-scenario/README.md#融合-ag--rs-的---mbarrier-模式)。

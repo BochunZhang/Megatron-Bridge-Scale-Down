@@ -17,3 +17,22 @@ samples.csv 中 trial 0/1/2 对应独跑、并发、控制。foreground_ns 为�
 ## 三合一带宽
 
 `bash examples/scale-down/05-desgin-scenario/run.sh bandwidth` 在同一进程内按 NCCL、quiet、trace 的顺序交替回放。quiet 关闭时间戳和就绪计数，trace 使用三个场景实际调用的内核。两者均保留全部控制逻辑，不发送请求，不启动前台负载。按 02/03 的口径统计 GPU 0 NVLink RX、TX 用户数据，保留原始 Nsight 报告于开发机。归档中 bandwidth.csv 每行对应一次回放，kernel_ns 为完整内核时长，带宽使用完整落入内核的采样区间。
+
+## 融合 AG + RS 的 --mbarrier 模式
+
+从 Bridge 根目录执行。单机四卡 GB200，默认每项预热一次、正式 30 次。原单方向测试不加参数即可。两种布局的流量与计算量不同，不能用单方向 NCCL 带宽作为融合版的分母。
+
+```bash
+d=examples/scale-down
+bash "$d/05-design/01-bitmap/gb200.sh" --mbarrier
+bash "$d/05-design/02-sm-checkpoint/run.sh" --mbarrier
+bash "$d/05-design/03-local-pause/run.sh" --mbarrier
+bash "$d/05-desgin-scenario/run.sh" --mbarrier
+bash "$d/05-desgin-scenario/run.sh" bandwidth --mbarrier
+```
+
+以上五步也可一次运行 `bash examples/scale-down/05-desgin-scenario/suite.sh --mbarrier`。三个场景子目录各自的 run.sh 和 compare.sh 也接受 --mbarrier。DRY_RUN=1 只预览。独立 01 测一次全局置位与恢复，采用 spin 末尾写入，不包含原 A–E 注入矩阵。独立 02 和 03 只轮询本地请求。独立测试用 100 µs 占位核且不等待停发 ACK，另采一轮带宽。三个前台场景共用三合一控制器。
+
+[配对实现](paired.cuh) 复用 07 的 tileIndex、读写和 release/acquire 指令，按 08 的布局使用 4 CTA，每 CTA 有 8 对 AG/RS warp 加 1 个控制 warp（544 线程）。每方向每卡 128 MiB 分片，两套独立输入输出。每对在 4 KiB tile 读后写前汇合，不做逐轮 CTA 同步。AG leader 将决定写入交替的两个共享槽，两个 leader 在同一 phase 取同一决定。普通暂停保留已读寄存器，恢复后继续写。让出时先写完当前 tile，再保存下一步，重新 launch 后重新初始化 mbarrier，按相对断点的步数从 parity 0 开始。每次验证两个方向完整输出、同对断点和续传步号一致、全部 64 个通信 warp 最终各完成 1024 步。停发时间不表示链路排空。
+
+融合输出用 ag_rs 标识。独立模式 trial=2，start_ns 只有在 02 中才表示让出 SM 的时间上界。带宽采用同一采样口径，raw 和 loads 分别为 07 原始 512 线程无汇合与有汇合路径，quiet 和 trace 为 544 线程 mbarrier 控制器无探针与有探针。raw 对 loads 可看配对代价，loads 对 quiet 包含增加一个 warp 和轮询的综合影响。结果名以 mbarrier 开头，带有场景编号和独立模式编号，config.txt 记录实际开关。

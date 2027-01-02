@@ -14,7 +14,7 @@ for arg in "$@"; do
 done
 label=${label:-all}
 isolated=0
-stage="05-desgin-scenario/$label"
+stage=05-desgin-scenario
 layout=unified
 case "$label" in
     all) id=0 ;;
@@ -49,9 +49,10 @@ export CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_MODULE_LOADING=EAGER NCCL_WIN_ENABLE=
 export NCCL_CUMEM_ENABLE=1 NCCL_SYM_TMA_ENABLE=0 NCCL_SYM_CE_THRESHOLD=9223372036854775807
 export NCCL_SYM_KERNEL='AllGather:AllGather_STMC;ReduceScatter:ReduceScatter_LDMC'
 unset NCCL_SYM_CTAS NCCL_MIN_CTAS NCCL_MAX_CTAS NCCL_ALGO NCCL_PROTO CUDA_LAUNCH_BLOCKING
-name="$layout-$id-$isolated-$(date +%Y%m%d-%H%M%S)-$$"
-out="$root/results/scale-down/${stage%/*}/$name"
-if (( isolated )); then out="$root/results/scale-down/$stage/$name"; fi
+suffix=$id
+if (( mb )); then suffix="$id-$isolated"; fi
+name="$layout-$suffix-$(date +%Y%m%d-%H%M%S)-$$"
+out="$root/results/scale-down/$stage/$name"
 mkdir -p "$(dirname "$out")"
 mkdir "$out"
 cd "$out"
