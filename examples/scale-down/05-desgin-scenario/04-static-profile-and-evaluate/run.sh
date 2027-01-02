@@ -91,7 +91,7 @@ for case_name in "$@"; do
     case_dir="$out/$case_name"
     stage inventory 10 "inventory:$case_dir/r{rank}.json"
     uv run --active --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
-        --match 'gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|flash|fmha' --repeats 3 --threshold 0.05
+        --match 'nvjet|gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|flash|fmha' --repeats 3 --threshold 0.05
     stage measure 24 "$case_dir/r{rank}.measure.json"
     stage apply 10 "$case_dir/r{rank}.measure.policy.json"
 done
