@@ -61,9 +61,9 @@ void setup() {
 }
 
 void begin(cudaStream_t s) { CUDA(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); }
-cudaGraphExec_t finish(cudaStream_t s, Control* ctrl, int* blocks=nullptr) {
-  cudaGraph_t graph;
-  CUDA(cudaStreamEndCapture(s, &graph));
+cudaGraphExec_t finish(cudaStream_t s, Control* ctrl, int* blocks=nullptr, cudaGraph_t captured=nullptr) {
+  cudaGraph_t graph=captured;
+  if (!captured) CUDA(cudaStreamEndCapture(s, &graph));
   size_t count=0;
   CUDA(cudaGraphGetNodes(graph, nullptr, &count));
   std::vector<cudaGraphNode_t> nodes(count);
@@ -100,7 +100,9 @@ template<bool RS> int build() {
     if constexpr (RS) NCCL(ncclReduceScatter(r.full,r.local,Shard/2,ncclBfloat16,ncclSum,r.comm,r.bg));
     else NCCL(ncclAllGather(r.local,r.full,Shard/2,ncclBfloat16,r.comm,r.bg));
   });
-  each([&](Rank& r,int){ r.native=finish(r.bg,nullptr,&blocks); });
+  cudaGraph_t graphs[N];
+  each([&](Rank& r,int i){ CUDA(cudaStreamEndCapture(r.bg, &graphs[i])); });
+  each([&](Rank& r,int i){ r.native=finish(r.bg,nullptr,&blocks,graphs[i]); });
   std::printf("%s blocks=%d threads=512\n", RS?"rs":"ag", blocks);
   each([&](Rank& r,int i) {
     begin(r.bg);
