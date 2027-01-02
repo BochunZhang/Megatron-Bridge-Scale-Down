@@ -91,6 +91,11 @@ stage() {
     fi
 }
 nvcc -std=c++17 -O3 -arch=sm_100 -Xcompiler -fPIC -shared "$tool/edge.cu" -o "$build/edges.so"
+if [[ ${1:-} == --dispatch-only ]]; then
+    export FSDP_DISPATCH_ONLY=1
+    shift
+    [[ ${1:-} == --reuse && ${3:-} == moe ]] || exit 2
+fi
 if [[ ${1:-} == --reuse ]]; then
     REUSE_RUN=${2:?prior run name}
     [[ $REUSE_RUN =~ ^(static|agprofile)-[0-9]+-[0-9]+-[0-9]+$ ]] || exit 2
@@ -123,7 +128,7 @@ for case_name in "$@"; do
         if [[ -f $prior/r3.measure.policy.json ]]; then
             cp "$prior"/r*.measure*.json "$case_dir/"
             cp -r "$prior/measure" "$case_dir/"
-            cp -r "$prior/apply" "$case_dir/nvbit"
+            if [[ -d $prior/nvbit ]]; then cp -r "$prior/nvbit" "$case_dir/nvbit"; else cp -r "$prior/apply" "$case_dir/nvbit"; fi
             stage apply 12 "$case_dir/r{rank}.measure.policy.json"
             continue
         fi
