@@ -39,7 +39,11 @@ stage() {
     mkdir -p "$dir"
     echo "STAGE $case_name $phase $(date -Is)"
     local preload="$build/sdk/build/lib/libnccl.so.2"
-    if [[ $phase != inventory ]]; then preload+=":$build/fsdp_overlap.so"; fi
+    unset FSDP_GRAPH_EDGES
+    case $phase in
+        measure|nvbit) preload+=":$build/fsdp_overlap.so" ;;
+        apply) export FSDP_GRAPH_EDGES="$build/edges.so" ;;
+    esac
     local args=(
         scripts/training/run_recipe.py --recipe "$recipe" --mode pretrain --dataset mock --step-func llm_step
         model.num_layers=8 model.linear_attention_freq=1 model.mtp_num_layers=0
@@ -71,7 +75,7 @@ stage() {
         "${extra[@]}"
     )
     local profile=()
-    if [[ $phase != measure ]]; then
+    if [[ $phase == inventory || $phase == apply ]]; then
         args+=(profiling.use_nsys_profiler=true profiling.profile_step_start=8
             profiling.profile_step_end=10 'profiling.profile_ranks=[0,1,2,3]' profiling.nvtx_ranges=true)
         profile=("$nsys" profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none
@@ -82,10 +86,11 @@ stage() {
     printf '%q '  "${args[@]}" > "$dir/command.txt"
     "${profile[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
         env LD_PRELOAD="$preload" "${VIRTUAL_ENV:?}/bin/python" "${args[@]}" 2>&1 | tee "$dir/train.log"
-    if [[ $phase != measure ]]; then
+    if [[ $phase == inventory || $phase == apply ]]; then
         python3 "$here/kernels.py" "$dir/trace.sqlite" "$dir/kernels.csv"
     fi
 }
+nvcc -std=c++17 -O3 -arch=sm_100 -Xcompiler -fPIC -shared "$tool/edge.cu" -o "$build/edges.so"
 if [[ ${1:-} == --reuse ]]; then
     REUSE_RUN=${2:?prior run name}
     [[ $REUSE_RUN =~ ^(static|agprofile)-[0-9]+-[0-9]+-[0-9]+$ ]] || exit 2
@@ -115,6 +120,13 @@ for case_name in "$@"; do
         prior="${out%/*}/$REUSE_RUN/$case_name"
         mkdir -p "$case_dir"
         cp -r "$prior/inventory" "$prior"/r[0-3].json "$case_dir/"
+        if [[ -f $prior/r3.measure.policy.json ]]; then
+            cp "$prior"/r*.measure*.json "$case_dir/"
+            cp -r "$prior/measure" "$case_dir/"
+            cp -r "$prior/apply" "$case_dir/nvbit"
+            stage apply 12 "$case_dir/r{rank}.measure.policy.json"
+            continue
+        fi
         echo "Reusing $prior" | tee "$case_dir/reuse.txt"
     else
         stage inventory 12 "inventory:$case_dir/r{rank}.json"
@@ -122,5 +134,6 @@ for case_name in "$@"; do
     uv run --active --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
         --match 'nvjet|gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|dispatch|combine|Dispatch|Combine|flash|fmha' --repeats 3 --threshold 0.05
     stage measure 24 "$case_dir/r{rank}.measure.json"
+    stage nvbit 12 "$case_dir/r{rank}.measure.policy.json"
     stage apply 12 "$case_dir/r{rank}.measure.policy.json"
 done
