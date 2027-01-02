@@ -62,7 +62,7 @@ def _check_kernel(path: Path, nsys: str, *, paired: bool) -> None:
         raise ValueError(f"Unexpected warp kernels in {report}: {kernels}")
 
 
-def summarize(run: Path, *, nsys: str | None) -> None:
+def summarize(run: Path, *, nsys: str | None, no_sm_margin: bool = False) -> None:
     """Check matched cases and report median iteration time and relative throughput."""
     reference = None
     timings = {}
@@ -78,6 +78,8 @@ def summarize(run: Path, *, nsys: str | None) -> None:
         warps = int(case.split("-")[1]) if case in _CASES[2:] else 0
         ctas = int(meta["fsdp_persistent_ctas"])
         command = set(shlex.split((path / "command.txt").read_text()))
+        fwd = 0 if no_sm_margin else ctas
+        bwd = 2 * fwd if case == "02-overlap" else fwd
         required = {
             "ddp.fsdp3_launch_comm_first=true",
             "ddp.fsdp3_strong_sync=true",
@@ -88,9 +90,11 @@ def summarize(run: Path, *, nsys: str | None) -> None:
             "NCCL_SYM_AG_STMC_PAUSE_CYCLES=0",
             "NCCL_SYM_RS_LDMC_PAUSE_CYCLES=0",
             f"NCCL_MULTIMEM_MBARRIER={int(paired)}",
-            f"NVTE_FWD_LAYERNORM_SM_MARGIN={ctas}",
-            f"NVTE_BWD_LAYERNORM_SM_MARGIN={2 * ctas if case == '02-overlap' else ctas}",
+            f"NVTE_FWD_LAYERNORM_SM_MARGIN={fwd}",
+            f"NVTE_BWD_LAYERNORM_SM_MARGIN={bwd}",
         }
+        if no_sm_margin:
+            required.add("NVTE_EXT_MARGIN_SM=0")
         expected = {
             "fsdp3_ag_warps": warps,
             "fsdp3_rs_warps": warps,
@@ -132,5 +136,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--nsys", help="Nsight Systems executable for the two node0 kernel checks")
+    parser.add_argument("--no-sm-margin", action="store_true", help="Require zero RMSNorm and GEMM SM margins")
     args = parser.parse_args()
-    summarize(args.run, nsys=args.nsys)
+    summarize(args.run, nsys=args.nsys, no_sm_margin=args.no_sm_margin)

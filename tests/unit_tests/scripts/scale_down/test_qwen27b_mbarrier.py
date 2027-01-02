@@ -184,8 +184,10 @@ def test_mbarrier_installer_rejects_other_patches(variant: str) -> None:
     assert result.returncode != 0 and "--mbarrier requires" in result.stderr
 
 
-def test_mbarrier_summary(tmp_path: Path) -> None:
-    run = _launch(tmp_path, device="h800", gpu=4, args=("--dry-run", "--cta", "1"))
+@pytest.mark.parametrize("no_sm_margin", [False, True])
+def test_mbarrier_summary(tmp_path: Path, no_sm_margin: bool) -> None:
+    options = ("--no-sm-margin",) if no_sm_margin else ()
+    run = _launch(tmp_path, device="h800", gpu=4, args=("--dry-run", "--cta", "1", *options))
     assert run.returncode == 0
     commands = [s for s in (run.stdout + run.stderr).splitlines() if s.startswith("command:")]
     for index, (case, command) in enumerate(zip(_CASES, commands, strict=True)):
@@ -218,7 +220,9 @@ def test_mbarrier_summary(tmp_path: Path) -> None:
         nsys,
         'if [[ $* == *"/mbarrier-"* ]]; then echo Persistent_Multimem_Kernel_warp_mbarrier; else echo Persistent_Multimem_Kernel_warp_specialization; fi',
     )
-    cmd = [sys.executable, str(_BASE / "script/summarize_mbarrier.py"), str(tmp_path), "--nsys", str(nsys)]
+    cmd = [sys.executable, str(_BASE / "script/summarize_mbarrier.py"), str(tmp_path), *options, "--nsys", str(nsys)]
+    if no_sm_margin:
+        assert subprocess.run([cmd[0], cmd[1], cmd[2]], capture_output=True).returncode != 0
     output = subprocess.run(cmd, capture_output=True, text=True)
     assert output.returncode == 0, output.stderr
     for w in (8, 6, 4):

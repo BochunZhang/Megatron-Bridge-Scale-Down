@@ -23,14 +23,14 @@ case $platform in
 esac
 gpu= pauses= pause= cta= sms= legacy=false launch_comm_first=true
 kv_channels=256 dry_run=false gemm_margin= gemm_backend=te
-reverse_09=false
+reverse_09=false no_sm_margin=false
 compare_clusters=false lock_gpu_1800=false fsdp3_locked_ids=
 extra=()
 while (( $# )); do
     case $1 in
         --help|-h)
             if [[ $experiment == 09 ]]; then
-                echo "09: serial, split, warp and mbarrier 8+8, 6+6, 4+4 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--lock (1800 MHz)] [--reverse] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
+                echo "09: serial, split, warp and mbarrier 8+8, 6+6, 4+4 (strong sync, zero pause) --gpu N [--cta 1|2|4|6] [--lock (1800 MHz)] [--reverse] [--no-sm-margin (H800)] [--nnode N] [--dry-run] [--results-root DIR] [--nsys all]"
                 exit 0
             fi
             if [[ $end_to_end == true ]]; then
@@ -52,6 +52,11 @@ while (( $# )); do
             [[ $end_to_end == true ]] || fail "--sync requires the end-to-end suite"
             strong_sync=true; shift; continue ;;
         --compare-clusters) compare_clusters=true; shift; continue ;;
+        --no-sm-margin)
+            [[ $device == H800 && $experiment == 09 ]] || fail "--no-sm-margin requires H800 09"
+            no_sm_margin=true
+            shift
+            continue ;;
         --reverse) [[ $experiment == 09 ]] || fail "--reverse requires 09"; reverse_09=true; shift; continue ;;
         --lock) [[ $experiment == 09 ]] || fail "--lock requires 09"; lock_gpu_1800=true; shift; continue ;;
         --dry-run) dry_run=true; extra+=(--dry-run); shift; continue ;;
@@ -292,6 +297,7 @@ configure_qwen_case() {
             mode+="-$warps-$rs_warps" ;;
     esac
     flags+=(--fsdp "$level")
+    if [[ $no_sm_margin == true ]]; then fwd=0 bwd=0; fi
     export NVTE_FWD_LAYERNORM_SM_MARGIN=$fwd NVTE_BWD_LAYERNORM_SM_MARGIN=$bwd
     # TE uses one GEMM target per process. Backward has the peak concurrent CTA count.
     if [[ $device == H800 && $gemm_backend == te ]]; then

@@ -4,6 +4,8 @@
 
 `--reverse` 将整轮测试倒序执行，所有节点须使用相同参数。GB200 DP16 先跑 CTA=4，再跑 CTA=2。DP32/64 先跑 CTA=2，再跑 CTA=1。每档依次运行 mbarrier 4+4、warp 4+4、mbarrier 6+6、warp 6+6、mbarrier 8+8、warp 8+8、Overlap、Serial。指定 `--cta 1 --lock --reverse` 只倒序跑 CTA=1，并锁频到 1800 MHz。正序和逆序分两次启动，使用不同运行时间戳或结果根目录。
 
+H800 09 对照实验可加 `--no-sm-margin`，将所有组的前向和反向 RMSNorm、TE GEMM 的 SM margin 显式设为 0，通信 CTA 数保持不变。保留 full_iteration、comm-first 和逐层 strong sync。请单独指定结果目录，汇总时同样给 `summarize_mbarrier.py` 加 `--no-sm-margin` 校验三项设置。
+
 默认沿用系统时钟策略。加 `--lock` 时，每个节点对训练可见的 GPU 设置 1800 MHz 核心频率，所有档位共享，HBM 不变。需要调频权限，设置失败时停止。退出时重置为自动调频，不会恢复此前的自定义锁频。记录的 `gpu_clocks=1800,1800` 为请求值，功耗或温度限制仍可能影响实际频率。
 
 | 顺序 | 反向混合批次 | 物理 CTA 数 | 前向 / 反向 RMSNorm margin |
