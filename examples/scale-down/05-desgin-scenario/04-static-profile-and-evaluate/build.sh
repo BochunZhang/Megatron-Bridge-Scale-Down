@@ -10,7 +10,8 @@ export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH"
 mkdir -p "$out"
 cd "$out"
-if [[ ! -f fsdp_overlap.so ]]; then
+key=$(sha256sum "$tool"/{build.sh,tool.cu,inject.cu,probe.cu} | sha256sum)
+if [[ ! -f fsdp_overlap.so || ! -f nvbit.key || $(cat nvbit.key) != "$key" ]]; then
     echo "Building NVBit $(date -Is)"
     if [[ -z ${NVBIT_CORE:-} ]]; then
         archive=$(find "$root"/results/gb200* -name nvbit.tar.bz2 -print -quit 2>/dev/null || true)
@@ -23,6 +24,7 @@ if [[ ! -f fsdp_overlap.so ]]; then
         export NVBIT_CORE="$PWD/nvbit_release_aarch64/core"
     fi
     bash "$tool/build.sh" sm_100
+    echo "$key" > nvbit.key
 fi
 if [[ ! -f sdk/build/lib/libnccl.so.2 ]]; then
     echo "Building NCCL $(date -Is)"

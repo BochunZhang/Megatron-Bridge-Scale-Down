@@ -89,7 +89,14 @@ for case_name in "$@"; do
         *) exit 2 ;;
     esac
     case_dir="$out/$case_name"
-    stage inventory 10 "inventory:$case_dir/r{rank}.json"
+    if [[ -n ${REUSE_RUN:-} && -f ${out%/*}/$REUSE_RUN/$case_name/r3.json ]]; then
+        prior="${out%/*}/$REUSE_RUN/$case_name"
+        mkdir -p "$case_dir"
+        cp -r "$prior/inventory" "$prior"/r[0-3].json "$case_dir/"
+        echo "Reusing $prior" | tee "$case_dir/reuse.txt"
+    else
+        stage inventory 10 "inventory:$case_dir/r{rank}.json"
+    fi
     uv run --active --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
         --match 'nvjet|gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|flash|fmha' --repeats 3 --threshold 0.05
     stage measure 24 "$case_dir/r{rank}.measure.json"
