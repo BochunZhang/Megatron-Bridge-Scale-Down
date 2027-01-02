@@ -4,6 +4,10 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
+if [[ $# == 2 && $2 == --mbarrier ]]; then
+    exec bash "$here/../../05-desgin-scenario/run.sh" "$@"
+fi
+[[ $# == 1 ]] || exit 2
 case "$1" in
     02-sm-checkpoint) checkpoint=1; label=latency ;;
     03-local-pause) checkpoint=0; label=local ;;

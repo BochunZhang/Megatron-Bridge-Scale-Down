@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
 source "$root/scripts/scale-down/common/launch_barrier.sh"
 usage() {
-    echo "Usage: bash gb200.sh [BRIDGE_SHA [NEW_RUN]] [--gpu 2|4|8|16|32|64] [--nnode N] [--base SDK_RUN] [--dry-run]"
+    echo "Usage: bash gb200.sh [BRIDGE_SHA [NEW_RUN]] [--gpu 2|4|8|16|32|64] [--nnode N] [--base SDK_RUN] [--dry-run] [--mbarrier]"
     echo "BRIDGE_SHA defaults to the current Git HEAD. All hosts must use the same commit."
     echo "Run once per host. For multiple hosts, set NODE_RANK (or RANK) to the zero-based host index."
     echo "Pass the same unused shared directory after BRIDGE_SHA or set NEW_RUN on every host."
@@ -17,9 +17,11 @@ usage() {
 fail() { echo "$*" >&2; exit 2; }
 gpus=4 nodes=${NNODES:-1} rank=${NODE_RANK:-${RANK:-0}} dry=false
 base=results/gb200-pause-01 auto_sdk=1
+mb=0
 args=()
 while (( $# )); do
     case "$1" in
+        --mbarrier) mb=1 ;;
         --gpu) gpus=${2:?}; shift ;;
         --nnode) nodes=${2:?}; shift ;;
         --base) base=${2:?}; auto_sdk=0; shift ;;
@@ -32,6 +34,12 @@ while (( $# )); do
 done
 [[ $gpus =~ ^(2|4|8|16|32|64)$ && $nodes =~ ^[1-9][0-9]?$ && $rank =~ ^(0|[1-9][0-9]?)$ ]] &&
     (( gpus % nodes == 0 && rank < nodes )) || fail "Invalid --gpu, --nnode or NODE_RANK"
+if (( mb )); then
+    [[ $gpus == 4 && $nodes == 1 && $rank == 0 && ${#args[@]} == 0 ]] || fail "mbarrier requires a single 4-GPU node and default output"
+    if "$dry"; then export DRY_RUN=1; fi
+    if (( !auto_sdk )); then export NCCL_HOME="$base/sdk/build-bitmap-probe"; fi
+    exec bash "$here/../../05-desgin-scenario/run.sh" 01-bitmap --mbarrier
+fi
 local_gpus=$((gpus/nodes))
 (( local_gpus <= 8 )) || fail "Set --nnode for the number of allocated hosts"
 if (( ${#args[@]} == 0 )); then args=("$(git -C "$root" rev-parse HEAD)"); fi

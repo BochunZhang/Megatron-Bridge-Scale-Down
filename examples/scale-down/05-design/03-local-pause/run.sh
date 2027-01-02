@@ -3,4 +3,4 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
-exec bash "$here/../warp-control/run.sh" "${here##*/}"
+exec bash "$here/../warp-control/run.sh" "${here##*/}" "$@"

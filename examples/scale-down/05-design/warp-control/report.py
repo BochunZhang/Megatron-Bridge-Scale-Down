@@ -17,9 +17,11 @@ def require(ok: bool, detail: object) -> None:
         raise ValueError(detail)
 
 
-def report(path: str, n: int, unified: bool = False) -> None:
+def report(path: str, n: int, unified: bool = False, paired: bool = False) -> None:
     """Compare matched NCCL and worker kernels on GPU zero."""
     variants = ("nccl", "quiet", "trace") if unified else ("nccl", "worker")
+    if paired:
+        variants = ("raw", "loads", "quiet", "trace")
     if not unified:
         with open("timing.csv") as f:
             timing = list(csv.DictReader(f))
@@ -43,15 +45,18 @@ def report(path: str, n: int, unified: bool = False) -> None:
         """
         SELECT k.start,k.end,k.gridX,k.blockX,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k
         JOIN StringIds s ON s.id=k.demangledName WHERE k.deviceId=0
-        AND (s.value LIKE ? OR s.value LIKE '%ncclSymkDevKernel%') ORDER BY k.start
+        AND (s.value LIKE ? OR s.value LIKE ?) ORDER BY k.start
     """,
-        ("%unified%" if unified else "%warpCollective%",),
+        ("%pairedControl%", "%syncPair%")
+        if paired
+        else ("%unified%" if unified else "%warpCollective%", "%ncclSymkDevKernel%"),
     ).fetchall()
-    require(len(kernels) == 2 * len(variants) * (n + 1), (len(kernels), kernels[:4]))
+    operations = (("ag_rs", "syncPair"),) if paired else (("ag", "AllGather_STMC"), ("rs", "ReduceScatter_LDMC"))
+    require(len(kernels) == len(operations) * len(variants) * (n + 1), (len(kernels), kernels[:4]))
     with open("bandwidth.csv", "w") as f:
         writer = csv.writer(f)
         writer.writerow(["op", "variant", "sample", "ctas", "kernel_ns", "rx_GBs", "tx_GBs", "samples"])
-        for op, target in (("ag", "AllGather_STMC"), ("rs", "ReduceScatter_LDMC")):
+        for op, target in operations:
             expected = kernels[0][2]
             if not unified:
                 rows = [r for r in timing if r["op"] == op]
@@ -63,10 +68,15 @@ def report(path: str, n: int, unified: bool = False) -> None:
             for sample in range(-1, n):
                 for variant in variants:
                     start, end, blocks, threads, name = kernels.pop(0)
-                    require(
-                        (target if variant == "nccl" else "unified" if unified else "warpCollective") in name, name
-                    )
-                    require(threads == 512 and blocks == expected, (name, blocks, threads))
+                    if paired:
+                        baseline = variant in ("raw", "loads")
+                        require(("syncPair" if baseline else "pairedControl") in name, name)
+                        require(threads == (512 if baseline else 544) and blocks == 4, (name, blocks, threads))
+                    else:
+                        require(
+                            (target if variant == "nccl" else "unified" if unified else "warpCollective") in name, name
+                        )
+                        require(threads == 512 and blocks == expected, (name, blocks, threads))
                     if sample < 0:
                         logging.info("%s %s CTA=%s", op, name[:120], blocks)
                         continue
@@ -84,7 +94,7 @@ def report(path: str, n: int, unified: bool = False) -> None:
                     writer.writerow([op, variant, sample, blocks, end - start, *rates, b - a])
     with open("bandwidth.csv") as f:
         results = list(csv.DictReader(f))
-    for op in ("ag", "rs"):
+    for op, _ in operations:
         for variant in variants:
             rows = [r for r in results if (r["op"], r["variant"]) == (op, variant)]
             rates = [median(float(r[c]) for r in rows) for c in ("rx_GBs", "tx_GBs")]
@@ -93,4 +103,4 @@ def report(path: str, n: int, unified: bool = False) -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
-    report(sys.argv[1], int(sys.argv[2]), sys.argv[3:] == ["unified"])
+    report(sys.argv[1], int(sys.argv[2]), sys.argv[3:] in (["unified"], ["mbarrier"]), sys.argv[3:] == ["mbarrier"])
