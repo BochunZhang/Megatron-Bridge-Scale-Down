@@ -7,15 +7,17 @@ root=$(cd "$here/../../../.." && pwd -P)
 cd "$root"
 mcore="$root/3rdparty/Megatron-LM"
 tool="$mcore/tools/fsdp_overlap"
-build="${TMPDIR:-/tmp}/fsdp-static-$UID"
-name="static-$(date +%Y%m%d-%H%M%S)-$$"
+build="${TMPDIR:-/tmp}/fsdp-static-$UID-$(sha256sum "$tool/nccl.patch" | cut -c1-10)"
+nsys=${NSYS_BIN:-"$root/NsightSystems-2026.6.1/bin/nsys"}
+if [[ ! -x $nsys ]]; then nsys=nsys; fi
+name="agprofile-$(date +%Y%m%d-%H%M%S)-$$"
 out="$root/results/scale-down/05-desgin-scenario/04-static-profile-and-evaluate/$name"
 mkdir -p "$out"
 echo "RUN $out"
 archive() {
     rc=$?
     echo "$rc" > "$out/exit.rc"
-    (cd "$out" && zip -qr "$root/$name.zip" .)
+    (cd "$out" && zip -qr "$root/$name.zip" . -x "*.sqlite*" "*.nsys-rep")
     echo "Saved $name.zip rc=$rc"
 }
 trap archive EXIT
@@ -59,7 +61,7 @@ stage() {
         'ddp.megatron_fsdp_grad_comm_dtype={_target_:megatron.bridge.utils.activation_map.str_to_dtype,name:bf16}'
         ddp.fsdp_double_buffer=true ddp.megatron_fsdp_max_pool_double_buffer=true
         ddp.fsdp_db_use_persist_buf_on_alloc_fail=true ddp.fsdp3_persistent_kernel_rs_ag=true
-        ddp.fsdp3_ag_rs_overlap=true ddp.fsdp3_ag_warps=6 ddp.fsdp3_rs_warps=6
+        ddp.fsdp_all_gather_only=true ddp.fsdp3_ag_rs_overlap=false ddp.fsdp3_ag_warps=0 ddp.fsdp3_rs_warps=0
         ddp.fsdp3_launch_comm_first=true ddp.fsdp3_strong_sync=true
         model.cuda_graph_impl=full_iteration model.cuda_graph_scope=null model.cuda_graph_modules=[]
         model.cuda_graph_warmup_steps=3 ddp.megatron_fsdp_cuda_graph_mode=true
@@ -68,29 +70,42 @@ stage() {
         logger.save_config_filepath="$dir/config.yaml" "ddp.fsdp_overlap_specification='$policy'"
         "${extra[@]}"
     )
-    printf '%q ' "${args[@]}" > "$dir/command.txt"
-    uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
+    local profile=()
+    if [[ $phase != measure ]]; then
+        args+=(profiling.use_nsys_profiler=true profiling.profile_step_start=8
+            profiling.profile_step_end=10 'profiling.profile_ranks=[0,1,2,3]' profiling.nvtx_ranges=true)
+        profile=("$nsys" profile --trace=cuda,nvtx --cuda-graph-trace=node --sample=none
+            --cpuctxsw=none --capture-range=cudaProfilerApi --capture-range-end=stop
+            --export=sqlite --force-overwrite=true --output="$dir/trace")
+    fi
+    printf '%q\n' "${profile[@]}" > "$dir/profiler.txt"
+    printf '%q '  "${args[@]}" > "$dir/command.txt"
+    "${profile[@]}" uv run --active --no-sync python -m torch.distributed.run --standalone --nproc_per_node=4 --no-python \
         env LD_PRELOAD="$preload" "${VIRTUAL_ENV:?}/bin/python" "${args[@]}" 2>&1 | tee "$dir/train.log"
+    if [[ $phase != measure ]]; then
+        python3 "$here/kernels.py" "$dir/trace.sqlite" "$dir/kernels.csv"
+    fi
 }
 if [[ ${1:-} == --reuse ]]; then
     REUSE_RUN=${2:?prior run name}
-    [[ $REUSE_RUN =~ ^static-[0-9]+-[0-9]+-[0-9]+$ ]] || exit 2
+    [[ $REUSE_RUN =~ ^(static|agprofile)-[0-9]+-[0-9]+-[0-9]+$ ]] || exit 2
     shift 2
 fi
-if (( ! $# )); then set -- dense cp2 moe; fi
+if (( ! $# )); then set -- moe cp4; fi
 for case_name in "$@"; do
     cp=1 ep=1 seq=4096 avg=true extra=()
     recipe=qwen35_text_27b_pretrain_4gpu_gb200_bf16_fsdp1_config
     case $case_name in
         dense) ;;
-        cp2) cp=2 seq=8192 ;;
+        cp4) cp=4 seq=16384 ;;
         moe)
             ep=4 avg=false
             recipe=qwen35_text_35b_a3b_pretrain_4gpu_gb200_bf16_fsdp1_config
             extra=(model.num_moe_experts=8 model.moe_layer_freq=1 model.moe_router_topk=8
-                model.moe_token_dispatcher_type=alltoall model.moe_flex_dispatcher_backend=null
-                model.moe_flex_dispatcher_num_sms=null model.moe_expert_capacity_factor=1.0
-                model.moe_pad_expert_input_to_capacity=true) ;;
+                model.moe_token_dispatcher_type=flex model.moe_flex_dispatcher_backend=ncclep
+                model.moe_flex_dispatcher_num_sms=null model.moe_expert_rank_capacity_factor=4.0
+                model.moe_ncclep_static_shape=true model.use_transformer_engine_op_fuser=true
+                model.moe_grouped_gemm=true model.moe_pad_expert_input_to_capacity=false) ;;
         *) exit 2 ;;
     esac
     case_dir="$out/$case_name"
@@ -100,10 +115,10 @@ for case_name in "$@"; do
         cp -r "$prior/inventory" "$prior"/r[0-3].json "$case_dir/"
         echo "Reusing $prior" | tee "$case_dir/reuse.txt"
     else
-        stage inventory 10 "inventory:$case_dir/r{rank}.json"
+        stage inventory 12 "inventory:$case_dir/r{rank}.json"
     fi
     uv run --active --no-sync python "$tool/calibrate.py" "$case_dir"/r[0-3].json \
-        --match 'nvjet|gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|flash|fmha' --repeats 3 --threshold 0.05
+        --match 'nvjet|gemm|Gemm|GEMM|Norm|norm|ncclDevKernel|dispatch|combine|Dispatch|Combine|flash|fmha' --repeats 3 --threshold 0.05
     stage measure 24 "$case_dir/r{rank}.measure.json"
-    stage apply 10 "$case_dir/r{rank}.measure.policy.json"
+    stage apply 12 "$case_dir/r{rank}.measure.policy.json"
 done
