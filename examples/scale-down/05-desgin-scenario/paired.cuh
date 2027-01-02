@@ -1,12 +1,11 @@
 // Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#define AGRS_SYNC_CTAS 4
 #include "../04-motivation/07-ag-rs-sync/kernel.cuh"
 
 namespace experiment {
 constexpr int PairWorkers = 2 * Pairs;
-static_assert(Ctas * PairWorkers <= Workers * MaxBlocks && ::Bytes == Shard);
+static_assert(Ctas * PairWorkers <= ProgressSlots && ::Bytes == Shard);
 struct Duplex {
   uint4 *rsFull, *rsMc, *rsOut;
   ncclWindow_t window;
@@ -53,7 +52,7 @@ __device__ __forceinline__ void pairedTiles(const uint4* src, uint4* dst, unsign
   bool resumed = restart;
   if (!lane && restart) p.restart = start;
   unsigned i = start;
-  for (; i < Steps; ++i) {
+  for (; i < stepsForCta(blockIdx.x); ++i) {
     const unsigned base = tileIndex(rank, blockIdx.x, warp % Pairs, i) * 256 + lane;
     uint4 v[8];
     #pragma unroll

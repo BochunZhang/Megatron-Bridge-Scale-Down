@@ -174,7 +174,8 @@ void run(bool rs,int blocks,Scenario op,Trial trial,int sample,FILE* out) {
       auto p=log.warp[w];
 #if USE_MBARRIER
       auto peer=log.warp[w ^ Pairs];
-      REQUIRE(p.total==Steps && p.next==peer.next && p.restart==peer.restart);
+      const unsigned steps=stepsForCta(w / PairWorkers);
+      REQUIRE(p.total==steps && p.next==peer.next && p.restart==peer.restart);
 #else
       REQUIRE(p.total==w+((Tiles-w+stride-1)/stride)*stride);
 #endif
@@ -184,7 +185,7 @@ void run(bool rs,int blocks,Scenario op,Trial trial,int sample,FILE* out) {
       }
       REQUIRE(p.stopped && p.stopped<p.issued);
 #if USE_MBARRIER
-      REQUIRE(p.next>0 && p.next<Steps && p.next==p.restart);
+      REQUIRE(p.next>0 && p.next<steps && p.next==p.restart);
 #else
       REQUIRE(p.next>w && p.next<Tiles);
       REQUIRE(p.next==p.restart && (p.next-w)%stride==0);

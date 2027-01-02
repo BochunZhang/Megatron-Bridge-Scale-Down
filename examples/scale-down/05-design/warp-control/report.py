@@ -6,6 +6,7 @@ import bisect
 import csv
 import logging
 import math
+import os
 import sqlite3
 import sys
 from statistics import median
@@ -71,7 +72,11 @@ def report(path: str, n: int, unified: bool = False, paired: bool = False) -> No
                     if paired:
                         baseline = variant in ("raw", "loads")
                         require(("syncPair" if baseline else "pairedControl") in name, name)
-                        require(threads == (512 if baseline else 544) and blocks == 4, (name, blocks, threads))
+                        require(
+                            threads == (512 if baseline else 544)
+                            and blocks == int(os.environ.get("MBARRIER_CTAS", "4")),
+                            (name, blocks, threads),
+                        )
                     else:
                         require(
                             (target if variant == "nccl" else "unified" if unified else "warpCollective") in name, name

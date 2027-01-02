@@ -85,8 +85,9 @@ __device__ __forceinline__ void transfer(const uint4* src, uint4* dst, unsigned 
                                          unsigned ready, unsigned ack, unsigned progress, Samples* log) {
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     unsigned limit = param;
+    const unsigned steps = stepsForCta(blockIdx.x);
     #pragma unroll 1
-    for (unsigned i = 0; i < Steps; ++i) {
+    for (unsigned i = 0; i < steps; ++i) {
         const unsigned tile = tileIndex(rank, blockIdx.x, warp % Pairs, i);
         const unsigned base = tile * (Tile / sizeof(uint4)) + lane;
         uint4 v[8];
@@ -138,13 +139,13 @@ __device__ __forceinline__ void transfer(const uint4* src, uint4* dst, unsigned 
                     }
                 } else if constexpr (M == Split) {
                     arrive<Relaxed>(ready);
-                    if (i + 1 == Steps) waitPhase<Relaxed>(ready, i & 1);
+                    if (i + 1 == steps) waitPhase<Relaxed>(ready, i & 1);
                 } else if constexpr (M == Counter || M == Observe) {
                     publish<Relaxed>(progress, i + 1);
                 } else {
                     // RS works on the next tile before waiting. Drain the last ACK.
                     if (i) waitPhase<Relaxed>(M == Dual ? ack : ready, (i - 1) & 1);
-                    if (i + 1 < Steps) arrive<Relaxed>(ready);
+                    if (i + 1 < steps) arrive<Relaxed>(ready);
                 }
             }
             __syncwarp();

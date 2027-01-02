@@ -8,7 +8,12 @@
 
 namespace experiment {
 using Time = unsigned long long;
-constexpr int N = 4, Workers = 15, MaxBlocks = 8;
+constexpr int N = 4, Workers = 15;
+#if defined(USE_MBARRIER) && USE_MBARRIER
+constexpr int MaxBlocks = AGRS_SYNC_CTAS, ProgressSlots = MaxBlocks * 16;
+#else
+constexpr int MaxBlocks = 8, ProgressSlots = MaxBlocks * Workers;
+#endif
 constexpr size_t Shard = 128ull << 20, Tiles = Shard / 4096;
 constexpr bool Checkpoint = CHECKPOINT;
 struct Progress {
@@ -18,7 +23,7 @@ struct Progress {
 struct alignas(128) Control {
   unsigned request, ready;
   Time sent, successor, resume;
-  Progress warp[Workers * MaxBlocks];
+  Progress warp[ProgressSlots];
   unsigned errors;
 };
 using Word = cuda::atomic_ref<unsigned, cuda::thread_scope_block>;
